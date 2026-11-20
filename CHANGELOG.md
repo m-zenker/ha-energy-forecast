@@ -8,6 +8,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- `sensor.energy_forecast_today` and `sensor.energy_forecast_tomorrow` now publish
+  an EMS-oriented hourly `forecast` attribute. Each record has offset-bearing
+  `start`/`end` timestamps and `predicted_kwh`, with provider, kind, resolution,
+  and generation-time metadata. The model horizon grows from 48 to 49 records
+  only when necessary to include every hour of a DST fall-back day. The existing
+  daily states and 3-hour sensors are unchanged. MQTT Discovery publishes the
+  attributes for both daily sensors.
+
 ## [0.12.1] - 2026-12-07
 
 Patch release on top of 0.12.0. Three changes reach the live forecast: the DHW override correction now applies only at the override hour (#122), P10/P90 bands move with a pending override, and a weather-provider outage reuses the last good weather forecast instead of training medians. The app also makes fewer HA history calls (#130). Calibrated bands (#121) and `KEEP_NAN_LAG_ROWS` (#123) ship switched **off**. Most entries below are offline backtest and operator tooling that does not touch the running app.
