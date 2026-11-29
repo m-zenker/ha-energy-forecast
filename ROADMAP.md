@@ -25,7 +25,7 @@ Start here. Everything below this section is detail and history.
 | 9 | #120 shadow: walk-forward `base jit droptp droptp_nb`, then decide the flip | owner | — | step 5 and ≥ 14 capture days after 2026-11-25 (earliest 2026-12-10; moved from 11-27 by owner 2026-11-25) |
 | 10 | **Closed 2026-11-16** (continues offline only; a PASS re-enters as an ML feature). #105: merge `train/next` into `feat/ua-eff-daily`, build the harness items listed in the criteria draft, run the verdict once | plan to be written | criteria approved and frozen 2026-11-14 | steps 4, 5, 8 (gate PASS) and the minimum data: ≥ 14 cold days in ≥ 4 weeks, ≥ 8 low-edge days, ≥ 3 days ≤ 5 °C |
 | 11 | #124 verify override history against the tank before training replay | shipped alpha-42 2026-11-16 (own window, without the #120 flip or #105); deployed; first retrain ran 2026-11-17 18:19 (alpha-43 startup retrain, override_history 34 of 52 replayed; `memory/project_physics_removal_deploy_note.md`) | live check 2026-11-16: 48 → 34 replayed | none |
-| 12 | #121, #122, #123 | — | as capacity allows | #122 deployed v0.12.1-alpha-1 2026-11-23 |
+| 12 | #121, #122, #123 | — | as capacity allows | #122 deployed v0.12.1-alpha-1 2026-11-23; live check PASS 2026-11-28 (`memory/project_122_override_trim_measurement_2026_11_23.md`) |
 
 **Rules that apply to all of it.**
 - Judge changes on 3 h-block MAE and daily bias; hourly MAE is secondary (Design Decisions).
@@ -206,7 +206,7 @@ Hourly P10–P90 covers 59 % on live captures and 69–76 % in the autumn replay
 
 ### #122 — Trim the DHW Override Correction to the Override Hour
 
-**Priority:** Medium-low. **Status:** deployed v0.12.1-alpha-1 2026-11-23, awaiting live observation (implemented on `fix/override-hour-trim` ; plan `docs/superpowers/plans/2026-11-23-122-override-hour-trim.md`). Measured on live captures 2026-11-08..11-23 (47 updates, 6 override episodes): 3 h-block MAE −0.021 kWh [95 % CI −0.080, −0.003], hourly −0.024, exact-0.0 published hours 45 → 0; branch code reproduces live at the override hour on 47/47 captures. Forecast-changing: own deploy window. Override-hour leg size for legionella is tracked in #126.
+**Priority:** Medium-low. **Status:** deployed v0.12.1-alpha-1 2026-11-23, live check PASS 2026-11-28 (correction only at the override hour, no tail leg, 0 exact-0.0 hours; `memory/project_122_override_trim_measurement_2026_11_23.md`) (implemented on `fix/override-hour-trim` ; plan `docs/superpowers/plans/2026-11-23-122-override-hour-trim.md`). Measured on live captures 2026-11-08..11-23 (47 updates, 6 override episodes): 3 h-block MAE −0.021 kWh [95 % CI −0.080, −0.003], hourly −0.024, exact-0.0 published hours 45 → 0; branch code reproduces live at the override hour on 47/47 captures. Forecast-changing: own deploy window. Override-hour leg size for legionella is tracked in #126.
 
 With an override pending, each update adds about +1 kWh at the override hour, a second +1 kWh about 23 h later, and subtracts 0.8–1.05 kWh at a "natural reheat" hour that drifts from update to update. The ML forecast holds no discrete reheat at those hours, so the negative leg floors to an exact 0.0 where the forecast is low (4 of 7 affected updates on 11-13). Since `ha-energy-manager` knows the DHW hour only a few hours ahead, this intra-day correction is the only DHW lever left.
 
