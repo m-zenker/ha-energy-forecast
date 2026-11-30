@@ -532,7 +532,6 @@ class EnergyForecast(hass.Hass):
         # ever fires before the first _retrain() completes.
         self._physics_heating_buffer_df: Any = None
         self._physics_dhw_tank_df: Any = None
-        self._physics_climate_dfs: dict[str, Any] = {}
 
         # Prediction history for adaptive retrain: {target_timestamp: predicted_kwh}.
         # Keep-first semantics so we track h≈24+ ahead predictions, not h=1.
@@ -1458,9 +1457,7 @@ class EnergyForecast(hass.Hass):
 
     # ── Physics sensor history fetch (physics-ml-hybrid) ─────────────────────
 
-    def _fetch_physics_sensor_histories(
-        self, recent_only: bool = False, climate_dfs: dict[str, Any] | None = None, dhw_df: Any = None
-    ) -> None:
+    def _fetch_physics_sensor_histories(self, recent_only: bool = False, dhw_df: Any = None) -> None:
         """Fetch (or, hourly, lightly refresh) the additional sensor histories the
         physics model needs.
 
@@ -1482,14 +1479,8 @@ class EnergyForecast(hass.Hass):
         on. A failed or empty recent fetch never regresses an already-good value —
         it just leaves the attribute unchanged for this cycle.
 
-        `climate_dfs`: the caller's already-fetched climate data for this cycle
-        (`_retrain()`'s `climate_dfs` local, or `_update_sensors()`'s
-        `climate_recent`). When a room_thermostats[].climate_entity is a key in
-        this dict, reuse it instead of a second independent HA history fetch +
-        on-disk cache file (#89). Omit (or pass a dict missing the entity) to
-        fall back to the original independent-fetch behavior — used by
-        `_recalibrate_physics_cb`'s on-demand service call, which has no such
-        already-fetched data available.
+        Room-thermostat climate histories are not fetched here (#130): physics has no
+        climate consumer since the heating removal, so that copy was write-only.
 
         `dhw_df`: the caller's already-fetched DHW DataFrame (`_retrain()`'s `dhw_df`
         local, or `_update_sensors()`'s `dhw_recent`). When `physics.dhw_tank_temp_sensor`
@@ -1500,14 +1491,12 @@ class EnergyForecast(hass.Hass):
         if not recent_only:
             self._physics_dhw_tank_df: Any = None
             self._physics_heating_buffer_df: Any = None
-            self._physics_climate_dfs: dict[str, Any] = {}
 
         if self._physics_model is None:
             return
 
         cfg = self._physics_config
         generic_fetch = ha_data.fetch_recent_generic_sensor if recent_only else ha_data.fetch_generic_sensor_history
-        climate_fetch = ha_data.fetch_recent_climate if recent_only else ha_data.fetch_climate_history
         verb = "recent" if recent_only else "history"
 
         def _keep_or_replace(current: Any, df: Any) -> Any:
@@ -1540,27 +1529,6 @@ class EnergyForecast(hass.Hass):
                 self._physics_heating_buffer_df = _keep_or_replace(self._physics_heating_buffer_df, df)
             except (OSError, KeyError, ValueError) as exc:
                 _LOGGER.warning("Physics heating buffer %s %s fetch failed: %s", entity_id, verb, exc)
-
-        for rt in self._room_thermostats:
-            climate_entity = rt["climate_entity"]
-            if climate_dfs is not None and climate_entity in climate_dfs:
-                try:
-                    self._physics_climate_dfs[climate_entity] = _keep_or_replace(
-                        self._physics_climate_dfs.get(climate_entity), climate_dfs[climate_entity]
-                    )
-                # Broader except than the fetch path below: reused data is arbitrary
-                # caller-supplied input (could be None/malformed), not a guaranteed DataFrame.
-                except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
-                    _LOGGER.warning("Physics room climate %s reuse failed: %s", climate_entity, exc)
-                continue
-            climate_path = self._climate_cache_path(climate_entity)
-            try:
-                climate_df = climate_fetch(self, climate_entity, climate_path, timezone=self._timezone)
-                self._physics_climate_dfs[climate_entity] = _keep_or_replace(
-                    self._physics_climate_dfs.get(climate_entity), climate_df
-                )
-            except (OSError, KeyError, ValueError) as exc:
-                _LOGGER.warning("Physics room climate %s %s fetch failed: %s", climate_entity, verb, exc)
 
     def _recalibrate_physics_cb(self, namespace: str, domain: str, service: str, kwargs: dict) -> None:
         """AppDaemon service `energy_forecast/recalibrate_physics`: manually trigger a physics
@@ -1955,8 +1923,8 @@ class EnergyForecast(hass.Hass):
             else None
         )
 
-        # ── Physics: fetch DHW tank / heating buffer / COP / room-thermostat histories ──
-        self._fetch_physics_sensor_histories(climate_dfs=climate_dfs, dhw_df=dhw_df)
+        # ── Physics: fetch DHW tank / heating buffer histories ──
+        self._fetch_physics_sensor_histories(dhw_df=dhw_df)
 
         train_kwargs = dict(
             energy_df=baseline_df,
@@ -2154,9 +2122,9 @@ class EnergyForecast(hass.Hass):
             except (OSError, KeyError, ValueError) as exc:
                 _LOGGER.warning("Heating active %s recent fetch failed: %s", self._heating_active_entity, exc)
 
-        # ── Physics: keep DHW tank / heating buffer / COP / room-thermostat data
+        # ── Physics: keep DHW tank / heating buffer data
         # fresh every hourly cycle, independent of the weekly/adaptive retrain ──
-        self._fetch_physics_sensor_histories(recent_only=True, climate_dfs=climate_recent, dhw_df=dhw_recent)
+        self._fetch_physics_sensor_histories(recent_only=True, dhw_df=dhw_recent)
 
         # ── Heating active projection (setpoint hysteresis) ──────────────────
         heating_active_series = None
