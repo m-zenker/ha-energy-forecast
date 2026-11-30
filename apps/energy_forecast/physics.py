@@ -77,7 +77,6 @@ def _default_schedule() -> dict[str, Any]:
         "legionella_dow": 2,
         "legionella_hour": 14,
         "T_dhw_lower": 45.0,
-        "dhw_tank_volume_l": 200,
         "committed_override": None,
         "override_history": [],
     }
@@ -235,6 +234,9 @@ class ThermalPhysicsModel:
         self._calib = {**calib_defaults, **_read_json_or_default(self._calibration_path, calib_defaults)}
         schedule_defaults = _default_schedule()
         self._schedule = {**schedule_defaults, **_read_json_or_default(self._schedule_path, schedule_defaults)}
+        # #94: older schedule files carry a stale dhw_tank_volume_l copy; the config value is the
+        # volume of record, so drop it here and the next atomic write cleans the file.
+        self._schedule.pop("dhw_tank_volume_l", None)
 
         self._tau_hours: float | None = None  # set externally by Plan B from EnergyForecastModel._tau_hours
 
@@ -733,7 +735,6 @@ class ThermalPhysicsModel:
             "legionella_dow": legionella_dow,
             "legionella_hour": legionella_hour,
             "T_dhw_lower": t_dhw_lower,
-            "dhw_tank_volume_l": self._schedule["dhw_tank_volume_l"],
         }
 
     def _check_legionella_stability(self, new_dow: int, new_hour: int) -> bool:

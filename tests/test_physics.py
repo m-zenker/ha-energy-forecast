@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -43,7 +45,18 @@ class TestSkeletonAndIO:
         pm = ThermalPhysicsModel(tmp_path / "models", DEFAULT_CONFIG)
         assert pm._schedule["T_dhw_upper"] == 55.0
         assert pm._schedule["T_legionella"] == 60.0
-        assert pm._schedule["dhw_tank_volume_l"] == 200
+        assert "dhw_tank_volume_l" not in pm._schedule
+
+    def test_stale_schedule_volume_dropped_on_load(self, tmp_path):
+        """#94: an older physics_schedule.json carries a stale dhw_tank_volume_l copy; it must not
+        leak into _schedule, and the config value (not the file) stays the volume of record."""
+        model_dir = tmp_path / "models"
+        model_dir.mkdir()
+        _atomic_write_json(model_dir / "physics_schedule.json", {"T_dhw_upper": 57.0, "dhw_tank_volume_l": 200})
+        pm = ThermalPhysicsModel(model_dir, {**DEFAULT_CONFIG, "dhw_tank_volume_l": 400})
+        assert "dhw_tank_volume_l" not in pm._schedule
+        assert pm._schedule["T_dhw_upper"] == 57.0
+        assert pm._config["dhw_tank_volume_l"] == 400
 
     def test_atomic_write_then_read_roundtrip(self, tmp_path):
         path = tmp_path / "calib.json"
@@ -871,6 +884,7 @@ class TestInferDhwSchedule:
         assert result["legionella_dow"] == 2  # Wednesday
         assert result["legionella_hour"] == 14
         assert result["T_legionella"] > result["T_dhw_upper"]
+        assert "dhw_tank_volume_l" not in result  # #94: vestigial echo of the schedule's own copy
 
     def test_insufficient_data_returns_none(self, tmp_path):
         pm = ThermalPhysicsModel(tmp_path / "models", DEFAULT_CONFIG)
@@ -1031,6 +1045,32 @@ class TestCommittedDhwSchedule:
         pm2 = ThermalPhysicsModel(model_dir, DEFAULT_CONFIG)
         assert pm2._schedule["committed_override"] == {"legionella": ["2026-06-25", 22]}
         assert len(pm2._schedule["override_history"]) == 1  # new: side effect of commit
+
+    def _write_stale_schedule(self, model_dir, **extra):
+        model_dir.mkdir()
+        _atomic_write_json(
+            model_dir / "physics_schedule.json", {"T_dhw_upper": 57.0, "dhw_tank_volume_l": 200, **extra}
+        )
+
+    def test_stale_schedule_volume_not_written_back(self, tmp_path):
+        """#94: the next schedule write must clean the stale key off the live file."""
+        model_dir = tmp_path / "models"
+        self._write_stale_schedule(model_dir)
+        pm = ThermalPhysicsModel(model_dir, {**DEFAULT_CONFIG, "dhw_tank_volume_l": 400})
+        pm.commit_dhw_schedule({"legionella": ("2026-06-25", 22)})
+        on_disk = json.loads((model_dir / "physics_schedule.json").read_text())
+        assert "dhw_tank_volume_l" not in on_disk
+        assert on_disk["T_dhw_upper"] == 57.0
+
+    def test_schedule_overrides_survive_volume_drop(self, tmp_path):
+        """Regression guard: dropping the stale key must not disturb the override state."""
+        model_dir = tmp_path / "models"
+        committed = {"legionella": ["2026-06-25", 22]}
+        history = [{"kind": "legionella", "value": ["2026-06-20", 14]}]
+        self._write_stale_schedule(model_dir, committed_override=committed, override_history=history)
+        pm = ThermalPhysicsModel(model_dir, DEFAULT_CONFIG)
+        assert pm._schedule["committed_override"] == committed
+        assert pm._schedule["override_history"] == history
 
 
 class TestCommitDhwScheduleMergeSemantics:
