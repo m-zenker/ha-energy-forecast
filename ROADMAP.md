@@ -617,7 +617,7 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 | #22 | EV SoC / charging state feature | EV hours are subtracted from training target — SoC has no signal to learn. Revisit if EV load is re-included. |
 | #40 | Home battery SoC as feature | Unblocked (battery live since 2026-07-16); revisit if residuals show SoC correlation. |
 | #24 | Electricity spot price feature | Fixed flat tariff — out of scope. |
-| #94 | Remove vestigial `dhw_tank_volume_l` in `physics_schedule.json` | Dead duplicate of the `physics:` config value (`self._config`, correctly 400L, actually used by `_dhw_kwh_series`) — the schedule file's own copy (currently 200) is only ever echoed back into itself by the autonomous legionella-schedule-learning code, never read by the computation. No functional impact, but misleading if the file is inspected directly (caught 2026-08-18 during hem's DHW boost spec review). Clean up opportunistically next time `physics.py`'s schedule-writing code (`_check_legionella_stability`/schedule-learning path, ~line 684) is touched — not worth a dedicated pass on its own. |
+| #94 | Remove vestigial `dhw_tank_volume_l` in `physics_schedule.json` | Dead duplicate of the `physics:` config value (`self._config`, correctly 400L, actually used by `_dhw_kwh_series`) — the schedule file's own copy (currently 200) is only ever echoed back into itself by the autonomous legionella-schedule-learning code, never read by the computation. No functional impact, but misleading if the file is inspected directly (caught 2026-08-18 during hem's DHW boost spec review). Clean up opportunistically next time `physics.py`'s schedule-writing code (`_check_legionella_stability`/schedule-learning path, ~line 684) is touched — not worth a dedicated pass on its own. **Done 2026-11-30** on `fix/dead-code-130-94` (bundled with #130), awaiting merge to `train/next`. |
 
 ---
 
@@ -638,7 +638,7 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 | 22 | EV SoC | high (EV) | 4 h | deferred |
 | 40 | Battery SoC | medium (battery) | 1 h | deferred |
 | 24 | Spot price | n/a | — | out of scope |
-| 94 | Remove vestigial `dhw_tank_volume_l` duplicate | none (dead field) | 10 min | opportunistic — clean up next time adjacent code is touched |
+| 94 | Remove vestigial `dhw_tank_volume_l` duplicate | none (dead field) | 10 min | done 2026-11-30 on `fix/dead-code-130-94` (with #130), awaiting merge to `train/next` |
 | 96 | Cooling mode / AC support (tropical climates) | n/a for personal use; HACS-relevant | 1 day+ | long-term — community PR candidate, see Discussion #20 |
 | 99 | Heating-season follow-ups (bias recheck + deferred review minors) | low-medium | 2–3 h | bias recheck folded into the cold-onset C verdict (10-21 check not met; recheck ≥ 10-25); minors opportunistically |
 | 100 | Cumulative-kWh history from HA long-term statistics | robustness for high-frequency meters (community-reported) | ~1 day + 2 h spike | long-term — after the GitHub #24 short-term fix; spike websocket access first |
@@ -671,7 +671,7 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 | 127 | Open-window down-weighting on/off backtest | verifies the 0.5x weight pays off | S | follow-up of physics heating removal (2026-11-16); low |
 | 128 | DHW draw calibration (`Q_dhw_daily` 2.79 vs sub-meter about 0.83 kWh/day) | DHW tank model accuracy | S–M | follow-up of physics heating removal (2026-11-16); low |
 | 129 | Move open-window detection into `model.py` and decouple `model.py` from `physics.py` | structure only | M | follow-up of physics heating removal (2026-11-16); low |
-| 130 | Drop write-only room-thermostat/climate history fetch in `_fetch_physics_sensor_histories` (`_physics_climate_dfs` is write-only after the physics removal; `recalibrate_physics` fetches ~10 unused climate histories) | behaviour-neutral cleanup | S | follow-up of physics heating removal (2026-11-16); deferred from the removal change; low |
+| 130 | Drop write-only room-thermostat/climate history fetch in `_fetch_physics_sensor_histories` (`_physics_climate_dfs` is write-only after the physics removal; `recalibrate_physics` fetches ~10 unused climate histories) | behaviour-neutral cleanup | S | follow-up of physics heating removal (2026-11-16); deferred from the removal change; low. **Done 2026-11-30** on `fix/dead-code-130-94` (with #94), awaiting merge to `train/next`. |
 
 **Cold-onset sequencing (agreed 2026-10-17).** Every forecast-changing step waits for the one before it, so each effect stays attributable:
 0. ✅ v0.11.16 on main (weather dtype fix, Rule 3) — released 2026-10-19 (cf28443), independent of everything below.

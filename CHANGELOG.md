@@ -16,6 +16,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `apps/energy_forecast/energy_forecast.py` — the physics sensor refresh no longer fetches history for the `room_thermostats[].climate_entity` entries (#130). That copy has had no reader since the physics heating removal, so `recalibrate_physics` and every hourly cycle now make fewer HA history calls. Forecasts are unchanged. `climate_<entity>.csv` caches are no longer refreshed for thermostat entities that are not in `climate_entities`.
+- `apps/energy_forecast/physics.py` — dropped the unused `dhw_tank_volume_l` copy from `physics_schedule.json` (#94). The tank volume still comes from `physics.dhw_tank_volume_l` in your config, so forecasts are unchanged. An existing schedule file's stale copy is ignored on load and disappears the next time the file is written.
 - `backtest/capture_replay.py` — `replay_train()` can apply a backtest arm, and now raises if `train()` was skipped.
 - `backtest/README.md` — how to run and score the new arms. The #120 shadow now counts only days after 2026-11-25.
 - **DHW override correction trimmed to the override hour (#122).** When a DHW override (legionella or comfort boost) is committed via `set_dhw_schedule`, the published forecast now adds only that cycle's energy at the committed hour. The modelled knock-on effects later in the day (a second reheat about a day later, and negative "skipped reheat" hours) are no longer applied: on live data they made the forecast worse and produced hours forecast at exactly 0.0 kWh. Measured on 47 live updates with a pending override: 3 h-block error −0.021 kWh, hourly −0.024 kWh, exact-zero hours 45 → 0. Training is unchanged.
