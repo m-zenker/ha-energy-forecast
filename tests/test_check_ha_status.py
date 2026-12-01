@@ -6,6 +6,7 @@ importlib module-loading idiom used in ha-energy-manager's test suite.
 
 from __future__ import annotations
 
+import datetime
 import importlib.util
 import pathlib
 import sys
@@ -68,15 +69,38 @@ class TestCheckAddonStateFallback:
         assert status_module.check_addon_state_fallback({}) is None
 
 
-class TestCheckModelPhase:
-    def test_reads_model_phase_attribute(self, status_module):
-        states_by_id = status_module.index_by_entity_id(
-            [_state("sensor.ha_energy_forecast_energy_forecast_today", "12.3", {"model_phase": "physics_ml_blend"})]
-        )
-        assert status_module.check_model_phase(states_by_id) == "physics_ml_blend"
+class TestCheckForecastFreshness:
+    _NOW = datetime.datetime(2026, 12, 1, 16, 0, tzinfo=datetime.UTC)
 
-    def test_none_when_entity_missing(self, status_module):
-        assert status_module.check_model_phase({}) is None
+    def _states(self, status_module, last_updated: str) -> dict:
+        states_by_id = status_module.index_by_entity_id([_state(status_module.FORECAST_ENTITY, "12.3")])
+        states_by_id[status_module.FORECAST_ENTITY]["last_updated"] = last_updated
+        return states_by_id
+
+    def test_fresh_forecast(self, status_module):
+        result = status_module.check_forecast_freshness(
+            self._states(status_module, "2026-12-01T15:30:00+00:00"), self._NOW
+        )
+        assert result == "12.3 kWh, updated 30 min ago"
+
+    def test_stale_forecast_flagged(self, status_module):
+        result = status_module.check_forecast_freshness(
+            self._states(status_module, "2026-12-01T13:00:00+00:00"), self._NOW
+        )
+        assert result == "12.3 kWh, updated 180 min ago — STALE"
+
+    def test_clock_skew_noted(self, status_module):
+        result = status_module.check_forecast_freshness(
+            self._states(status_module, "2026-12-01T16:05:00+00:00"), self._NOW
+        )
+        assert result == "12.3 kWh, updated 0 min ago (clock skew: HA ahead of this host)"
+
+    def test_unreadable_last_updated(self, status_module):
+        result = status_module.check_forecast_freshness(self._states(status_module, "garbage"), self._NOW)
+        assert result == "12.3 (last_updated unreadable)"
+
+    def test_not_found_when_entity_missing(self, status_module):
+        assert status_module.check_forecast_freshness({}, self._NOW) == "not_found"
 
 
 class TestCheckSetupStatus:
@@ -95,17 +119,17 @@ class TestRenderStatusSection:
         section = status_module.render_status_section(
             run_ts="2026-07-13 14:32",
             addon_state="started",
-            model_phase="physics_ml_blend",
+            forecast="12.3 kWh, updated 30 min ago",
             setup_status="ok",
         )
         assert "## 2026-07-13 14:32" in section
         assert "**AppDaemon add-on**: started" in section
-        assert "**model_phase**: physics_ml_blend" in section
+        assert "**forecast_today**: 12.3 kWh, updated 30 min ago" in section
         assert "**setup_status**: ok" in section
 
-    def test_renders_missing_placeholder(self, status_module):
+    def test_renders_not_found(self, status_module):
         section = status_module.render_status_section(
-            run_ts="2026-07-13 14:32", addon_state="started", model_phase=None, setup_status="not_found"
+            run_ts="2026-07-13 14:32", addon_state="started", forecast="not_found", setup_status="not_found"
         )
-        assert "**model_phase**: MISSING" in section
+        assert "**forecast_today**: not_found" in section
         assert "**setup_status**: not_found" in section
