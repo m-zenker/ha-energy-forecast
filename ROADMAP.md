@@ -4,7 +4,7 @@ Current: **dev v0.12.1-alpha-3** (2026-11-30, deployed, 1581 tests; #130/#94 dea
 
 ---
 
-## Next Steps (as of 2026-11-19)
+## Next Steps (as of 2026-12-01)
 
 Start here. Everything below this section is detail and history.
 
@@ -21,7 +21,7 @@ Start here. Everything below this section is detail and history.
 | 5 | Audit batch, track B: #113 Phase 2 reconstruction and physics past tail (closed 2026-11-16: Phase 2 removed) → #120 `drop_feature_groups` flag (default off) | one session per phase | **done**, shipped alpha-41 (2026-11-15): #113 (a55c46b) and #120 flag + shadow tooling; the #120 shadow itself is step 9 | can run beside track A |
 | 6 | Audit batch, track C: #116 retrain age read in the wrong time zone | one session | **done**, shipped alpha-41 (2026-11-15); live retrain-age check PASS | independent |
 | 7 | Ship the rest of the batch (#113, #116, #118, #120; alpha-41, shipped 2026-11-15 evening, 3afc50c). #117 and #114 are already live since alpha-40, so the `"actuals_basis": "target"` marker and the `mae_*` step date from the alpha-40 migration (2026-11-14), not from this ship: use that time as the #118 gate anchor. Confirm the marker and the one-time migration log line if the dawn check is still open | `/pm evening` | **done** — alpha-41 2026-11-15 (3afc50c); marker present, migration confirmed by code path (the log line had left the 100-line log buffer) | steps 4–6 |
-| 8 | Read the cold-day gate on live data: `python -m backtest.live_gate data --since "<anchor>"` | owner / PM | — | step 7 and ≥ 14 cold days on the new actuals |
+| 8 | Read the cold-day gate on live data: `python -m backtest.live_gate data --since "<anchor>"` | owner / PM | **read 2026-12-01: INCONCLUSIVE, 13 of 14 cold days** (anchor 2026-11-14 20:51, alpha-40 startup retrain; scored 11-16..11-30). Pooled cold-day bias **+4.60 kWh/day = +19.9 %** (limit −12 … +6 %), naive −16.4 %; 11 of 13 cold days over-forecast. All 15 days: hourly MAE 0.524 vs naive 0.509 (live worse), 3 h 0.895 vs 0.898, daily abs 4.17 vs 4.82. From the alpha-43 physics-removal deploy (2026-11-17 19:00): 12 cold days, +20.9 %. Weather cache `data/regime_backtest_weather.pkl` extended with archive data to 11-29 (backup `.bak-2026-12-01`); without it 11-21..11-23 were unclassified. **Re-read on 2026-12-02 or later**: the 14th cold day (12-01) completes then, and a FAIL is near-certain at this margin | step 7 and ≥ 14 cold days on the new actuals |
 | 9 | #120 shadow: walk-forward `base jit droptp droptp_nb`, plus per-day relative bias (Σ(forecast − actual) / Σ actual) against daily mean outdoor temperature, live and per arm (owner 2026-11-29), then decide the flip | owner | — | step 5 and ≥ 14 capture days after 2026-11-25 (earliest 2026-12-10; moved from 11-27 by owner 2026-11-25) |
 | 10 | **Closed 2026-11-16** (continues offline only; a PASS re-enters as an ML feature). #105: merge `train/next` into `feat/ua-eff-daily`, build the harness items listed in the criteria draft, run the verdict once | plan to be written | criteria approved and frozen 2026-11-14 | steps 4, 5, 8 (gate PASS) and the minimum data: ≥ 14 cold days in ≥ 4 weeks, ≥ 8 low-edge days, ≥ 3 days ≤ 5 °C |
 | 11 | #124 verify override history against the tank before training replay | shipped alpha-42 2026-11-16 (own window, without the #120 flip or #105); deployed; first retrain ran 2026-11-17 18:19 (alpha-43 startup retrain, override_history 34 of 52 replayed; `memory/project_physics_removal_deploy_note.md`) | live check 2026-11-16: 48 → 34 replayed | none |
@@ -178,7 +178,7 @@ With `baseline_mode: true` the model trains on consumption minus the dishwasher,
 
 ### #118 — Replace the Cold-Day Bias Gate
 
-**Priority:** High. **Status:** decided 2026-11-13; `wf_score.cold_gate()` exists for walk-forward rows; the gate on live `pred_history.json` is implemented in `backtest/live_gate.py` (shipped alpha-41 2026-11-15, plan `docs/superpowers/plans/2026-11-14-audit-batch-3-relative-cold-day-gate.md`); no valid reading yet (needs the #117 marker in a fresh `data/` pull, ≥ 14 cold days and weather covering them). Cold day = daily mean ≤ 10 °C, as in the audit (owner, 2026-11-14); the old script's < 13.5 °C is dropped.
+**Priority:** High. **Status:** decided 2026-11-13; `wf_score.cold_gate()` exists for walk-forward rows; the gate on live `pred_history.json` is implemented in `backtest/live_gate.py` (shipped alpha-41 2026-11-15, plan `docs/superpowers/plans/2026-11-14-audit-batch-3-relative-cold-day-gate.md`); first reading 2026-12-01: INCONCLUSIVE at 13 of 14 cold days, pooled cold-day bias +19.9 % (far above the +6 % limit; see Next Steps step 8). The weather cache must cover the scored days: the archive lags about 5 days and the tool fetches only a 7-day tail, so extend `data/regime_backtest_weather.pkl` from the archive before a reading. Cold day = daily mean ≤ 10 °C, as in the audit (owner, 2026-11-14); the old script's < 13.5 °C is dropped.
 
 New gate: pooled cold-day bias within −12 % to +6 % of mean daily consumption, over at least 14 cold days, on appliance-free actuals (#117). Fewer days is INCONCLUSIVE. It replaces [−3, +1] kWh/day, which was shaped around an expected −2 kWh/day residual from fix C. Reasons: load runs from about 16 kWh/day in autumn to over 30 in winter; a median-like forecast is expected to sit 5–7 % low; daily error is about 2 kWh, so a 7-day mean has a standard error near 0.75 kWh/day, and the retrain jitter alone moves daily |bias| by up to 13 %. Current code replayed: +0.49 kWh/day on 16 cold days in 10-01..11-03 (about +3 %); +1.76 on 7 cold days in 11-04..11-12 (about +9 %, inconclusive).
 
@@ -357,6 +357,8 @@ A full HA custom component with UI-driven setup wizard (entity picker, lat/lon a
 
 ### #91 — Daily Update-Check + Notification
 
+**Status:** DONE. Shipped dev v0.12.0-alpha-10 (2026-08-08, cbc091c); on `main` since v0.12.0. Config key `update_check_enabled`.
+
 **Context:** Other users are expected to stay on `main`, which only receives stable releases (merged from `dev` after a local test period) — so a GitHub-release-based check gives them a quiet, reliable "you're behind" signal without needing to watch the repo themselves.
 
 **Design:**
@@ -513,6 +515,8 @@ Lag-feature pollution to the following day is modest (~0.1–0.3 kWh/h for 24–
 ---
 
 ### #97 — Open-Meteo Archive Retry/Backoff on Transient 5xx
+
+**Status:** DONE. Shipped v0.11.15 (2026-10-06, a8327d7): 3 retries, 2/4/8 s backoff on 5xx, 429 and timeouts.
 
 **Source:** GitHub Issue #21 (2026-09-17) — a user hit a 503 from the Open-Meteo archive API during backfill/retrain. The reporter's diagnosis (`sunshine_duration` being daily-only) was verified wrong by replaying the exact request; the real gap is that `weather.fetch_historical_weather()` has no retry on transient 5xx/timeouts, so one flaky response fails the whole fetch.
 
