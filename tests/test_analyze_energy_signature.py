@@ -191,3 +191,95 @@ def test_compare_nonpositive_expected_returns_none(sig):
     daily = pd.concat([_daily("2026-01-01", 28, seed=17), _daily("2026-01-29", 28, seed=18)])
     daily["dhw_kwh"] = 0.0
     assert sig.compare(daily, "dhw_kwh", CUR, REF) is None
+
+
+# ── Task 3: windows / render / walk / main ────────────────────────────────────
+
+T = pd.Timestamp
+
+
+def test_windows_dates(sig):
+    w = sig.windows(T("2026-11-30"))
+    assert w["week"] == ((T("2026-11-24"), T("2026-11-30")), (T("2026-10-27"), T("2026-11-23")))
+    assert w["month"][0] == (T("2026-11-03"), T("2026-11-30"))
+    assert w["month"][1] == (T("2026-10-06"), T("2026-11-02"))
+    assert w["year"][0] == (T("2026-11-03"), T("2026-11-30"))
+    assert w["year"][1] == (T("2025-10-21"), T("2025-12-15"))
+
+
+def _comparison(sig, **kw):
+    base = dict(
+        col="total_kwh",
+        actual_kwh=106.4,
+        expected_kwh=100.0,
+        delta_pct=6.4,
+        ci_low_pct=2.0,
+        ci_high_pct=10.8,
+        raw_delta_pct=-8.2,
+        temp_mean_cur=7.0,
+        temp_mean_ref=2.8,
+        n_cur=28,
+        n_ref=56,
+        extrapolated=False,
+        signature=None,
+    )
+    base.update(kw)
+    return sig.Comparison(**base)
+
+
+def test_render_despite_sentence(sig):
+    assert sig.render("year", _comparison(sig)) == (
+        "Compared with a year ago you used 8% less energy, but it was 4.2 °C warmer — weather-adjusted that is 6% more."
+    )
+
+
+def test_render_week_component_extrapolated(sig):
+    c = _comparison(sig, col="heating_kwh", delta_pct=-12.4, ci_low_pct=-20.0, ci_high_pct=-5.0, extrapolated=True)
+    assert sig.render("week", c) == (
+        "Last 7 days: 12% less heating energy than your previous 4 weeks would predict at this weather"
+        " (7.0 °C vs 2.8 °C) (outside the reference temperature range — rough)."
+    )
+
+
+def test_render_not_significant_returns_none(sig):
+    assert sig.render("month", _comparison(sig, ci_low_pct=-1.0)) is None
+
+
+def test_walk_counts_rows(sig):
+    daily = _daily("2026-01-01", 90, seed=20)
+    w = sig.walk(daily, ["total_kwh"])
+    assert set(w["kind"]) == {"week", "month"}
+    assert (w["kind"] == "week").sum() == 74  # first end date with ≥ 10 reference days: start + 16
+    assert {"end", "kind", "col", "delta_pct", "ci_low_pct", "ci_high_pct", "significant"} <= set(w.columns)
+
+
+def _write_data_dir(d: pathlib.Path, days: int = 70) -> None:
+    ts = pd.date_range("2026-01-01", periods=24 * days, freq="h")
+    rng = np.random.default_rng(30)
+    temp = 5.0 + 5.0 * np.sin(np.arange(len(ts)) / 24 / 5) + rng.normal(0, 1, len(ts))
+    pd.DataFrame({"timestamp": ts, "gross_kwh": 0.5 + 0.05 * np.maximum(0, 15 - temp)}).to_csv(
+        d / "energy_history.csv", index=False
+    )
+    pd.DataFrame(columns=["start", "end", "reason"]).to_csv(d / "excluded_ranges.csv", index=False)
+    zero = pd.DataFrame({"timestamp": [ts[0]], "kwh": [0.0]})
+    for name in [
+        "solar_production.csv",
+        "grid_export.csv",
+        "battery_charge.csv",
+        "battery_discharge.csv",
+        "ev_se_one_ev_charger_192_168_1_128_total_energy.csv",
+        "sub_spulmaschine_energy_consumption.csv",
+        "sub_waschmaschine_energy_consumption.csv",
+        "sub_tumbler_energy_consumption.csv",
+    ]:
+        zero.to_csv(d / name, index=False)
+    (d / "apps.yaml").write_text("energy_forecast:\n  ev_charging_threshold_kwh: 7\n")
+    pd.DataFrame({"timestamp": ts, "temp_c": temp}).to_pickle(d / "regime_backtest_weather.pkl")
+
+
+def test_main_smoke(sig, tmp_path, capsys):
+    _write_data_dir(tmp_path)
+    assert sig.main(["--data-dir", str(tmp_path), "--walk"]) == 0
+    out = capsys.readouterr().out
+    assert "week" in out
+    assert "insights per day" in out
