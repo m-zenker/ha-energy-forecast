@@ -177,6 +177,53 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   `env.py`): any edit there makes the window mixed, so delete `rows/` and let it replay.
 - `backtest/shadow_nightly.sh` pulls new captures and runs this. It takes a lock and keeps 30 logs.
 
+## EM decision rule
+
+The rule that decides between shadow arms (owner-approved 2026-12-01). It replaces `shadow_verdict` (#120) and
+`candidate_verdict` as the deciding verdict. `shadow score` still prints both, for reference only.
+
+```bash
+PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m backtest.em_score \
+    data/captures --out data/backtest/shadow [--out data/backtest/shadow_combo] [--since 2026-11-26]
+```
+
+Why: ha-energy-manager reads hef only as 3 h blocks. Price timing splits a block evenly into hours, and `next_1h`
+is only logged. Its decisions add errors up over two windows:
+- **Daytime 09–18 h (solar surplus):** price-timing dawn plan, EV planner (load P90), appliance scheduler (P50 + risk
+  × (P90 − P50)), balancing window, peak-shave guard.
+- **Night 18–09 h (drain to sunrise):** balancing-deferral headroom, backup reserve.
+
+The SOC trajectory and DHW-boost ranking use both windows. A daily total that comes out right because the day is
+under-forecast and the night over-forecast misleads both windows. So hourly MAE is not a criterion, and daily bias is
+only a guardrail.
+
+`wf_score.em_windows` scores the two runs EM decides on:
+- The **06 h** run (`today@06`) covers today 09–18 h and the night after it.
+- The **18 h** run (`tomorrow@18`) covers tonight 18–09 h and tomorrow 09–18 h.
+
+`wf_score.em_verdict` judges each run on three metrics: day-window |error|, night-window |error| and 3 h MAE.
+
+**PASS needs all of these:**
+- **Non-inferior on every metric:** the arm's mean minus base's mean is at most max(3 % of base, 0.2 kWh, `s1`'s
+  distance from base). The seed noise counts in both directions; this was amended on 2026-12-01, before the 14-day
+  reading.
+- **Better on at least one metric:** the arm is lower than base by more than `s1`'s distance from base, and the
+  day-bootstrap 95 % CI is below 0.
+- **Guardrails:** block P90 exceedance ≤ 15 % in each run; the #118 bias is inside −12 … +6 %, or at most half of
+  base's distance from that band (pooled over cold days when there are at least 5, else over all days); next-day swing
+  is no higher than base's.
+
+Fewer than 14 origin days in a run, or no `s1` rows, gives INCONCLUSIVE. Arms are ranked by `score`: mean day + night
+|error| summed over both runs, about the kWh the battery plan gets wrong. The block P90 is the sum of the hourly upper
+bounds, which approximates the block band hef publishes.
+
+The rule was written after the first four scored days (2026-11-26..29) had been seen. A PASS that depends on those
+days needs the later days to agree.
+
+`backtest/experiments/combo_arms.py` replays stacked arms (`droptp_nb` with `shapecl` and/or `clrecent`) into a separate
+folder. It registers them at runtime, so the hashed arm code and the live window stay unchanged. Score both folders
+together.
+
 ## Gate on live data
 
 ```
