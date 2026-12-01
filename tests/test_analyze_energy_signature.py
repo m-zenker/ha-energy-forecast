@@ -283,3 +283,47 @@ def test_main_smoke(sig, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "week" in out
     assert "insights per day" in out
+
+
+# ── Final review fixes ────────────────────────────────────────────────────────
+
+
+def test_build_daily_component_starting_midday_is_nan(sig):
+    energy = _hourly("2026-03-18", 48, 1.0)
+    weather = _weather({"2026-03-18": 5.0, "2026-03-19": 5.0})
+    heating = _hourly("2026-03-18 12:00", 36, 0.5, col="kwh")
+    d = sig.build_daily(energy, weather, {"heating": heating, "dhw": None, "appliances": None})
+    assert np.isnan(d.loc["2026-03-18", "heating_kwh"])
+    assert d.loc["2026-03-19", "heating_kwh"] == 12.0
+
+
+def test_build_daily_dense_component_gap_is_nan(sig):
+    energy = _hourly("2026-03-24", 48, 1.0)
+    weather = _weather({"2026-03-24": 5.0, "2026-03-25": 5.0})
+    dhw = _hourly("2026-03-24", 48, 0.1, col="kwh")
+    dhw = dhw[~dhw["timestamp"].between(T("2026-03-25 02:00"), T("2026-03-25 05:00"))]
+    d = sig.build_daily(energy, weather, {"heating": None, "dhw": dhw, "appliances": None})
+    assert d.loc["2026-03-24", "dhw_kwh"] == pytest.approx(2.4)
+    assert np.isnan(d.loc["2026-03-25", "dhw_kwh"])
+    assert np.isnan(d.loc["2026-03-25", "rest_kwh"])
+
+
+def test_build_daily_sparse_appliances_missing_hours_are_zero(sig):
+    energy = _hourly("2026-03-24", 24, 1.0)
+    weather = _weather({"2026-03-24": 5.0})
+    appl = pd.DataFrame({"timestamp": [T("2026-03-24 00:00"), T("2026-03-24 10:00")], "kwh": [0.0, 0.5]})
+    d = sig.build_daily(energy, weather, {"heating": None, "dhw": None, "appliances": appl})
+    assert d.loc["2026-03-24", "appliances_kwh"] == pytest.approx(0.5)
+
+
+def test_compare_near_zero_expected_returns_none(sig):
+    daily = pd.concat([_daily("2026-01-01", 28, 0, 0, seed=21), _daily("2026-01-29", 28, seed=22)])
+    daily["heating_kwh"] = 0.0
+    daily.loc[REF[0] : REF[1], "heating_kwh"] = 0.02
+    daily.loc[CUR[0] : CUR[1], "heating_kwh"] = 5.0
+    assert sig.compare(daily, "heating_kwh", CUR, REF) is None
+
+
+def test_walk_records_extrapolated(sig):
+    w = sig.walk(_daily("2026-01-01", 60, seed=23), ["total_kwh"])
+    assert "extrapolated" in w.columns

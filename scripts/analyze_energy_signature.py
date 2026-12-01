@@ -26,6 +26,8 @@ MIN_REF_DAYS = 10  # fewer reference days → no signature
 MIN_HEATING_DAYS = 5  # reference days with hdd > 0.5 needed to fit a slope
 MIN_HDD_STD = 1.0  # reference hdd spread needed to fit a slope
 MIN_CUR_COVERAGE = 0.7  # share of current-window calendar days that must have data
+MIN_EXPECTED_KWH_PER_DAY = 0.5  # below this a % change is meaningless (e.g. heating in late summer)
+DENSE_COMPONENTS = ("heating", "dhw")  # meters with a row every hour: a missing hour is a gap, not 0 kWh
 HEATING_CSV = "sub_em_kermi_bridge_kermi_electricity_heating.csv"
 DHW_CSV = "sub_em_kermi_bridge_kermi_electricity_dhw.csv"
 KINDS = ("week", "month", "year")
@@ -45,8 +47,9 @@ def build_daily(
 
     *energy* is the live baseline target (EV and appliances removed); appliances are added back into
     ``total_kwh``. Component hours are restricted to the target's hours so both scale alike. A component is
-    NaN on days before its first timestamp. Days with fewer than *min_hours* target hours are dropped; the
-    rest are scaled to 24 h.
+    NaN on days before its first timestamp; a dense component (row every hour) is also NaN on days where it lacks any of
+    the target's hours. Sparse components (appliances) treat missing hours as 0 kWh. Days with fewer than
+    *min_hours* target hours are dropped; the rest are scaled to 24 h.
     """
     e = energy[["timestamp", "gross_kwh"]].copy()
     e["timestamp"] = pd.to_datetime(e["timestamp"])
@@ -61,10 +64,13 @@ def build_daily(
             continue
         c = df[["timestamp", "kwh"]].copy()
         c["timestamp"] = pd.to_datetime(c["timestamp"])
-        first = c["timestamp"].min().normalize()
+        first = c["timestamp"].min().normalize()  # dense meters starting mid-day are caught by the gap rule below
         c = c[c["timestamp"].isin(e["timestamp"])]
-        daily = c.groupby(c["timestamp"].dt.normalize())["kwh"].sum().reindex(out.index).fillna(0.0)
+        grouped = c.groupby(c["timestamp"].dt.normalize())["kwh"]
+        daily = grouped.sum().reindex(out.index).fillna(0.0)
         daily[out.index < first] = np.nan
+        if name in DENSE_COMPONENTS:
+            daily[grouped.size().reindex(out.index).fillna(0) < out["hours"]] = np.nan
         out[col] = daily
 
     out["total_kwh"] = out["gross"] + out["appliances_kwh"].fillna(0.0)
@@ -160,7 +166,7 @@ def compare(
         return None
     X = np.column_stack([np.ones(len(cur)), cur["hdd"].to_numpy(float)])
     expected = float((X @ np.array([s.intercept, s.slope])).sum())
-    if expected <= 0:
+    if expected < MIN_EXPECTED_KWH_PER_DAY * len(cur):
         return None
     actual = float(cur[col].sum())
     x_sum = X.sum(axis=0)
@@ -253,9 +259,10 @@ def walk(daily: pd.DataFrame, cols: list[str], min_effect_pct: float = 5.0) -> p
                         ci_low_pct=c.ci_low_pct,
                         ci_high_pct=c.ci_high_pct,
                         significant=c.significant(min_effect_pct),
+                        extrapolated=c.extrapolated,
                     )
                 )
-    cols_out = ["end", "kind", "col", "delta_pct", "ci_low_pct", "ci_high_pct", "significant"]
+    cols_out = ["end", "kind", "col", "delta_pct", "ci_low_pct", "ci_high_pct", "significant", "extrapolated"]
     return pd.DataFrame(rows, columns=cols_out)
 
 
@@ -278,8 +285,8 @@ def _load(data_dir: Path, fetch_tail: bool, hdd_base: float) -> pd.DataFrame:
     return build_daily(inputs.energy, weather, comps, hdd_base=hdd_base)
 
 
-def _fmt(kind: str, c: Comparison) -> str:
-    flags = ("*" if c.significant() else " ") + ("x" if c.extrapolated else " ")
+def _fmt(kind: str, c: Comparison, min_effect_pct: float) -> str:
+    flags = ("*" if c.significant(min_effect_pct) else " ") + ("x" if c.extrapolated else " ")
     return (
         f"  {kind:<6}{c.col:<16}{c.actual_kwh:>9.1f}{c.expected_kwh:>9.1f}{c.delta_pct:>+8.1f}"
         f"  [{c.ci_low_pct:>+6.1f}, {c.ci_high_pct:>+6.1f}]{c.raw_delta_pct:>+8.1f}"
@@ -318,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             c = compare(daily, col, cur, ref)
             if c is None:
                 continue
-            print(_fmt(kind, c))
+            print(_fmt(kind, c, args.min_effect))
             text = render(kind, c, args.min_effect)
             if text:
                 sentences.append(text)
@@ -327,22 +334,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.walk:
         w = walk(daily, cols, args.min_effect)
-        print(f"\nWalk over {w['end'].nunique()} end dates (min effect {args.min_effect:g}%):")
-        for kind in KINDS:
-            k = w[w["kind"] == kind]
+        w["clean"] = w["significant"] & ~w["extrapolated"]
+        print(
+            f"\nWalk over {w['end'].nunique()} end dates (min effect {args.min_effect:g}%; clean = not extrapolated):"
+        )
+        for kind in (*KINDS, "all"):
+            k = w if kind == "all" else w[w["kind"] == kind]
             if k.empty:
                 print(f"  {kind:<6} no comparisons")
                 continue
-            per_day = k.groupby("end")["significant"].sum()
+            g = k.groupby("end")
+            sig_day, clean_day = g["significant"].sum(), g["clean"].sum()
             print(
-                f"  {kind:<6} days {len(per_day):>4}  with ≥1 insight {100 * (per_day > 0).mean():5.1f}%"
-                f"  insights per day {per_day.mean():.2f}"
+                f"  {kind:<6} days {len(sig_day):>4}  with ≥1 insight {100 * (sig_day > 0).mean():5.1f}%"
+                f" (clean {100 * (clean_day > 0).mean():5.1f}%)"
+                f"  insights per day {sig_day.mean():.2f} (clean {clean_day.mean():.2f})"
             )
-        per_day = w.groupby("end")["significant"].sum()
-        print(
-            f"  {'all':<6} days {len(per_day):>4}  with ≥1 insight {100 * (per_day > 0).mean():5.1f}%"
-            f"  insights per day {per_day.mean():.2f}"
-        )
     return 0
 
 
