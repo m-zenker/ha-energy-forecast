@@ -12,11 +12,17 @@ Usage:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
 COMPONENTS = ("heating", "dhw", "appliances")
 KWH_COLS = ("total_kwh", "heating_kwh", "dhw_kwh", "appliances_kwh", "rest_kwh")
+MIN_REF_DAYS = 10  # fewer reference days → no signature
+MIN_HEATING_DAYS = 5  # reference days with hdd > 0.5 needed to fit a slope
+MIN_HDD_STD = 1.0  # reference hdd spread needed to fit a slope
+MIN_CUR_COVERAGE = 0.7  # share of current-window calendar days that must have data
 
 
 # ── Daily frame ───────────────────────────────────────────────────────────────
@@ -70,3 +76,103 @@ def build_daily(
         out[col] = out[col] * scale
     out.index.name = "date"
     return out[[*KWH_COLS, "hdd", "temp_mean", "hours"]]
+
+
+# ── Energy signature ──────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class Signature:
+    intercept: float
+    slope: float
+    cov: np.ndarray  # 2×2 covariance of (intercept, slope)
+    resid_var: float
+    n: int
+    hdd_min: float
+    hdd_max: float
+    slope_fitted: bool
+
+
+def fit_signature(daily: pd.DataFrame, col: str) -> Signature | None:
+    """OLS ``col = a + b·hdd``; intercept-only when the reference has too little heating signal."""
+    d = daily[[col, "hdd"]].dropna()
+    n = len(d)
+    if n < MIN_REF_DAYS:
+        return None
+    y = d[col].to_numpy(float)
+    hdd = d["hdd"].to_numpy(float)
+    slope_fitted = bool((hdd > 0.5).sum() >= MIN_HEATING_DAYS and hdd.std() >= MIN_HDD_STD)
+    if slope_fitted:
+        X = np.column_stack([np.ones(n), hdd])
+        beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+        resid_var = float(((y - X @ beta) ** 2).sum() / (n - 2))
+        cov = resid_var * np.linalg.inv(X.T @ X)
+        a, b = float(beta[0]), float(beta[1])
+    else:
+        a, b = float(y.mean()), 0.0
+        resid_var = float(y.var(ddof=1))
+        cov = np.array([[resid_var / n, 0.0], [0.0, 0.0]])
+    return Signature(a, b, cov, resid_var, n, float(hdd.min()), float(hdd.max()), slope_fitted)
+
+
+@dataclass(frozen=True)
+class Comparison:
+    col: str
+    actual_kwh: float
+    expected_kwh: float
+    delta_pct: float
+    ci_low_pct: float
+    ci_high_pct: float
+    raw_delta_pct: float
+    temp_mean_cur: float
+    temp_mean_ref: float
+    n_cur: int
+    n_ref: int
+    extrapolated: bool
+    signature: Signature
+
+    def significant(self, min_effect_pct: float = 5.0) -> bool:
+        excludes_zero = self.ci_low_pct > 0 or self.ci_high_pct < 0
+        return excludes_zero and abs(self.delta_pct) >= min_effect_pct
+
+
+def compare(
+    daily: pd.DataFrame,
+    col: str,
+    current: tuple[pd.Timestamp, pd.Timestamp],
+    reference: tuple[pd.Timestamp, pd.Timestamp],
+    z: float = 1.645,
+) -> Comparison | None:
+    """Current window's actual ``col`` vs what the reference window's signature expects at current weather."""
+    cur = daily.loc[current[0] : current[1]].dropna(subset=[col])
+    ref = daily.loc[reference[0] : reference[1]].dropna(subset=[col])
+    window_days = (current[1] - current[0]).days + 1
+    if len(cur) < MIN_CUR_COVERAGE * window_days:
+        return None
+    s = fit_signature(ref, col)
+    if s is None:
+        return None
+    X = np.column_stack([np.ones(len(cur)), cur["hdd"].to_numpy(float)])
+    expected = float((X @ np.array([s.intercept, s.slope])).sum())
+    if expected <= 0:
+        return None
+    actual = float(cur[col].sum())
+    x_sum = X.sum(axis=0)
+    sd = float(np.sqrt(len(cur) * s.resid_var + x_sum @ s.cov @ x_sum))
+    diff = actual - expected
+    hdd_cur = float(cur["hdd"].mean())
+    return Comparison(
+        col=col,
+        actual_kwh=actual,
+        expected_kwh=expected,
+        delta_pct=100 * diff / expected,
+        ci_low_pct=100 * (diff - z * sd) / expected,
+        ci_high_pct=100 * (diff + z * sd) / expected,
+        raw_delta_pct=100 * (cur[col].mean() / ref[col].mean() - 1),
+        temp_mean_cur=float(cur["temp_mean"].mean()),
+        temp_mean_ref=float(ref["temp_mean"].mean()),
+        n_cur=len(cur),
+        n_ref=s.n,
+        extrapolated=not (s.hdd_min <= hdd_cur <= s.hdd_max),
+        signature=s,
+    )
