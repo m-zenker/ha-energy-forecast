@@ -115,6 +115,7 @@ def _daily(start: str, n: int, hdd_lo: float = 0.0, hdd_hi: float = 12.0, scale:
             "appliances_kwh": np.nan,
             "rest_kwh": np.nan,
             "hdd": hdd,
+            "hdd_s": hdd,
             "temp_mean": 15.0 - hdd,
             "hours": 24,
         },
@@ -282,7 +283,8 @@ def test_main_smoke(sig, tmp_path, capsys):
     assert sig.main(["--data-dir", str(tmp_path), "--walk"]) == 0
     out = capsys.readouterr().out
     assert "week" in out
-    assert "insights per day" in out
+    assert "per day raw" in out
+    assert "Delivery queue" in out
 
 
 # ── Final review fixes ────────────────────────────────────────────────────────
@@ -327,3 +329,173 @@ def test_compare_near_zero_expected_returns_none(sig):
 def test_walk_records_extrapolated(sig):
     w = sig.walk(_daily("2026-01-01", 60, seed=23), ["total_kwh"])
     assert "extrapolated" in w.columns
+
+
+# ── Stage 0b: smoothed HDD, t-quantile, calibration, records, queue ──────────
+
+
+def test_build_daily_smoothed_hdd_lags_step(sig):
+    energy = _hourly("2026-01-01", 24 * 6, 1.0)
+    weather = _weather({f"2026-01-0{i}": (15.0 if i <= 3 else 5.0) for i in range(1, 7)})
+    d = sig.build_daily(energy, weather, _NO_COMPONENTS)
+    assert d.loc["2026-01-03", "hdd_s"] == pytest.approx(0.0)
+    assert 0.0 < d.loc["2026-01-04", "hdd_s"] < 10.0
+    assert d.loc["2026-01-04", "hdd_s"] < d.loc["2026-01-06", "hdd_s"] < 10.0
+
+
+def test_compare_uses_smoothed_regressor(sig):
+    daily = pd.concat([_daily("2026-01-01", 28, seed=24), _daily("2026-01-29", 28, seed=25)])
+    daily["hdd"] = 0.0  # unsmoothed column carries no signal; the fit must use hdd_s
+    assert sig.compare(daily, "total_kwh", CUR, REF).signature.slope_fitted
+
+
+def test_t_quantile_small_sample(sig):
+    assert sig.t_quantile(0.95, 8) == pytest.approx(1.860, abs=0.01)
+    assert sig.t_quantile(0.95, 1000) == pytest.approx(1.645, abs=0.005)
+
+
+def _walk_rows(n=80, seed=26):
+    rng = np.random.default_rng(seed)
+    ends = pd.date_range("2026-01-01", periods=n, freq="D")
+    dT = rng.uniform(-5, 5, n)
+    delta = -3.0 * dT + rng.normal(0, 2, n)
+    delta[-1] = -3.0 * dT[-1] + 30.0  # one genuine outlier, last day
+    return pd.DataFrame(
+        {"end": ends, "kind": "week", "col": "total_kwh", "delta_pct": delta, "dT": dT, "significant": True}
+    )
+
+
+def test_calibrate_flags_only_outlier(sig):
+    w = sig.calibrate(_walk_rows())
+    cal = w[w["calibrated"]]
+    assert len(cal) > 0
+    assert cal["cal_significant"].iloc[-1]
+    assert cal["cal_significant"].iloc[:-1].mean() < 0.2
+    assert abs(np.corrcoef(cal["dT"].iloc[:-1], cal["adj_delta_pct"].iloc[:-1])[0, 1]) < 0.3
+
+
+def test_calibrate_needs_trailing_history(sig):
+    w = sig.calibrate(_walk_rows(n=40))
+    assert not w["calibrated"].iloc[:58].any()  # 30 past rows + 28-day gap never reached in 40 days
+    assert not w["cal_significant"].any()
+
+
+def _series(values, start="2025-01-01"):
+    idx = pd.date_range(start, periods=len(values), freq="D", name="date")
+    return pd.DataFrame({"total_kwh": values}, index=idx)
+
+
+def test_records_lifetime_high_reported_once(sig):
+    vals = np.full(200, 10.0)
+    vals[-1] = 30.0
+    d = _series(vals, start="2026-05-01")
+    recs = sig.find_records(d, d.index[-1], ["total_kwh"])
+    assert [(r.col, r.high, r.scope) for r in recs] == [("total_kwh", True, "lifetime")]
+
+
+def test_records_scopes_once_history_exceeds_year(sig):
+    vals = np.full(500, 10.0)
+    vals[10] = 40.0  # old lifetime high
+    vals[-1] = 30.0  # new 365-day and calendar-year high, not lifetime
+    d = _series(vals, start="2025-08-01")
+    recs = sig.find_records(d, d.index[-1], ["total_kwh"])
+    assert {r.scope for r in recs if r.high} == {"365d", "year"}
+
+
+def test_records_immature_calendar_year_skipped(sig):
+    vals = np.full(400, 10.0)
+    vals[-1] = 30.0
+    d = _series(vals, start="2025-01-01")  # end = 2026-02-04, only 35 days into 2026
+    recs = sig.find_records(d, d.index[-1], ["total_kwh"])
+    assert "year" not in {r.scope for r in recs}
+    assert "365d" in {r.scope for r in recs}
+
+
+def test_records_no_record_and_young_history(sig):
+    d = _series(np.arange(100.0)[::-1])
+    assert sig.find_records(d, d.index[-1], ["total_kwh"])[0].high is False  # lowest
+    assert sig.find_records(_series(np.arange(30.0)), T("2025-01-30"), ["total_kwh"]) == []
+
+
+def test_render_record(sig):
+    r = sig.Record(col="heating_kwh", date=T("2026-11-29"), value=31.24, high=True, scope="lifetime")
+    assert sig.render_record(r) == (
+        "Yesterday (2026-11-29) was your highest heating energy day since recording began (31.2 kWh)."
+    )
+
+
+def _ins(found, kind, col="total_kwh", sign=1, priority=1.0):
+    return dict(found=T(found), kind=kind, col=col, sign=sign, priority=priority, text=f"{kind} {col} {found}")
+
+
+def test_queue_shows_one_per_day_and_defers(sig):
+    ins = pd.DataFrame([_ins("2026-01-10", "month", priority=1.0), _ins("2026-01-10", "week", priority=2.0)])
+    shown = sig.simulate_queue(ins, pd.date_range("2026-01-10", "2026-01-12"))
+    assert list(shown["kind"]) == ["week", "month"]
+    assert list(shown["delay_days"]) == [0, 1]
+
+
+def test_queue_drops_expired_short_term(sig):
+    ins = pd.DataFrame(
+        [_ins("2026-01-10", "record", priority=3.0), _ins("2026-01-10", "record", col="heating_kwh", priority=3.1)]
+    )
+    shown = sig.simulate_queue(ins, pd.date_range("2026-01-10", "2026-01-15"))
+    assert list(shown["col"]) == ["heating_kwh", "total_kwh"]  # second record still within its 1-day shelf life
+    ins = pd.concat([ins, pd.DataFrame([_ins("2026-01-10", "record", col="dhw_kwh", priority=3.2)])])
+    shown = sig.simulate_queue(ins, pd.date_range("2026-01-10", "2026-01-15"))
+    assert len(shown) == 2  # third record expired before a slot was free
+
+
+def test_queue_supersedes_and_cools_down(sig):
+    ins = pd.DataFrame(
+        [
+            _ins("2026-01-10", "week", priority=2.0),
+            _ins("2026-01-10", "month", priority=1.0),
+            _ins("2026-01-11", "month", priority=1.0),  # supersedes the queued 01-10 month insight
+            _ins("2026-01-12", "week", priority=2.0),  # same kind/col/sign within 7-day cooldown → not shown
+        ]
+    )
+    shown = sig.simulate_queue(ins, pd.date_range("2026-01-10", "2026-01-20"))
+    assert list(zip(shown["kind"], shown["found"].dt.day)) == [("week", 10), ("month", 11)]
+
+
+def test_collect_insights_from_calibrated_rows_and_records(sig):
+    vals = np.full(100, 10.0)
+    vals[-1] = 30.0
+    daily = _series(vals, start="2026-01-01")
+    end = daily.index[-1]
+    w = pd.DataFrame(
+        {
+            "end": [end, end],
+            "kind": ["week", "month"],
+            "col": ["total_kwh", "total_kwh"],
+            "delta_pct": [12.0, 3.0],
+            "adj_delta_pct": [9.0, 1.0],
+            "cal_significant": [True, False],
+            "temp_mean_cur": [1.5, 1.5],
+            "temp_mean_ref": [7.2, 7.2],
+        }
+    )
+    ins = sig.collect_insights(w, daily, ["total_kwh"])
+    assert sorted(ins["kind"]) == ["record", "week"]
+    rec = ins[ins["kind"] == "record"].iloc[0]
+    assert rec["priority"] > ins[ins["kind"] == "week"].iloc[0]["priority"]
+    assert "since recording began" in rec["text"]
+    assert (ins["found"] == end).all()
+
+
+def test_calibrate_requires_change_beyond_window_noise(sig):
+    rows = _walk_rows()
+    rows["ci_low_pct"] = rows["delta_pct"] - 50.0  # e.g. DHW: interval ±50 % around the delta
+    rows["ci_high_pct"] = rows["delta_pct"] + 50.0
+    w = sig.calibrate(rows)
+    assert not w["cal_significant"].any()  # the +30 % outlier is inside its own ±50 % noise
+
+
+def test_calibrate_adjustment_is_ratio_not_difference(sig):
+    rows = _walk_rows(n=90, seed=27)
+    rows["dT"] = 0.0
+    rows["delta_pct"] = 60.0 + np.random.default_rng(28).normal(0, 1, 90)  # "usual" is +60 %
+    rows.loc[rows.index[-1], "delta_pct"] = -40.0
+    w = sig.calibrate(rows)
+    assert w["adj_delta_pct"].iloc[-1] == pytest.approx(100 * (0.6 / 1.6 - 1), abs=1.0)  # −62.5 %, not −100 %

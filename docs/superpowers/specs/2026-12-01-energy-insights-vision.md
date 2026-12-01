@@ -53,7 +53,7 @@ Detection and display are separate. Analysis can find several insights on one da
 
 ## Stages
 
-0. **Offline feasibility** (first run 2026-12-01: the linear signature mistakes cold for behaviour — colder windows get flagged "more", corr −0.65 — so the method needs a nonlinear signature / stricter extrapolation guard before the verdict) — `scripts/analyze_energy_signature.py` on `data/` (plan `docs/superpowers/plans/2026-12-01-energy-signature-analysis.md`). Answers: is there a real weather-adjusted signal, how wide are the intervals, and on what share of days would WoW/MoM/YoY have produced a significant insight (`--walk`)?
+0. **Offline feasibility** (2026-12-01, stages 0 + 0b — see `docs/superpowers/plans/2026-12-01-energy-insights-stage0b.md`: bias fixed by a 2-day smoothed HDD plus trailing self-calibration; records and delivery queue simulated; queue shows an insight on 13.6 % of days, so more families are needed) — `scripts/analyze_energy_signature.py` on `data/` (plan `docs/superpowers/plans/2026-12-01-energy-signature-analysis.md`). Answers: is there a real weather-adjusted signal, how wide are the intervals, and on what share of days would WoW/MoM/YoY have produced a significant insight (`--walk`)?
 1. **Verdict** — if the insight rate is useful and the findings match what the owner knows about the house, write the app spec. If intervals overlap everywhere, stop or rethink the method.
 2. **App MVP** — WoW, MoM, YoY on total + components, one sensor.
 3. **Towards daily** — add records and further insight families plus the delivery queue, until the walk-forward simulation shows an insight on (almost) every day without lowering the significance bar.
