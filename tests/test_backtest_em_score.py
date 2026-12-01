@@ -66,3 +66,13 @@ def test_combo_stack_creates_each_patch_after_the_previous_is_active():
         assert active == ["recent", "shape"]
     assert log == [("recent", ()), ("shape", ("recent",))] and active == []
     assert set(combo_arms.combo_arms()) == {"dnb_shapecl", "dnb_clrecent", "shapecl_clrecent", "dnb_shapecl_clrecent"}
+
+
+def test_load_folder_reads_shadow_and_walkforward_folders(tmp_path):
+    rows = _em_rows("base", 0.0, 0.2, days=range(5, 7))
+    (tmp_path / "shadow" / "rows").mkdir(parents=True)
+    rows.to_pickle(tmp_path / "shadow" / "rows" / "a.pkl", compression=None)
+    (tmp_path / "wf").mkdir()
+    rows.to_pickle(tmp_path / "wf" / "wf_base_0105_0106.pkl")
+    assert len(es.load_folder(tmp_path / "shadow")) == len(rows) == len(es.load_folder(tmp_path / "wf"))
+    assert es.load_folder(tmp_path / "empty").empty

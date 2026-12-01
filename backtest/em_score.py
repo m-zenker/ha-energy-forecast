@@ -21,6 +21,15 @@ from . import shadow as sh
 from . import wf_score as ws
 
 
+def load_folder(out: Path) -> pd.DataFrame:
+    """Rows of a shadow output folder (``rows/*.pkl``) or of a walk-forward folder (``wf_*.pkl``)."""
+    out = Path(out)
+    if (out / "rows").is_dir():
+        return sh.load_rows(out)
+    files = sorted(out.glob("wf_*.pkl"))
+    return pd.concat([pd.read_pickle(f) for f in files], ignore_index=True) if files else pd.DataFrame()
+
+
 def merge_rows(parts: Sequence[pd.DataFrame]) -> pd.DataFrame:
     """Concatenate rows of several folders; the first folder wins on a duplicate (arm, origin, ts)."""
     parts = [p for p in parts if not p.empty]
@@ -81,7 +90,9 @@ def report(res: dict) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m backtest.em_score", description=__doc__.splitlines()[0])
     ap.add_argument("captures_dir", type=Path)
-    ap.add_argument("--out", type=Path, action="append", required=True, help="shadow output folder (repeatable)")
+    ap.add_argument(
+        "--out", type=Path, action="append", required=True, help="shadow or walk-forward folder (repeatable)"
+    )
     ap.add_argument("--since", default=sh.DEFAULT_SINCE, help="first target day")
     ap.add_argument("--ref", default="base")
     ap.add_argument("--noise", default="s1")
@@ -92,7 +103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     frame = CaptureFrame.from_capture(args.captures_dir)
     weather = frame.weather
     daily_temp = weather["temp_c"].groupby(pd.to_datetime(weather["timestamp"]).dt.normalize()).mean()
-    rows = merge_rows([sh.load_rows(o) for o in args.out])
+    rows = merge_rows([load_folder(o) for o in args.out])
     res = em_score_rows(rows, frame.actuals(), daily_temp, pd.Timestamp(args.since), args.ref, args.noise, args.arms)
     print(report(res))
     return 0 if res["reason"] is None else 1

@@ -7546,3 +7546,38 @@ class TestDropFeatures:
         _, forecast = _make_trained_model(tmp_path / "other")
         m.predict(forecast, live_temp=None)
         assert m._latest_thermal_pressure_net == pytest.approx(1.23)
+
+
+class TestHeatingIntensityFeature:
+    """ROADMAP #106: train(heating_intensity_feature=True) adds the trailing heating-intensity feature."""
+
+    def _train(self, tmp_path, **kw):
+        energy, weather = train_frames()
+        m = EnergyForecastModel(tmp_path, timezone="Europe/Zurich")
+        m.train(energy, weather, outdoor_df=None, weight_halflife_days=0, **kw)
+        return m
+
+    def test_off_by_default(self, tmp_path):
+        m = self._train(tmp_path / "a")
+        assert "heating_intensity" not in m.feature_cols and m._heating_intensity_base is None
+
+    def test_on_adds_the_feature_and_survives_reload_and_predicts(self, tmp_path):
+        off = self._train(tmp_path / "off")
+        m = self._train(tmp_path / "m", heating_intensity_feature=True)
+        assert m.feature_cols == [*off.feature_cols, "heating_intensity"]
+        assert m._heating_intensity_base is not None and m._heating_intensity_base >= 0
+        reloaded = EnergyForecastModel(tmp_path / "m", timezone="Europe/Zurich")
+        assert reloaded._heating_intensity_base == pytest.approx(m._heating_intensity_base)
+        _, forecast = _make_trained_model(tmp_path / "other")
+        out = reloaded.predict(forecast, live_temp=None)  # no recent actuals: the feature serves as 0.0
+        assert len(out) == 48 and (out["predicted_kwh"] >= 0).all()
+
+    def test_serve_value_uses_the_window_ending_at_the_forecast_start(self, tmp_path):
+        m = self._train(tmp_path / "m", heating_intensity_feature=True)
+        m._heating_intensity_base = 0.3
+        idx = pd.date_range("2026-11-20", periods=24 * 8, freq="1h")
+        actuals = pd.DataFrame({"timestamp": idx, "gross_kwh": 0.3 + 0.04 * 10})
+        weather = pd.DataFrame({"timestamp": idx, "temp_c": 8.0})
+        start = idx[-1] + pd.Timedelta(hours=1)
+        assert m._serve_heating_intensity(actuals, weather, start) == pytest.approx(0.04)
+        assert m._serve_heating_intensity(None, weather, start) == 0.0

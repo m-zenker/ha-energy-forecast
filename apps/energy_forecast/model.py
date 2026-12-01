@@ -312,6 +312,7 @@ class EnergyForecastModel:
         self._latest_thermal_pressure_net: float | None = None
         # Features this model was trained without (#120); informational, serving slices by feature_cols
         self._drop_features: tuple[str, ...] = ()
+        self._heating_intensity_base: float | None = None  # #106: set when trained with heating_intensity
 
         # Daily Regime Clustering (optional)
         self._enable_regimes: bool = False
@@ -363,6 +364,7 @@ class EnergyForecastModel:
         regime_mode: str = "soft_oof",  # "soft_oof": out-of-fold probabilities (#110); "hard": true daily labels
         regime_oof_cv: str = "blocked",  # soft_oof folds: "blocked" (contiguous, default) | "shuffled" (backtest only)
         drop_features: Sequence[str] = (),  # feature names to leave out of the model (#120); default: none
+        heating_intensity_feature: bool = False,  # #106: trailing heating intensity feature; default off
     ) -> None:
         """Train/retrain the model on historical data."""
         import numpy as np
@@ -729,6 +731,23 @@ class EnergyForecastModel:
         base_features = [c for c in _FEATURES_BASE if c not in all_lag_cols] + active_lag_cols + sub_sensor_cols
         if heating_buffer_temp_series is not None:
             base_features = [*base_features, "heating_buffer_temp"]
+        self._heating_intensity_base = None
+        if heating_intensity_feature:
+            _hi_load = pd.Series(
+                energy_df["gross_kwh"].to_numpy(dtype=float), index=pd.to_datetime(energy_df["timestamp"])
+            )
+            _hi_temp = pd.Series(
+                weather_df["temp_c"].to_numpy(dtype=float), index=pd.to_datetime(weather_df["timestamp"])
+            )
+            _hi_base = _heating_intensity_base(_hi_load, _hi_temp)
+            _hi = _heating_intensity(
+                _hi_load, _hi_temp, _hi_base, pd.DatetimeIndex(df["timestamp"]), HEATING_INTENSITY_TRAIN_LAG_H
+            )
+            # NaN = no heating signal in the window (warm season, too little history): 0, same as at serve time
+            df["heating_intensity"] = _hi.fillna(0.0).to_numpy()
+            base_features = [*base_features, "heating_intensity"]
+            self._heating_intensity_base = _hi_base
+            _LOGGER.info("heating_intensity feature on (base rate %.3f kWh/h)", _hi_base)
         if drop_features:
             base_features = [c for c in base_features if c not in drop_features]
             _LOGGER.info("Training without %d dropped feature(s): %s", len(drop_features), list(drop_features))
@@ -994,6 +1013,23 @@ class EnergyForecastModel:
             self._model_q10 = None
             self._model_q90 = None
 
+    def _serve_heating_intensity(self, recent_actuals, weather, start) -> float:
+        """#106 at serve time: the window ending at the forecast start (lag 0), one value for all 48 rows.
+
+        0.0 (the training value for "no heating signal") when the inputs are missing or too short.
+        """
+        import pandas as pd
+
+        if recent_actuals is None or recent_actuals.empty or weather is None or weather.empty:
+            return 0.0
+        load = pd.Series(
+            recent_actuals["gross_kwh"].to_numpy(dtype=float), index=pd.to_datetime(recent_actuals["timestamp"])
+        )
+        temp = pd.Series(weather["temp_c"].to_numpy(dtype=float), index=pd.to_datetime(weather["timestamp"]))
+        base = self._heating_intensity_base if self._heating_intensity_base is not None else 0.0
+        value = _heating_intensity(load, temp, base, pd.DatetimeIndex([start]), 0).iloc[0]
+        return 0.0 if pd.isna(value) else float(value)
+
     def _prepare_prediction_X(
         self,
         forecast_df: pd.DataFrame,
@@ -1130,6 +1166,9 @@ class EnergyForecastModel:
             _LOGGER.warning(
                 "heating_buffer_temp in trained feature list but sensor unavailable at predict time — filling with 0.0"
             )
+
+        if "heating_intensity" in self.feature_cols:
+            feat_df["heating_intensity"] = self._serve_heating_intensity(recent_actuals, _extended, future_hours[0])
 
         # ── Daily Regime Profile Prediction ──────────────────────────────────
         if self._regime_model and self._clusterer and "regime_kwh" in self.feature_cols:
@@ -1594,6 +1633,7 @@ class EnergyForecastModel:
         meta = {
             "feature_cols": self.feature_cols,
             "drop_features": list(self._drop_features),
+            "heating_intensity_base": self._heating_intensity_base,
             "last_trained": self.last_trained,
             "last_mae": self.last_mae,
             "last_cv_mae": self.last_cv_mae,
@@ -2043,6 +2083,7 @@ class EnergyForecastModel:
                         meta = pickle.load(fh)
                     self.feature_cols = meta.get("feature_cols", _FEATURES_BASE)
                     self._drop_features = tuple(meta.get("drop_features", []))
+                    self._heating_intensity_base = meta.get("heating_intensity_base", None)
                     self.last_trained = meta.get("last_trained", datetime.min)
                     self.last_mae = meta.get("last_mae")
                     self.last_cv_mae = meta.get("last_cv_mae")
@@ -3003,6 +3044,63 @@ def heating_buffer_level(recent: pd.DataFrame, window_h: int, before: pd.Timesta
     in_window = ((ts >= end - pd.Timedelta(hours=window_h)) & (ts < end)).to_numpy()
     vals = d.loc[in_window, "heating_buffer_temp"]
     return float(vals.mean()) if len(vals) else None
+
+
+HEATING_INTENSITY_WINDOW_H = 168
+HEATING_INTENSITY_TRAIN_LAG_H = 24  # what is known at a 24 h lead; serving uses lag 0 (mean serve lead ~24 h)
+HEATING_INTENSITY_T_BASE = 18.0  # degC for heating degree-hours
+HEATING_INTENSITY_MIN_HOURS = 120
+HEATING_INTENSITY_MIN_HDH = 24.0
+HEATING_INTENSITY_WARM_DAY_C = 15.0
+
+
+def _heating_intensity_base(load: pd.Series, temp: pd.Series) -> float:
+    """Base load rate (kWh/h) without heating: median hourly load on days with a mean temperature >= 15 degC.
+
+    Without such a day (e.g. history starting in winter) the 10th percentile of the hourly load is used.
+    Both series are hourly and indexed by naive timestamps.
+    """
+    import pandas as pd
+
+    joined = pd.concat([load.rename("y"), temp.rename("t")], axis=1).dropna()
+    if joined.empty:
+        return 0.0
+    day_t = joined["t"].groupby(joined.index.normalize()).transform("mean")
+    warm = joined.loc[day_t >= HEATING_INTENSITY_WARM_DAY_C, "y"]
+    return float(warm.median()) if len(warm) else float(joined["y"].quantile(0.1))
+
+
+def _heating_intensity(
+    load: pd.Series, temp: pd.Series, base_rate: float, at: pd.DatetimeIndex, lag_hours: int
+) -> pd.Series:
+    """#106: this house's current heating intensity, kWh above *base_rate* per heating degree-hour.
+
+    For each timestamp in *at*: Σ (load − base_rate) / Σ max(0, 18 − T) over the 168 h window ending *lag_hours*
+    before it (end exclusive). Only hours with both load and temperature count, so a weather gap cannot bias the
+    ratio. Fewer than 120 such hours or fewer than 24 degree-hours give NaN (the training-median fill applies).
+    No sub-meter is needed, so it works on any install and on history from before a meter existed. Training uses
+    ``lag_hours=24``; serving uses 0 with the forecast start as *at*, broadcast over the 48 h horizon.
+    """
+    import numpy as np
+    import pandas as pd
+
+    at = pd.DatetimeIndex(at)
+    if len(at) == 0 or load.empty:
+        return pd.Series(np.nan, index=at, dtype=float)
+    start = min(load.index.min(), at.min()) - pd.Timedelta(hours=HEATING_INTENSITY_WINDOW_H + lag_hours)
+    grid = pd.date_range(start.floor("h"), at.max().floor("h"), freq="h")
+    y = load.groupby(level=0).mean().reindex(grid)
+    t = temp.groupby(level=0).mean().reindex(grid)
+    both = y.notna() & t.notna()
+    excess = (y - base_rate).where(both, 0.0)
+    hdh = (HEATING_INTENSITY_T_BASE - t).clip(lower=0).where(both, 0.0)
+    w = HEATING_INTENSITY_WINDOW_H
+    # window [end - w, end) with end = ts - lag  ->  rolling sum over the w hours before end, shifted by lag
+    s_exc = excess.rolling(w, min_periods=1).sum().shift(lag_hours + 1)
+    s_hdh = hdh.rolling(w, min_periods=1).sum().shift(lag_hours + 1)
+    n = both.astype(float).rolling(w, min_periods=1).sum().shift(lag_hours + 1)
+    ratio = (s_exc / s_hdh).where((n >= HEATING_INTENSITY_MIN_HOURS) & (s_hdh >= HEATING_INTENSITY_MIN_HDH))
+    return pd.Series(ratio.reindex(at.floor("h")).to_numpy(dtype=float), index=at)
 
 
 def _engineer_features(
