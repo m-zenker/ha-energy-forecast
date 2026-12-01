@@ -236,3 +236,110 @@ def test_candidate_verdict_uses_the_mean_signed_bias_of_a_band():
     le6 = temp.index[temp <= 6]
     table.loc[[("cand", d) for d in le6], "bias"] = [2.0, -2.0] * 3  # cancels: mean signed bias 0
     assert ws.candidate_verdict(table, swing, temp, arm="cand")["bias6_pct"] == pytest.approx(-100)
+
+
+# ── EM decision rule (2026-12-01): day / night windows of the 06 h and 18 h runs ───────────────────────────────
+
+
+def _em_rows(arm: str, day_off: float, night_off: float, days=range(5, 25), band: float = 0.2) -> pd.DataFrame:
+    """06 h and 18 h runs, 48 h ahead: forecast = actual + *day_off* in 09-18 h and + *night_off* otherwise."""
+    actual = _actual()
+    out = []
+    for d in days:
+        for oh in (6, 18):
+            origin = HOURS[0] + pd.Timedelta(days=d, hours=oh)
+            ts = pd.date_range(origin, periods=48, freq="h")
+            off = np.where((ts.hour >= 9) & (ts.hour < 18), day_off, night_off)
+            p = actual.reindex(ts).to_numpy() + off
+            lead = np.arange(48)
+            out.append(
+                pd.DataFrame(
+                    {"arm": arm, "origin": origin, "ts": ts, "lead": lead, "p50": p, "lo": p - band, "hi": p + band}
+                )
+            )
+    return pd.concat(out, ignore_index=True)
+
+
+def _em_inputs(*parts):
+    rows = _scored(*parts)
+    return ws.em_windows(rows), ws.day_table(ws.day_ahead(rows)), ws.next_day_swing(rows)
+
+
+def test_em_windows_follow_the_decisions_of_each_run():
+    win = ws.em_windows(_scored(_em_rows("base", 0.1, 0.2)))
+    dawn = win[(win["context"] == "today@06")].iloc[0]
+    assert dawn["day_start"] == dawn["origin"] + pd.Timedelta(hours=3)  # today 09 h
+    assert dawn["night_start"] == dawn["origin"] + pd.Timedelta(hours=12)  # today 18 h
+    eve = win[(win["context"] == "tomorrow@18")].iloc[0]
+    assert eve["night_start"] == eve["origin"] and eve["day_start"] == eve["origin"] + pd.Timedelta(hours=15)
+    for row in (dawn, eve):
+        assert row["day_err"] == pytest.approx(0.9) and row["night_err"] == pytest.approx(3.0)
+        assert row["mae3"] == pytest.approx((0.9 + 3.0) / 8)  # 3 day blocks + 5 night blocks
+        assert row["p90_exceed"] == 0.0
+
+
+def test_em_windows_drop_incomplete_windows_and_count_p90_exceedance():
+    rows = _scored(_em_rows("base", -0.3, -0.3))  # under-forecast by more than the 0.2 band: every block above P90
+    first = rows["origin"].min()
+    rows.loc[(rows["origin"] == first) & (rows["lead"] == 5), "y"] = np.nan
+    win = ws.em_windows(rows)
+    assert first not in set(win["origin"])
+    assert (win["p90_exceed"] == 1.0).all()
+
+
+def test_em_verdict_passes_a_night_only_improvement():
+    win, table, swing = _em_inputs(_em_rows("base", 0.0, 0.2), _em_rows("s1", 0.0, 0.19), _em_rows("dnb", 0.0, 0.05))
+    v = ws.em_verdict(win, table, swing, "dnb")
+    assert v["verdict"] == "PASS", v
+    assert v["checks"]["today@06:night_abs:better"] and v["checks"]["tomorrow@18:day_abs:noninf"]
+    assert v["score"] == pytest.approx(2 * 15 * 0.05)  # day 0 + night 0.75 kWh, in both contexts
+
+
+def test_em_verdict_fails_an_arm_that_trades_day_error_for_night_error():
+    # the shapecl pattern: daily total near zero, day under-forecast, night still over
+    win, table, swing = _em_inputs(_em_rows("base", 0.0, 0.2), _em_rows("s1", 0.0, 0.19), _em_rows("sc", -0.3, 0.2))
+    v = ws.em_verdict(win, table, swing, "sc")
+    assert v["verdict"] == "FAIL"
+    assert v["checks"]["today@06:day_abs:noninf"] is False
+
+
+def test_em_verdict_is_inconclusive_without_enough_days_or_noise_arm():
+    short = range(5, 15)
+    win, table, swing = _em_inputs(
+        _em_rows("base", 0.0, 0.2, short), _em_rows("s1", 0.0, 0.19, short), _em_rows("dnb", 0.0, 0.05, short)
+    )
+    assert ws.em_verdict(win, table, swing, "dnb")["verdict"] == "INCONCLUSIVE"
+    win, table, swing = _em_inputs(_em_rows("base", 0.0, 0.2), _em_rows("dnb", 0.0, 0.05))
+    assert ws.em_verdict(win, table, swing, "dnb")["verdict"] == "INCONCLUSIVE"
+
+
+def test_em_verdict_improvement_inside_the_noise_floor_is_not_better():
+    win, table, swing = _em_inputs(_em_rows("base", 0.0, 0.2), _em_rows("s1", 0.0, 0.1), _em_rows("dnb", 0.0, 0.15))
+    v = ws.em_verdict(win, table, swing, "dnb")
+    assert v["checks"]["today@06:night_abs:better"] is False and v["verdict"] == "FAIL"
+
+
+def test_em_verdict_p90_guardrail():
+    win, table, swing = _em_inputs(
+        _em_rows("base", 0.0, 0.2), _em_rows("s1", 0.0, 0.19), _em_rows("dnb", 0.0, 0.05, band=0.0)
+    )
+    win.loc[win["arm"] == "dnb", "p90_exceed"] = 0.3
+    v = ws.em_verdict(win, table, swing, "dnb")
+    assert v["checks"]["today@06:p90"] is False and v["verdict"] == "FAIL"
+
+
+def test_em_verdict_cold_gate_guardrail():
+    # all days are cold (5 degC); base over-forecasts by 0.2 kWh/h at night; the arm moves it under, far outside
+    win, table, swing = _em_inputs(_em_rows("base", 0.0, 0.2), _em_rows("s1", 0.0, 0.19), _em_rows("dnb", 0.0, -0.3))
+    v = ws.em_verdict(win, table, swing, "dnb")
+    assert v["checks"]["cold_gate"] is False and v["verdict"] == "FAIL"
+    win, table, swing = _em_inputs(_em_rows("base", 0.0, 0.2), _em_rows("s1", 0.0, 0.19), _em_rows("dnb", 0.0, 0.02))
+    assert ws.em_verdict(win, table, swing, "dnb")["checks"]["cold_gate"] is True
+
+
+def test_em_verdict_non_inferiority_margin_covers_the_seed_noise():
+    # the arm is worse than base on the day window by 0.45 kWh: above 0.2 kWh / 3 %, below s1's 0.9 kWh
+    win, table, swing = _em_inputs(_em_rows("base", 0.0, 0.2), _em_rows("s1", 0.1, 0.19), _em_rows("dnb", 0.05, 0.05))
+    v = ws.em_verdict(win, table, swing, "dnb")
+    assert v["metrics"]["today@06:day_abs"]["margin"] == pytest.approx(0.9)
+    assert v["checks"]["today@06:day_abs:noninf"] is True and v["verdict"] == "PASS"
