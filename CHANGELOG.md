@@ -10,6 +10,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `scripts/analyze_energy_signature.py` — owner verdict on the replayed insights (175 of 176 right): "month so far" at most weekly, records held 2 days so a streak is shown once and at most weekly per kind, weather-adjusted texts give kWh and name the reference weeks, records say "since <date>" when a meter started mid-year.
 - `scripts/analyze_energy_signature.py` — heat-pump efficiency monitoring: `--fetch-ha-stats` reads the heat pump's lifetime heat/electricity statistics from HA (read-only), derives a daily heating COP from heating-only hours and flags days or runs where the COP is unusually low or high for the outdoor temperature.
 - `scripts/analyze_energy_signature.py` — month-to-date comparison: from the 7th of the month, the month so far vs the same days of the previous month (measured, with mean temperatures), shown when it differs by 5 % or more.
 - `scripts/analyze_energy_signature.py` — night base-load monitoring now judges each night against the heating use of that day (the heating circulation pump is not on the heating sub-meter), so heating-season nights no longer raise false "base load rising" alerts.

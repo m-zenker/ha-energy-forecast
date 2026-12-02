@@ -86,7 +86,13 @@ SHELF_DAYS = {
     "cal_month": 7,
     "cal_mtd": 1,
 }  # short-term: ≤ 1 day late (vision)
-COOLDOWN_DAYS = {"record": 0, "spc": 7, "week": 7, "month": 14, "year": 28, "cal_week": 0, "cal_month": 0, "cal_mtd": 3}
+COOLDOWN_DAYS = {"record": 7, "spc": 7, "week": 7, "month": 14, "year": 28, "cal_week": 0, "cal_month": 0, "cal_mtd": 7}
+# owner verdict 2026-12-02: month so far and records of one kind at most once a week; a daily/weekly record is
+# held up to HOLD_DAYS so that a streak of records ("lowest day so far this year" three days running) is shown
+# once, as its latest — this deliberately relaxes the vision's "≤ 1 day late" for records to ≤ 3 days
+# (2 days held + 1 day shelf life).
+HOLD_DAYS = {"record": 2}
+SIGNLESS_COOLDOWN = ("cal_mtd",)  # one "month so far" a week, whether it says more or less
 PRIORITY = {
     "record": 3.0,
     "spc": 2.5,
@@ -398,6 +404,7 @@ def walk(daily: pd.DataFrame, cols: list[str], min_effect_pct: float = 5.0, brea
                         significant=c.significant(min_effect_pct),
                         extrapolated=c.extrapolated,
                         dT=c.temp_mean_cur - c.temp_mean_ref,
+                        actual_kwh=c.actual_kwh,
                         temp_mean_cur=c.temp_mean_cur,
                         temp_mean_ref=c.temp_mean_ref,
                     )
@@ -412,6 +419,7 @@ def walk(daily: pd.DataFrame, cols: list[str], min_effect_pct: float = 5.0, brea
         "significant",
         "extrapolated",
         "dT",
+        "actual_kwh",
         "temp_mean_cur",
         "temp_mean_ref",
     ]
@@ -513,6 +521,9 @@ def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str], days: 
             if scope != "year" and (s.index.max() - s.index.min()).days < 364:
                 continue  # a lifetime/365-day record needs every season once (heating meter: first winter)
             seen_starts.add(s.index.min())
+            first = daily[col].loc[start:end].first_valid_index()
+            if since is None and scope == "year" and first > start + pd.Timedelta(days=7):
+                since = first  # meter started mid-year: "so far this year" would claim months it never saw
             others = s.drop(end)
             if v > others.max():
                 out.append(Record(col, end, v, True, scope, days, since))
@@ -544,36 +555,45 @@ def simulate_queue(insights: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFra
     last_shown: dict[tuple[str, str, int], pd.Timestamp] = {}
     shown = []
     by_day = {d: g.to_dict("records") for d, g in insights.groupby("found")} if len(insights) else {}
+
+    def cool_key(ins: dict) -> tuple[str, str, int]:
+        return ins["kind"], ins["col"], 0 if ins["kind"] in SIGNLESS_COOLDOWN else ins["sign"]
+
     for day in days:
         for ins in by_day.get(day, []):
             queue[(ins["kind"], ins["col"])] = ins
         for key in list(queue):
             ins = queue[key]
-            expired = day > ins["found"] + pd.Timedelta(days=SHELF_DAYS[ins["kind"]])
-            prev = last_shown.get((ins["kind"], ins["col"], ins["sign"]))
+            hold = HOLD_DAYS.get(ins["kind"], 0)
+            expired = day > ins["found"] + pd.Timedelta(days=hold + SHELF_DAYS[ins["kind"]])
+            prev = last_shown.get(cool_key(ins))
             cooling = prev is not None and (day - prev).days < COOLDOWN_DAYS[ins["kind"]]
             if expired or cooling:
                 del queue[key]
-        if not queue:
+        ready = [k for k in queue if day >= queue[k]["found"] + pd.Timedelta(days=HOLD_DAYS.get(k[0], 0))]
+        if not ready:
             continue
-        key = max(queue, key=lambda k: queue[k]["priority"])
+        key = max(ready, key=lambda k: queue[k]["priority"])
         ins = queue.pop(key)
-        last_shown[(ins["kind"], ins["col"], ins["sign"])] = day
+        last_shown[cool_key(ins)] = day
         shown.append({**ins, "date": day, "delay_days": (day - ins["found"]).days})
     cols = ["date", "found", "kind", "col", "sign", "priority", "text", "delay_days"]
     return pd.DataFrame(shown, columns=cols)
 
 
 _WINDOW_TEXT = {"week": "7 days to {end}", "month": "4 weeks to {end}", "year": "4 weeks to {end} vs a year earlier"}
+_REF_TEXT = {"week": "the 4 weeks before", "month": "the 4 weeks before", "year": "the same 4 weeks a year earlier"}
 
 
 def render_calibrated(row: pd.Series) -> str:
     """Sentence for a calibrated walk row: the part of the change that is unusual for this weather change."""
     direction = "more" if row["adj_delta_pct"] > 0 else "less"
     window = _WINDOW_TEXT[row["kind"]].format(end=f"{row['end']:%Y-%m-%d}")
+    usual = row["actual_kwh"] / (1 + row["adj_delta_pct"] / 100)  # what this weather would usually take
     return (
-        f"{window}: {abs(row['adj_delta_pct']):.0f}% {direction} {_label(row['col'])} than usual"
-        f" for this weather ({row['temp_mean_cur']:.1f} °C vs {row['temp_mean_ref']:.1f} °C)."
+        f"{window}: {row['actual_kwh']:.0f} kWh, {abs(row['adj_delta_pct']):.0f}% {direction} {_label(row['col'])}"
+        f" than usual for this weather (about {usual:.0f} kWh). Average {row['temp_mean_cur']:.1f} °C,"
+        f" vs {row['temp_mean_ref']:.1f} °C in {_REF_TEXT[row['kind']]}."
     )
 
 
