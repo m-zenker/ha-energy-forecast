@@ -41,7 +41,12 @@ SPC_RUN = 8  # monitored days (Western Electric run rule: 8 in a row on one side
 SPC_TREND = 6  # Nelson rule 3: 6 points steadily rising/falling
 SPC_MIN_BASE = 40  # baseline days with data needed for control limits
 SPC_COLS = ("total_kwh", "heating_kwh", "dhw_kwh", "rest_kwh", "base_w")  # appliances: event-driven, not a process
-NO_WEATHER_COLS = ("base_w",)  # monitored against their own mean, not an energy signature
+# Columns monitored against their own mean instead of a signature (none at present).
+NO_WEATHER_COLS: tuple[str, ...] = ()
+# SPC predictor per column (default smoothed HDD). Night base load includes the heating circulation pump, which is
+# not on the heating sub-meter: it follows heating operation, not the weather (heating nights +20-70 W; HDD as
+# predictor left 4 false autumn alerts, heating energy none — owner hint 2026-12-02).
+SPC_PREDICTOR = {"base_w": "heating_kwh"}
 RECORD_COLS = (*KWH_COLS, "base_w")
 SHELF_DAYS = {
     "record": 1,
@@ -608,8 +613,9 @@ def spc_signals(
 ) -> list[SpcSignal]:
     """Individuals control chart on the day-by-day residual against the expected value.
 
-    Expected = energy signature fitted on the baseline (:data:`SPC_BASE_DAYS` days before the monitored
-    :data:`SPC_RUN` days), or the baseline mean when *weather* is False. σ is the larger of the baseline
+    Expected = signature fitted on the baseline (:data:`SPC_BASE_DAYS` days before the monitored
+    :data:`SPC_RUN` days) against the column's :data:`SPC_PREDICTOR` (default smoothed HDD), or the baseline mean
+    when *weather* is False. σ is the larger of the baseline
     moving-range estimate (MR̄ / 1.128) and the residual standard deviation (night base load is strongly
     autocorrelated, lag-1 0.65, where MR̄ underestimates the spread). Rules on the monitored days ending *end*:
     one point beyond 3σ (outlier), 2 of the last 3
@@ -630,13 +636,14 @@ def spc_signals(
     base = base[base[col].notna()]
     if len(base) < SPC_MIN_BASE:
         return []
+    x = SPC_PREDICTOR.get(col, "hdd_s")
     if weather:
-        sg = fit_signature(base, col)
+        sg = fit_signature(base, col, xcol=x)
         if sg is None:
             return []
 
         def predict(df: pd.DataFrame) -> pd.Series:
-            return sg.intercept + sg.slope * df["hdd_s"]
+            return sg.intercept + sg.slope * df[x]
     else:
         mean = float(base[col].mean())
 
@@ -649,7 +656,7 @@ def spc_signals(
     mon = daily.loc[run_start:end]
     mon = mon[mon[col].notna()]
     if weather:  # extrapolated days are not judged: the linear signature is unreliable outside its range
-        mon = mon[mon["hdd_s"].between(sg.hdd_min - 1.0, sg.hdd_max + 1.0)]
+        mon = mon[mon[x].between(sg.hdd_min - 1.0, sg.hdd_max + 1.0)]
     if mon.empty or mon.index[-1] != end:
         return []
     exp = predict(mon)
@@ -686,15 +693,16 @@ def _fmt_value(col: str, v: float, per_day: bool) -> str:
 
 def render_spc(s: SpcSignal) -> str:
     weather = s.col not in NO_WEATHER_COLS
+    driver = "heating use" if SPC_PREDICTOR.get(s.col) == "heating_kwh" else "weather"
     label = _label(s.col)
     side = "above" if s.sign > 0 else "below"
-    ref = "what the weather predicts" if weather else "its usual level"
+    ref = f"what the {driver} predicts" if weather else "its usual level"
     usual = "expected" if weather else "usual"
     per_day = s.days > 1
     vals = f"{_fmt_value(s.col, s.actual, per_day)} vs {usual} {_fmt_value(s.col, s.expected, per_day)}"
     if s.rule == "outlier":
         level = "high" if s.sign > 0 else "low"
-        context = " for the weather" if weather else ""
+        context = f" for the {driver}" if weather else ""
         return (
             f"On {s.date:%Y-%m-%d} {label} ({_fmt_value(s.col, s.actual, False)}) was unusually {level}{context}"
             f" ({usual} {_fmt_value(s.col, s.expected, False)})."

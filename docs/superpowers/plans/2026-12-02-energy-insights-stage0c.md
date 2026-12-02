@@ -64,3 +64,8 @@ Owner: the August base-load step is the known battery system loss (ha-energy-man
 - Walk: 164 found, 118 shown → **29.6 % of days**; base-load SPC signals 28 → 4.
 - Jan 20 (52.9 vs 35.9 kWh) is not an extrapolation (smoothed HDD 14.8 within baseline 8–20); left as a real alert.
 - Still open: April 2026 "+72 %" week (cold reference weeks, likely method artefact); July 2026 "less than usual" weeks (installation period — exclude if confirmed).
+
+### Stage 0d follow-up — owner 2026-12-02
+
+- July 2026 installation weeks stay in (owner: don't exclude).
+- Night base load includes the heating circulation pump (not on the heating sub-meter, owner hint). Data agree: heating nights median 203 vs 132 W before the battery break, 259 vs 238 W after. SPC now predicts `base_w` from daily heating energy (`SPC_PREDICTOR`) instead of its mean: base-load signals 4 → 2 (the autumn alerts Oct 23, Nov 14/15, Nov 26 are explained). HDD as predictor was tried and rejected — the onset weeks made the linear fit overshoot (2 false "below" shifts in November, 5 signals). Remaining: 2026-05-15 (350 vs 206 W) and 2026-05-20 (297 vs 163 W). Walk: 162 found, 119 shown → 29.9 % of days.

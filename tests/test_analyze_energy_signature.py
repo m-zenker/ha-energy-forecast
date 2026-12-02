@@ -587,7 +587,7 @@ def test_spc_without_weather_for_base_load(sig):
 def test_render_spc(sig):
     s = sig.SpcSignal(col="base_w", date=T("2026-11-29"), rule="shift", sign=1, actual=231.0, expected=200.0, days=8)
     assert sig.render_spc(s) == (
-        "Night-time base load has been above its usual level for 8 days in a row (231 W vs usual 200 W)."
+        "Night-time base load has been above what the heating use predicts for 8 days in a row (231 W vs expected 200 W)."
     )
     s = sig.SpcSignal(
         col="heating_kwh", date=T("2026-11-29"), rule="outlier", sign=1, actual=31.0, expected=22.0, days=1
@@ -814,3 +814,17 @@ def test_breaks_do_not_apply_to_sub_metered_heating(sig):
     vals[-1] = 30.0
     d = _series(vals, start="2026-01-01").rename(columns={"total_kwh": "heating_kwh"})
     assert sig.find_records(d, d.index[-1], ["heating_kwh"], breaks=(T("2026-04-11"),)) == []
+
+
+def test_spc_base_load_follows_heating_energy(sig):
+    # circulation pump outside the heating sub-meter: night base load follows heating operation (owner 2026-12-02)
+    idx = pd.date_range("2026-01-01", periods=80, freq="D", name="date")
+    rng = np.random.default_rng(7)
+    heat = np.r_[rng.uniform(0, 15, 72), np.full(8, 14.0)]  # heating ran hard all last week, inside baseline range
+    d = pd.DataFrame(
+        {"base_w": 200 + 4 * heat + rng.normal(0, 3, 80), "heating_kwh": heat, "hdd_s": rng.uniform(0, 8, 80)},
+        index=idx,
+    )
+    assert sig.collect_spc(d, [idx[-1]], ["base_w"]).empty
+    d.iloc[-1, 0] += 60.0  # a real night-time jump is still caught
+    assert ("outlier", 1) in _rules(sig.spc_signals(d, "base_w", idx[-1]))
