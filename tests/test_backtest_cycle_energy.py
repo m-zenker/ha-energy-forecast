@@ -218,3 +218,99 @@ def test_excess_asof_drops_neighbour_days_not_complete():
         0.0
     )
     assert excess(target, h, set(), ev, causal=False).iloc[0] == pytest.approx(-1.0)  # median of 10x1, 10x3 = 2
+
+
+# --- Task 3: scoring and report ---------------------------------------------------------------------------------
+
+from backtest.experiments.cycle_energy import paired_bootstrap, run_proxy, score_window, sign_test  # noqa: E402
+
+
+def test_score_window_blocks_and_misplaced_energy():
+    start = pd.Timestamp("2026-11-18 09:00")  # offsets -1..4 = 08..13 -> blocks 06-09, 09-12, 12-15
+    truth = pd.Series(0.0, index=pd.date_range("2026-11-18 06:00", periods=9, freq="h"))
+    truth[start + pd.Timedelta(hours=1)] = 4.0
+    r = score_window(
+        start, truth, pd.Series(np.array([4, 0, 0, 0.0]), index=[start + pd.Timedelta(hours=k) for k in range(4)])
+    )
+    assert r["block_mae"] == 0 and r["sum_abs"] == 0 and r["hourly_mae"] == pytest.approx(8 / 6)
+    r0 = score_window(start, truth, pd.Series(dtype=float))
+    assert r0["block_mae"] == pytest.approx(4 / 3) and r0["sum_abs"] == pytest.approx(4.0)
+
+
+def test_score_window_nan_when_window_truth_missing():
+    start = pd.Timestamp("2026-11-18 09:00")
+    truth = pd.Series(np.nan, index=pd.date_range("2026-11-18 06:00", periods=9, freq="h"))
+    assert np.isnan(score_window(start, truth, pd.Series(dtype=float))["block_mae"])
+
+
+def test_sign_test():
+    assert sign_test(np.array([-1.0] * 8)) == pytest.approx(0.5**8)
+    assert sign_test(np.array([-1.0, 1.0, 0.0])) == pytest.approx(0.75)  # tie dropped, P(X>=1 | n=2)
+
+
+def test_paired_bootstrap_ci_contains_mean_and_is_deterministic():
+    diff = pd.Series([-1.0, -2.0, -0.5, -1.5, 0.2])
+    groups = pd.Series(["a", "a", "b", "c", "d"])
+    m, lo, hi = paired_bootstrap(diff, groups, n=500, seed=1)
+    assert lo <= m <= hi and (m, lo, hi) == paired_bootstrap(diff, groups, n=500, seed=1)
+    assert m == pytest.approx(diff.mean())
+
+
+def test_run_proxy_learned_beats_physics_on_synthetic_runs():
+    target, ev, tank = _world(days=70)
+    hist = []
+    for i, d in enumerate(("2026-09-05", "2026-09-12", "2026-09-19", "2026-09-26", "2026-10-03")):
+        _run(target, tank, d, 12, kwh=4.0)
+        hist.append(_entry("legionella", d, 12, f"{d}T04:00:00+00:00"))
+    rows = run_proxy(hist, target, ev, _tank_df(tank), physics_kwh=1.03)
+    last = rows[(rows.date == "2026-10-03")].set_index("arm")
+    assert last.loc["learned", "block_mae"] < last.loc["physics", "block_mae"]
+    assert last.loc["learned", "sum_abs"] == pytest.approx(0.0, abs=1e-9)
+    assert set(rows.columns) >= {
+        "kind",
+        "date",
+        "hour",
+        "arm",
+        "block_mae",
+        "sum_abs",
+        "hourly_mae",
+        "in_E",
+        "final",
+        "verified",
+    }
+
+
+def test_verdict_insufficient_below_min_episodes_for_both_kinds():
+    from backtest.experiments.cycle_energy import ARMS, verdict
+
+    rows = pd.DataFrame(
+        [
+            dict(
+                kind="comfort_boost",
+                date=f"2026-10-0{i}",
+                hour=12,
+                committed_at=f"2026-10-0{i}T04:00Z",
+                in_E=True,
+                arm=a,
+                block_mae=1.0,
+                hourly_mae=0.5,
+            )
+            for i in range(1, 4)
+            for a in ARMS
+        ]
+    )
+    assert verdict(rows, None, "comfort_boost")[0] == "insufficient data"
+
+
+def test_main_keep_ev_clears_mask(tmp_path, monkeypatch):
+    import backtest.experiments.cycle_energy as ce
+
+    seen = {}
+    idx = pd.date_range("2026-10-01", periods=3, freq="h")
+    monkeypatch.setattr(ce, "load_target", lambda d: (pd.Series(1.0, index=idx), pd.Series(True, index=idx)))
+    monkeypatch.setattr(ce, "load_tank", lambda d: pd.DataFrame({"timestamp": idx, "buffer_temp": 48.0}))
+    monkeypatch.setattr(ce, "_history_from_captures", lambda d: [])
+    monkeypatch.setattr(ce, "run_proxy", lambda h, t, ev, tank: seen.setdefault("ev", ev) is None or pd.DataFrame())
+    monkeypatch.setattr(ce, "report", lambda rows, cap: None)
+    ce.main([str(tmp_path), "--captures", str(tmp_path), "--no-capture-era", "--keep-ev"])
+    assert not seen["ev"].any()
