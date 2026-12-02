@@ -1,0 +1,43 @@
+# Energy Insights Stage 0c — gap fixes, SPC families, base load (record of work)
+
+**Spec:** `docs/superpowers/specs/2026-12-01-energy-insights-vision.md` · **Follows:** `2026-12-01-energy-insights-stage0b.md` · **Branch:** `feat/energy-signature-analysis` (scripts only, offline; owner-authorised autonomous run 2026-12-02, no merge).
+
+## What changed
+
+| Area | Change | Why |
+|---|---|---|
+| Calibration | Season transitions (heating season — window mean < 12 °C — starting or ending between reference and current window) get their own pool; same-season rows share one pool | 2026-11-01 "53 % more than usual" came from judging an onset against a summer track record |
+| Calibration | No calibration when the row's dT lies outside the pool's dT range | Extrapolated "usual" changes (−39 %) turned a raw +7.6 % into "+75 % more" (2026-03-01) |
+| Calibration | An extrapolated comparison (current weather outside the reference range) never becomes an insight | April 2026 "+134 %" week: cold reference weeks, mild current week, signature extrapolated to near zero |
+| Records | 7-day-sum records ("highest heating week"); lifetime / 365-day scopes need a full year of data | Heating meter exists since 2026-03-18: every cold day of the first winter was a "lifetime" record |
+| New: SPC | Individuals chart on daily residual vs a signature fitted on the 8 weeks before the monitored 8 days: 3σ outlier, 2 of 3 beyond 2σ, 8-day shift, 6-day trend; ≥ 5 % effect; extrapolated days skipped | Six-sigma style process monitoring: catches single unusual days and sustained shifts the window comparisons miss |
+| SPC | σ = max(moving-range σ, residual SD); shift needs run mean > 3σ/√n_eff, n_eff = n(1−ρ)/(1+ρ) | Night base load has lag-1 autocorrelation 0.65 — classic run rules fired on slow wander (85 → 28 signals) |
+| New: base load | `base_w` = mean W over 01–05 h of gross − heating − DHW (appliances already out of gross); NaN unless all hours and both dense meters present | Standby drift is a vision candidate and independent of weather |
+| Queue | Week shelf life 2 → 1 day | Vision: no short-term insight more than 1 day late (walk showed 2) |
+
+## Correction to the stage-0b result
+
+Stage 0b reported calibrated heating-season bias +0.08 (week) / −0.11 (month). Reproducible, but it was a mix: onset rows (strongly negative) and within-season rows (positive). With onset rows isolated, the within-season calibrated correlation is +0.39 (week) / +0.34 (month, after the dT-range guard; +0.57 before it). With one winter of history, calibration cannot fully remove the within-season weather dependence; the guards now make it decline instead of guess.
+
+## Result (walk, real `data/` to 2026-11-29)
+
+- Calibrated comparison insights on 6.2 % of days (was 28.9 %): week 4.8 %, month 1.5 %, year 0 % (calibrated rows 35 %).
+- Queue over 398 days: 95 found, 55 shown → **13.8 % of days** (vision ≥ 90 %). Records 32, week 8, SPC 13, month 2 shown; max delay 1 day for every kind.
+- SPC signals: base load 28, heating 4, total 1, rest 1.
+- Today (2026-11-29): highest heating week and highest "rest" week so far this year.
+
+## Rulings
+
+- DST autumn day (25 h) arrives as 24 rows because `drop_dst_duplicates` drops the repeated hour; the day is ~4 % low once a year. Accepted — it cannot create a false high record, and a false low record would need an otherwise near-record day.
+- Appliance add-back after `clip(0)`: 12 of 9 566 hours are clipped to 0 → negligible; accepted.
+- `HEATING_TEMP_C = 12 °C` as the season threshold (same as the bias check). Cost if wrong: onset rows slightly mis-pooled.
+- Appliances are not SPC-monitored (event-driven, not a process).
+
+## Open questions for the owner
+
+1. **Night base load stepped from ~135–160 W (Apr–Jul) to ~240–250 W from August 2026.** Real standby change, or an artefact of the target correction (battery/solar at night)? If artefact, `base_w` needs the correction removed before it can ship.
+2. Do the remaining insights (e.g. 2026-03-23/24 "27 % less energy than usual", the base-load 2-of-3 alerts in November) match what you know about the house?
+
+## Why coverage is still far from 90 %
+
+Insights come in runs and are correctly de-duplicated, and the long-horizon kinds (month, year) that are meant to fill quiet days cannot calibrate in year 1. Next levers, in order: second winter of data (heating calibration, YoY), heating sensitivity vs last winter (needs that winter), weather-adjusted records, longer-shelf "digest" insights only if they pass the same significance bar.
