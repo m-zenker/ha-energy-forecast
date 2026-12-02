@@ -53,7 +53,7 @@ Detection and display are separate. Analysis can find several insights on one da
 
 ## Stages
 
-0. **Offline feasibility** (first run 2026-12-01: the linear signature mistakes cold for behaviour — colder windows get flagged "more", corr −0.65 — so the method needs a nonlinear signature / stricter extrapolation guard before the verdict) — `scripts/analyze_energy_signature.py` on `data/` (plan `docs/superpowers/plans/2026-12-01-energy-signature-analysis.md`). Answers: is there a real weather-adjusted signal, how wide are the intervals, and on what share of days would WoW/MoM/YoY have produced a significant insight (`--walk`)?
+0. **Offline feasibility** (2026-12-01, stages 0 + 0b — see `docs/superpowers/plans/2026-12-01-energy-insights-stage0b.md`: bias fixed by a 2-day smoothed HDD plus trailing self-calibration; records and delivery queue simulated; queue shows an insight on 13.6 % of days, so more families are needed; stage 0c 2026-12-02 — `docs/superpowers/plans/2026-12-02-energy-insights-stage0c.md`: SPC rules on daily residuals, night base load, weekly records, season-transition and extrapolation guards; 13.8 % of days, false alarms removed, long-horizon kinds wait for year 2; stages 0d–0f 2026-12-02: known battery break, low-priority minor records, plain week/month and month-to-date comparisons, base load against heating use (circulation pump), heat-pump COP from HA statistics; 44.2 % of days) — `scripts/analyze_energy_signature.py` on `data/` (plan `docs/superpowers/plans/2026-12-01-energy-signature-analysis.md`). Answers: is there a real weather-adjusted signal, how wide are the intervals, and on what share of days would WoW/MoM/YoY have produced a significant insight (`--walk`)?
 1. **Verdict** — if the insight rate is useful and the findings match what the owner knows about the house, write the app spec. If intervals overlap everywhere, stop or rethink the method.
 2. **App MVP** — WoW, MoM, YoY on total + components, one sensor.
 3. **Towards daily** — add records and further insight families plus the delivery queue, until the walk-forward simulation shows an insight on (almost) every day without lowering the significance bar.
@@ -63,6 +63,7 @@ Detection and display are separate. Analysis can find several insights on one da
 - Every shown insight is reproducible from the data and holds up when the owner checks it against reality.
 - False-alarm rate is low enough that the user keeps reading them (judged by the owner on the walk-forward history before shipping).
 - End state: walk-forward over the available history with the delivery queue simulated, an unexpired insight is available to show on ≥ 90 % of days, and no short-term insight is shown more than one day after its discovery.
+- Interim (owner 2026-12-02): ≥ 90 % stays the vision, but a lower share is acceptable for the app MVP and the next stages; the significance bar is not lowered to reach it.
 
 ## Non-goals
 
