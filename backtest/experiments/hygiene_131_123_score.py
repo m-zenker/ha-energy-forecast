@@ -60,6 +60,7 @@ def main(argv=None) -> int:
     ap.add_argument("captures_dir", type=Path)
     ap.add_argument("--capture-id")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--first-day", default=str(FIRST_DAY.date()), help="first scored target day")
     args = ap.parse_args(argv)
 
     frame = CaptureFrame.from_capture(args.captures_dir, args.capture_id)
@@ -73,7 +74,7 @@ def main(argv=None) -> int:
     daily_temp = w["temp_c"].groupby(pd.to_datetime(w["timestamp"]).dt.normalize()).mean()
 
     rows = ws.attach_actuals(load(args.out), actuals, daily_temp)
-    rows = rows[rows["day"] >= FIRST_DAY]
+    rows = rows[rows["day"] >= pd.Timestamp(args.first_day)]
     arms = sorted(rows["arm"].unique())
     print("arms:", arms, " origins per arm:", rows.groupby("arm")["origin"].nunique().to_dict())
 
@@ -92,6 +93,8 @@ def main(argv=None) -> int:
             if hi is None
             else table[(table.index.get_level_values("day") >= lo) & (table.index.get_level_values("day") <= hi)]
         )
+        if t.empty:
+            continue
         cols = ["days", "mae", "mae3", "daily_abs", "bias", "cold_days", "cold_bias_pct"]
         print(f"\n== summary {label}\n", ws.summarize(t)[cols].round(3).to_string())
 
