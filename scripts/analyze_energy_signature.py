@@ -34,9 +34,18 @@ CAL_MIN_PAST = 30  # past comparisons of the same kind/col needed before calibra
 CAL_GAP_DAYS = 28  # calibration only uses comparisons ending ≥ this many days earlier (no window overlap)
 CAL_BAND = (5.0, 95.0)  # an insight lies outside this percentile band of past calibrated residuals
 RECORD_MIN_DAYS = 60  # a record scope needs at least this many days of data
-SHELF_DAYS = {"record": 1, "week": 2, "month": 7, "year": 14}
-COOLDOWN_DAYS = {"record": 0, "week": 7, "month": 14, "year": 28}
-PRIORITY = {"record": 3.0, "week": 2.0, "month": 1.0, "year": 1.0}
+HEATING_TEMP_C = 12.0  # a window with a lower mean temperature counts as heating season (calibration regime)
+NIGHT_HOURS = (1, 2, 3, 4)  # hours whose non-heating, non-DHW load defines the night-time base load
+SPC_BASE_DAYS = 56  # SPC baseline: 8 weeks before the monitored run
+SPC_RUN = 8  # monitored days (Western Electric run rule: 8 in a row on one side)
+SPC_TREND = 6  # Nelson rule 3: 6 points steadily rising/falling
+SPC_MIN_BASE = 40  # baseline days with data needed for control limits
+SPC_COLS = ("total_kwh", "heating_kwh", "dhw_kwh", "rest_kwh", "base_w")  # appliances: event-driven, not a process
+NO_WEATHER_COLS = ("base_w",)  # monitored against their own mean, not an energy signature
+RECORD_COLS = (*KWH_COLS, "base_w")
+SHELF_DAYS = {"record": 1, "spc": 1, "week": 1, "month": 7, "year": 14}  # short-term: ≤ 1 day late (vision)
+COOLDOWN_DAYS = {"record": 0, "spc": 7, "week": 7, "month": 14, "year": 28}
+PRIORITY = {"record": 3.0, "spc": 2.5, "week": 2.0, "month": 1.0, "year": 1.0}
 HEATING_CSV = "sub_em_kermi_bridge_kermi_electricity_heating.csv"
 DHW_CSV = "sub_em_kermi_bridge_kermi_electricity_dhw.csv"
 KINDS = ("week", "month", "year")
@@ -58,7 +67,8 @@ def build_daily(
     ``total_kwh``. Component hours are restricted to the target's hours so both scale alike. A component is
     NaN on days before its first timestamp; a dense component (row every hour) is also NaN on days where it lacks any of
     the target's hours. Sparse components (appliances) treat missing hours as 0 kWh. Days with fewer than
-    *min_hours* target hours are dropped; the rest are scaled to 24 h.
+    *min_hours* target hours are dropped; the rest are scaled to 24 h. ``base_w`` is the mean non-heating,
+    non-DHW load over :data:`NIGHT_HOURS` in W (NaN unless every night hour and both dense meters are present).
     """
     e = energy[["timestamp", "gross_kwh"]].copy()
     e["timestamp"] = pd.to_datetime(e["timestamp"])
@@ -82,6 +92,7 @@ def build_daily(
             daily[grouped.size().reindex(out.index).fillna(0) < out["hours"]] = np.nan
         out[col] = daily
 
+    out["base_w"] = _night_base_w(e, components).reindex(out.index)
     out["total_kwh"] = out["gross"] + out["appliances_kwh"].fillna(0.0)
     out["rest_kwh"] = out["total_kwh"] - out["heating_kwh"] - out["dhw_kwh"] - out["appliances_kwh"]
 
@@ -98,7 +109,22 @@ def build_daily(
     out.index.name = "date"
     cal = out["hdd"].asfreq("D").interpolate(limit=3)
     out["hdd_s"] = cal.ewm(halflife=HDD_HALFLIFE_DAYS, min_periods=1).mean().reindex(out.index)
-    return out[[*KWH_COLS, "hdd", "hdd_s", "temp_mean", "hours"]]
+    return out[[*KWH_COLS, "base_w", "hdd", "hdd_s", "temp_mean", "hours"]]
+
+
+def _night_base_w(e: pd.DataFrame, components: dict[str, pd.DataFrame | None]) -> pd.Series:
+    """Mean W over the night hours of gross − heating − DHW (appliances are already out of gross)."""
+    night = e[e["timestamp"].dt.hour.isin(NIGHT_HOURS)].set_index("timestamp")
+    rest = night["gross_kwh"].astype(float)
+    for name in DENSE_COMPONENTS:
+        df = components.get(name)
+        if df is None or df.empty:
+            return pd.Series(np.nan, index=pd.DatetimeIndex([], name="date"), dtype=float)
+        c = df.assign(timestamp=pd.to_datetime(df["timestamp"])).groupby("timestamp")["kwh"].sum()
+        rest = rest - c.reindex(rest.index)  # missing meter hour → NaN → the night is dropped below
+    g = rest.groupby(night["date"])
+    full = g.count() == len(NIGHT_HOURS)
+    return (1000.0 * g.mean())[full]
 
 
 # ── Energy signature ──────────────────────────────────────────────────────────
@@ -232,6 +258,8 @@ def windows(end: pd.Timestamp) -> dict[str, tuple[Window, Window]]:
 
 
 def _label(col: str) -> str:
+    if col == "base_w":
+        return "night-time base load"
     return "energy" if col == "total_kwh" else f"{col.removesuffix('_kwh')} energy"
 
 
@@ -320,22 +348,33 @@ def calibrate(
     dT; ``adj_delta_pct`` is the current change relative to that "usual" change, as a ratio
     ``(1 + delta) / (1 + usual) − 1`` (never below −100 %). ``cal_significant`` when the residual lies outside
     the *band* percentiles of past residuals, ``|adj| ≥ min_effect_pct`` and, when the walk carries intervals,
-    ``|adj|`` exceeds the comparison's own interval half-width (noisy components stay quiet). Trailing only, so
-    a walk replays what a live system would have known.
+    ``|adj|`` exceeds the comparison's own interval half-width (noisy components stay quiet) and the comparison is
+    not extrapolated. Rows whose dT lies outside the pool's dT range stay uncalibrated. Trailing only, so
+    a walk replays what a live system would have known. When the walk carries window temperatures, season
+    transitions (heating season, mean < :data:`HEATING_TEMP_C`, starting or ending between reference and current
+    window) form their own pools, so a heating-season onset is never judged against a summer track record;
+    rows within one season share a pool (splitting summer from winter starved the pools and worsened the bias).
     """
     w = w.sort_values("end").reset_index(drop=True).copy()
+    if {"temp_mean_cur", "temp_mean_ref"} <= set(w.columns):
+        regime = (w["temp_mean_cur"] < HEATING_TEMP_C).astype(int) - (w["temp_mean_ref"] < HEATING_TEMP_C)
+    else:
+        regime = pd.Series(0, index=w.index)
     w["adj_delta_pct"] = np.nan
     w["calibrated"] = False
     w["cal_significant"] = False
     gap = pd.Timedelta(days=gap_days)
     has_ci = {"ci_low_pct", "ci_high_pct"} <= set(w.columns)
+    extrap = w["extrapolated"].astype(bool) if "extrapolated" in w.columns else pd.Series(False, index=w.index)
     half = (w["ci_high_pct"] - w["ci_low_pct"]) / 2 if has_ci else pd.Series(0.0, index=w.index)
-    for _, g in w.groupby(["kind", "col"]):
+    for _, g in w.groupby([w["kind"], w["col"], regime]):
         ends, dts, deltas = g["end"].to_numpy(), g["dT"].to_numpy(float), g["delta_pct"].to_numpy(float)
         for pos, i in enumerate(g.index):
             past = ends <= ends[pos] - gap
             if past.sum() < min_past:
                 continue
+            if not (dts[past].min() <= dts[pos] <= dts[past].max()):
+                continue  # the "usual" change would be extrapolated (stage 0c: +75 % alerts from −39 % "usual")
             X = np.column_stack([np.ones(past.sum()), dts[past]])
             beta, *_ = np.linalg.lstsq(X, deltas[past], rcond=None)
             lo, hi = np.percentile(deltas[past] - X @ beta, band)
@@ -345,7 +384,8 @@ def calibrate(
             w.loc[i, ["adj_delta_pct", "calibrated"]] = [adj, True]
             beyond_noise = abs(adj) > half[i]
             outside = resid < lo or resid > hi
-            w.loc[i, "cal_significant"] = bool(outside and abs(adj) >= min_effect_pct and beyond_noise)
+            ok = outside and abs(adj) >= min_effect_pct and beyond_noise and not extrap[i]
+            w.loc[i, "cal_significant"] = bool(ok)
     return w
 
 
@@ -356,13 +396,16 @@ class Record:
     value: float
     high: bool
     scope: str  # "lifetime" | "365d" | "year"
+    days: int = 1  # 1 = single day, 7 = the 7 days ending on *date*
 
 
 _SCOPE_TEXT = {"lifetime": "since recording began", "365d": "in the last 365 days", "year": "so far this year"}
 
 
-def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str]) -> list[Record]:
-    """Highest/lowest day per scope for *end*; mature scopes only, scopes with identical data reported once."""
+def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str], days: int = 1) -> list[Record]:
+    """Highest/lowest day (or *days*-day sum) per scope for *end*; mature scopes only, scopes with identical data
+    reported once. Lifetime/365-day scopes need a full year of data (else every cold day of the first winter
+    is a "lifetime" record); calendar-year scopes need :data:`RECORD_MIN_DAYS`. Multi-day sums need every day."""
     scopes = {
         "lifetime": daily.index.min(),
         "365d": end - pd.Timedelta(days=364),
@@ -370,25 +413,35 @@ def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str]) -> lis
     }
     out: list[Record] = []
     for col in cols:
-        if end not in daily.index or pd.isna(daily.at[end, col]):
+        series = daily[col] if days == 1 else daily[col].asfreq("D").rolling(days, min_periods=days).sum()
+        if end not in series.index or pd.isna(series.at[end]):
             continue
-        v = float(daily.at[end, col])
+        v = float(series.at[end])
         seen_starts: set[pd.Timestamp] = set()
         for scope, start in scopes.items():
-            s = daily.loc[start:end, col].dropna()
+            s = series.loc[start:end].dropna()
             if len(s) < RECORD_MIN_DAYS or s.index.min() in seen_starts:
                 continue
+            if scope != "year" and (s.index.max() - s.index.min()).days < 364:
+                continue  # a lifetime/365-day record needs every season once (heating meter: first winter)
             seen_starts.add(s.index.min())
             others = s.drop(end)
             if v > others.max():
-                out.append(Record(col, end, v, True, scope))
+                out.append(Record(col, end, v, True, scope, days))
             elif v < others.min():
-                out.append(Record(col, end, v, False, scope))
+                out.append(Record(col, end, v, False, scope, days))
     return out
 
 
 def render_record(r: Record) -> str:
     kind = "highest" if r.high else "lowest"
+    if r.col == "base_w":
+        return f"Night-time base load on {r.date:%Y-%m-%d} was your {kind} {_SCOPE_TEXT[r.scope]} ({r.value:.0f} W)."
+    if r.days > 1:
+        return (
+            f"The last {r.days} days (to {r.date:%Y-%m-%d}) were your {kind} {_label(r.col)} week"
+            f" {_SCOPE_TEXT[r.scope]} ({r.value:.1f} kWh)."
+        )
     return (
         f"Yesterday ({r.date:%Y-%m-%d}) was your {kind} {_label(r.col)} day {_SCOPE_TEXT[r.scope]} ({r.value:.1f} kWh)."
     )
@@ -433,8 +486,11 @@ def render_calibrated(row: pd.Series) -> str:
     )
 
 
-def collect_insights(w_cal: pd.DataFrame, daily: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
-    """Queue candidates: calibrated significant comparisons plus records, one row per insight."""
+def collect_insights(
+    w_cal: pd.DataFrame, daily: pd.DataFrame, cols: list[str], record_days: tuple[int, ...] = (1, 7)
+) -> pd.DataFrame:
+    """Queue candidates: calibrated significant comparisons plus daily and weekly records, one row per insight.
+    Multi-day records are kept to kWh columns (a sum of W is meaningless)."""
     rows = []
     for _, r in w_cal[w_cal["cal_significant"]].iterrows():
         rows.append(
@@ -449,17 +505,163 @@ def collect_insights(w_cal: pd.DataFrame, daily: pd.DataFrame, cols: list[str]) 
         )
     scope_rank = {"lifetime": 0.3, "365d": 0.2, "year": 0.1}
     for end in w_cal["end"].unique():
-        for rec in find_records(daily, pd.Timestamp(end), cols):
+        recs = [
+            r
+            for days in record_days
+            for r in find_records(
+                daily, pd.Timestamp(end), [c for c in cols if days == 1 or c.endswith("_kwh")], days=days
+            )
+        ]
+        for rec in recs:
             rows.append(
                 dict(
                     found=rec.date,
                     kind="record",
-                    col=f"{rec.col}:{rec.scope}",
+                    col=f"{rec.col}:{rec.scope}:{rec.days}d",
                     sign=1 if rec.high else -1,
                     priority=PRIORITY["record"] + scope_rank[rec.scope],
                     text=render_record(rec),
                 )
             )
+    return pd.DataFrame(rows, columns=["found", "kind", "col", "sign", "priority", "text"])
+
+
+# ── Statistical process control on weather-adjusted daily residuals ───────────
+
+
+@dataclass(frozen=True)
+class SpcSignal:
+    col: str
+    date: pd.Timestamp
+    rule: str  # "outlier" | "2of3" | "shift" | "trend"
+    sign: int
+    actual: float  # mean over the *days* the rule covers (outlier/trend: the last day)
+    expected: float
+    days: int
+
+
+def spc_signals(
+    daily: pd.DataFrame, col: str, end: pd.Timestamp, weather: bool = True, min_effect_pct: float = 5.0
+) -> list[SpcSignal]:
+    """Individuals control chart on the day-by-day residual against the expected value.
+
+    Expected = energy signature fitted on the baseline (:data:`SPC_BASE_DAYS` days before the monitored
+    :data:`SPC_RUN` days), or the baseline mean when *weather* is False. σ is the larger of the baseline
+    moving-range estimate (MR̄ / 1.128) and the residual standard deviation (night base load is strongly
+    autocorrelated, lag-1 0.65, where MR̄ underestimates the spread). Rules on the monitored days ending *end*:
+    one point beyond 3σ (outlier), 2 of the last 3
+    beyond 2σ on the same side, all :data:`SPC_RUN` on one side (shift), the last :data:`SPC_TREND` steadily
+    rising/falling and already on that side (trend). A shift also needs its run mean beyond 3σ/√n_eff,
+    n_eff = n(1−ρ)/(1+ρ) from the baseline lag-1 autocorrelation ρ: a slowly wandering series sits on one side
+    for 8 days far more often than an independent one. Every signal also needs a mean effect of at least
+    *min_effect_pct* of the expected value, so a tight process does not report trivial changes.
+    """
+    if end not in daily.index or pd.isna(daily.at[end, col]):
+        return []
+    run_start = end - pd.Timedelta(days=SPC_RUN - 1)
+    base = daily.loc[run_start - pd.Timedelta(days=SPC_BASE_DAYS) : run_start - pd.Timedelta(days=1)]
+    base = base[base[col].notna()]
+    if len(base) < SPC_MIN_BASE:
+        return []
+    if weather:
+        sg = fit_signature(base, col)
+        if sg is None:
+            return []
+
+        def predict(df: pd.DataFrame) -> pd.Series:
+            return sg.intercept + sg.slope * df["hdd_s"]
+    else:
+        mean = float(base[col].mean())
+
+        def predict(df: pd.DataFrame) -> pd.Series:
+            return pd.Series(mean, index=df.index)
+
+    resid = base[col] - predict(base)
+    sigma = max(float(resid.diff().abs().mean() / 1.128), float(resid.std()))
+    rho = min(max(float(resid.autocorr(1)), 0.0), 0.95) if len(resid) > 2 else 0.0
+    mon = daily.loc[run_start:end]
+    mon = mon[mon[col].notna()]
+    if weather:  # extrapolated days are not judged: the linear signature is unreliable outside its range
+        mon = mon[mon["hdd_s"].between(sg.hdd_min - 1.0, sg.hdd_max + 1.0)]
+    if mon.empty or mon.index[-1] != end:
+        return []
+    exp = predict(mon)
+    if not sigma > 0 or (col.endswith("_kwh") and exp.mean() < MIN_EXPECTED_KWH_PER_DAY):
+        return []
+    r = (mon[col] - exp) / sigma
+
+    def signal(rule: str, sign: int, idx: pd.Index) -> SpcSignal | None:
+        a, e = float(mon.loc[idx, col].mean()), float(exp.loc[idx].mean())
+        if e <= 0 or abs(a / e - 1) * 100 < min_effect_pct or np.sign(a - e) != sign:
+            return None
+        return SpcSignal(col, end, rule, sign, a, e, len(idx))
+
+    out: list[SpcSignal | None] = []
+    last = int(np.sign(r.iloc[-1]))
+    if abs(r.iloc[-1]) > 3:
+        out.append(signal("outlier", last, r.index[-1:]))
+    elif len(mon) >= 3 and (mon.index[-3] == end - pd.Timedelta(days=2)) and abs(r.iloc[-1]) > 2:
+        if ((r.iloc[-3:] * last) > 2).sum() >= 2:
+            out.append(signal("2of3", last, r.index[-3:]))
+    n_eff = max(1.0, SPC_RUN * (1 - rho) / (1 + rho))  # effective sample size of the autocorrelated run
+    if len(mon) == SPC_RUN and abs((np.sign(r)).sum()) == SPC_RUN and abs(r.mean()) > 3 / np.sqrt(n_eff):
+        out.append(signal("shift", last, r.index))
+    if len(mon) == SPC_RUN:
+        steps = np.sign(np.diff(r.iloc[-SPC_TREND:]))
+        if abs(steps.sum()) == SPC_TREND - 1 and steps[0] == last:
+            out.append(signal("trend", last, r.index[-1:]))
+    return [s for s in out if s is not None]
+
+
+def _fmt_value(col: str, v: float, per_day: bool) -> str:
+    return f"{v:.0f} W" if col == "base_w" else f"{v:.1f} kWh{'/day' if per_day else ''}"
+
+
+def render_spc(s: SpcSignal) -> str:
+    weather = s.col not in NO_WEATHER_COLS
+    label = _label(s.col)
+    side = "above" if s.sign > 0 else "below"
+    ref = "what the weather predicts" if weather else "its usual level"
+    usual = "expected" if weather else "usual"
+    per_day = s.days > 1
+    vals = f"{_fmt_value(s.col, s.actual, per_day)} vs {usual} {_fmt_value(s.col, s.expected, per_day)}"
+    if s.rule == "outlier":
+        level = "high" if s.sign > 0 else "low"
+        context = " for the weather" if weather else ""
+        return (
+            f"Yesterday's {label} ({_fmt_value(s.col, s.actual, False)}) was unusually {level}{context}"
+            f" ({usual} {_fmt_value(s.col, s.expected, False)})."
+        )
+    if s.rule == "2of3":
+        return f"{label.capitalize()} was well {side} {ref} on 2 of the last 3 days ({vals})."
+    if s.rule == "shift":
+        return f"{label.capitalize()} has been {side} {ref} for {s.days} days in a row ({vals})."
+    direction = "rising" if s.sign > 0 else "falling"
+    against = "relative to the weather" if weather else "steadily"
+    return (
+        f"{label.capitalize()} has been {direction} {against} for {SPC_TREND} days in a row"
+        f" (yesterday {_fmt_value(s.col, s.actual, False)} vs {usual} {_fmt_value(s.col, s.expected, False)})."
+    )
+
+
+def collect_spc(daily: pd.DataFrame, ends, cols: list[str]) -> pd.DataFrame:
+    """Queue candidates from :func:`spc_signals` for every end date (kind ``spc``, col ``<col>:<rule>``)."""
+    rows = []
+    for end in ends:
+        for col in cols:
+            if col not in daily.columns:
+                continue
+            for s in spc_signals(daily, col, pd.Timestamp(end), weather=col not in NO_WEATHER_COLS):
+                rows.append(
+                    dict(
+                        found=s.date,
+                        kind="spc",
+                        col=f"{s.col}:{s.rule}",
+                        sign=s.sign,
+                        priority=PRIORITY["spc"] + min(abs(s.actual / s.expected - 1), 0.99) / 10,
+                        text=render_spc(s),
+                    )
+                )
     return pd.DataFrame(rows, columns=["found", "kind", "col", "sign", "priority", "text"])
 
 
@@ -526,7 +728,9 @@ def main(argv: list[str] | None = None) -> int:
     today = w[w["end"] == end]
     print(f"\nInsights for {end:%Y-%m-%d} (calibrated against this method's own track record):")
     texts = [render_calibrated(r) for _, r in today[today["cal_significant"]].iterrows()]
-    texts += [render_record(r) for r in find_records(daily, end, cols)]
+    texts += [render_spc(s) for c in SPC_COLS for s in spc_signals(daily, c, end, weather=c not in NO_WEATHER_COLS)]
+    texts += [render_record(r) for r in find_records(daily, end, list(RECORD_COLS))]
+    texts += [render_record(r) for r in find_records(daily, end, cols, days=7)]
     print("\n".join(f"  - {t}" for t in texts) or "  (none)")
     n_uncal = int((~today["calibrated"]).sum())
     if n_uncal:
@@ -562,16 +766,23 @@ def _print_walk(w: pd.DataFrame, daily: pd.DataFrame, cols: list[str], min_effec
         cal = np.corrcoef(c["dT"], c["adj_delta_pct"])[0, 1] if len(c) >= 10 else float("nan")
         print(f"  {kind:<6}{col:<16} n {len(g):>4}  raw {raw:+.2f}  calibrated {cal:+.2f} (n {len(c)})")
 
-    ins = collect_insights(w, daily, cols)
     days = pd.date_range(w["end"].min(), w["end"].max(), freq="D")
+    ins = pd.concat(
+        [collect_insights(w, daily, list(RECORD_COLS)), collect_spc(daily, days, list(SPC_COLS))], ignore_index=True
+    )
     shown = simulate_queue(ins, days)
     print(f"\nDelivery queue over {len(days)} days: {len(ins)} insights found, {len(shown)} shown")
     print(f"  days with an insight shown {100 * len(shown) / len(days):.1f}%  (vision target ≥ 90%)")
-    for kind in ("record", *KINDS):
-        s, f = shown[shown["kind"] == kind], ins[ins["kind"] == kind]
-        if len(f):
-            delay = f"  max delay {s['delay_days'].max()} d" if len(s) else ""
-            print(f"  {kind:<6} found {len(f):>4}  shown {len(s):>4}{delay}")
+    family = ins["kind"].where(ins["kind"] != "spc", "spc:" + ins["col"].str.split(":").str[-1])
+    fam_shown = shown["kind"].where(shown["kind"] != "spc", "spc:" + shown["col"].str.split(":").str[-1])
+    for fam in sorted(family.unique()):
+        f, sh = ins[family == fam], shown[fam_shown == fam]
+        delay = f"  max delay {sh['delay_days'].max()} d" if len(sh) else ""
+        print(f"  {fam:<12} found {len(f):>4}  shown {len(sh):>4}{delay}")
+    print(
+        "  SPC signals per column (all rules):",
+        dict(ins[ins["kind"] == "spc"]["col"].str.split(":").str[0].value_counts()),
+    )
     if len(shown):
         print("  last 5 shown:")
         for _, r in shown.tail(5).iterrows():

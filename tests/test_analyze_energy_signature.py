@@ -386,11 +386,11 @@ def _series(values, start="2025-01-01"):
 
 
 def test_records_lifetime_high_reported_once(sig):
-    vals = np.full(200, 10.0)
+    vals = np.full(365, 10.0)
     vals[-1] = 30.0
-    d = _series(vals, start="2026-05-01")
+    d = _series(vals, start="2025-05-01")  # exactly a year: lifetime and 365-day scopes hold the same days
     recs = sig.find_records(d, d.index[-1], ["total_kwh"])
-    assert [(r.col, r.high, r.scope) for r in recs] == [("total_kwh", True, "lifetime")]
+    assert [(r.col, r.high, r.scope) for r in recs] == [("total_kwh", True, "lifetime"), ("total_kwh", True, "year")]
 
 
 def test_records_scopes_once_history_exceeds_year(sig):
@@ -477,10 +477,11 @@ def test_collect_insights_from_calibrated_rows_and_records(sig):
         }
     )
     ins = sig.collect_insights(w, daily, ["total_kwh"])
-    assert sorted(ins["kind"]) == ["record", "week"]
+    assert sorted(ins["kind"]) == ["record", "record", "week"]  # daily + weekly lifetime high
     rec = ins[ins["kind"] == "record"].iloc[0]
+    assert {c.split(":")[-1] for c in ins[ins["kind"] == "record"]["col"]} == {"1d", "7d"}
     assert rec["priority"] > ins[ins["kind"] == "week"].iloc[0]["priority"]
-    assert "since recording began" in rec["text"]
+    assert "so far this year" in rec["text"]  # 100 days of history: no lifetime claim yet
     assert (ins["found"] == end).all()
 
 
@@ -499,3 +500,203 @@ def test_calibrate_adjustment_is_ratio_not_difference(sig):
     rows.loc[rows.index[-1], "delta_pct"] = -40.0
     w = sig.calibrate(rows)
     assert w["adj_delta_pct"].iloc[-1] == pytest.approx(100 * (0.6 / 1.6 - 1), abs=1.0)  # −62.5 %, not −100 %
+
+
+# ── Stage 0c: season-aware calibration, SPC families, base load, weekly records ─
+
+
+def test_calibrate_pools_by_season_regime(sig):
+    # 60 summer rows (both windows warm, change ~0), then a heating-onset row: no comparable history → not calibrated
+    n = 60
+    rng = np.random.default_rng(31)
+    rows = pd.DataFrame(
+        {
+            "end": pd.date_range("2026-05-01", periods=n + 1, freq="D"),
+            "kind": "month",
+            "col": "total_kwh",
+            "delta_pct": np.append(rng.normal(0, 2, n), 50.0),
+            "dT": np.append(rng.uniform(-2, 2, n), -8.0),
+            "temp_mean_cur": np.append(np.full(n, 18.0), 8.0),
+            "temp_mean_ref": np.full(n + 1, 17.0),
+        }
+    )
+    w = sig.calibrate(rows)
+    assert not w["calibrated"].iloc[-1]
+    assert not w["cal_significant"].iloc[-1]
+    assert w["calibrated"].iloc[-2]  # summer rows still calibrate against summer
+
+
+def _spc_daily(n=80, seed=41, noise=0.5, col="total_kwh"):
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2026-01-01", periods=n, freq="D", name="date")
+    hdd = rng.uniform(0, 10, n)
+    return pd.DataFrame({col: 10 + 2 * hdd + rng.normal(0, noise, n), "hdd_s": hdd}, index=idx)
+
+
+def _rules(signals):
+    return {(s.rule, s.sign) for s in signals}
+
+
+def test_spc_quiet_on_stable_process(sig):
+    d = _spc_daily()
+    assert sig.spc_signals(d, "total_kwh", d.index[-1]) == []
+
+
+def test_spc_outlier_beyond_three_sigma(sig):
+    d = _spc_daily()
+    d.iloc[-1, 0] += 5.0  # 10 σ
+    assert ("outlier", 1) in _rules(sig.spc_signals(d, "total_kwh", d.index[-1]))
+
+
+def test_spc_shift_eight_days_one_side(sig):
+    d = _spc_daily()
+    d.iloc[-8:, 0] -= 1.6  # ~3 σ below, ~8 % of expected
+    assert ("shift", -1) in _rules(sig.spc_signals(d, "total_kwh", d.index[-1]))
+
+
+def test_spc_trend_six_rising(sig):
+    d = _spc_daily()
+    expected = 10 + 2 * d["hdd_s"].iloc[-6:]
+    d.iloc[-6:, 0] = expected + np.array([0.2, 0.6, 1.0, 1.4, 1.8, 2.2])
+    assert ("trend", 1) in _rules(sig.spc_signals(d, "total_kwh", d.index[-1]))
+
+
+def test_spc_small_effect_is_not_a_signal(sig):
+    d = _spc_daily(noise=0.05)
+    d.iloc[-8:, 0] += 0.4  # 8 σ but only ~2 % of expected → practically irrelevant
+    assert sig.spc_signals(d, "total_kwh", d.index[-1]) == []
+
+
+def test_spc_needs_baseline(sig):
+    d = _spc_daily(n=30)
+    d.iloc[-1, 0] += 5.0
+    assert sig.spc_signals(d, "total_kwh", d.index[-1]) == []
+
+
+def test_spc_without_weather_for_base_load(sig):
+    d = _spc_daily(col="base_w")
+    rng = np.random.default_rng(5)
+    d["base_w"] = 200 + rng.normal(0, 5, len(d))  # weather-independent
+    d.iloc[-8:, 0] += 30.0
+    sigs = sig.spc_signals(d, "base_w", d.index[-1], weather=False)
+    assert ("shift", 1) in _rules(sigs)
+    shift = next(s for s in sigs if s.rule == "shift")
+    assert shift.expected == pytest.approx(200, abs=3)
+
+
+def test_render_spc(sig):
+    s = sig.SpcSignal(col="base_w", date=T("2026-11-29"), rule="shift", sign=1, actual=231.0, expected=200.0, days=8)
+    assert sig.render_spc(s) == (
+        "Night-time base load has been above its usual level for 8 days in a row (231 W vs usual 200 W)."
+    )
+    s = sig.SpcSignal(
+        col="heating_kwh", date=T("2026-11-29"), rule="outlier", sign=1, actual=31.0, expected=22.0, days=1
+    )
+    assert sig.render_spc(s) == (
+        "Yesterday's heating energy (31.0 kWh) was unusually high for the weather (expected 22.0 kWh)."
+    )
+
+
+def test_build_daily_night_base_load(sig):
+    energy = _hourly("2026-01-05", 48, 1.0)
+    weather = _weather({"2026-01-05": 5.0, "2026-01-06": 5.0})
+    heating = _hourly("2026-01-06", 24, 0.2, col="kwh")
+    dhw = _hourly("2026-01-05", 48, 0.1, col="kwh")
+    d = sig.build_daily(energy, weather, {"heating": heating, "dhw": dhw, "appliances": None})
+    assert np.isnan(d.loc["2026-01-05", "base_w"])  # heating meter not yet installed
+    assert d.loc["2026-01-06", "base_w"] == pytest.approx(700.0)
+
+
+def test_records_weekly_sum(sig):
+    vals = np.full(120, 10.0)
+    vals[-7:] = 11.0  # no single day stands out much, but the week is the highest ever
+    vals[50] = 15.0  # higher single day earlier
+    d = _series(vals, start="2026-03-01")
+    recs = sig.find_records(d, d.index[-1], ["total_kwh"], days=7)
+    assert [(r.high, r.scope, r.days) for r in recs] == [(True, "year", 7)]
+    assert recs[0].value == pytest.approx(77.0)
+    assert sig.find_records(d, d.index[-1], ["total_kwh"]) == []  # no daily record
+    assert sig.render_record(recs[0]) == (
+        "The last 7 days (to 2026-06-28) were your highest energy week so far this year (77.0 kWh)."
+    )
+
+
+def test_collect_spc_insights(sig):
+    d = _spc_daily()
+    d.iloc[-1, 0] += 5.0
+    ins = sig.collect_spc(d, [d.index[-1]], ["total_kwh"])
+    assert list(ins["kind"]) == ["spc"]
+    assert ins.iloc[0]["col"] == "total_kwh:outlier"
+    assert ins.iloc[0]["found"] == d.index[-1]
+    assert ins.iloc[0]["sign"] == 1
+
+
+def test_calibrate_same_regime_rows_share_one_pool(sig):
+    # summer track record (both windows warm) also calibrates a winter row (both windows cold): no transition
+    n = 60
+    rng = np.random.default_rng(32)
+    rows = pd.DataFrame(
+        {
+            "end": pd.date_range("2026-05-01", periods=n + 1, freq="D"),
+            "kind": "month",
+            "col": "total_kwh",
+            "delta_pct": rng.normal(0, 2, n + 1),
+            "dT": rng.uniform(-2, 2, n + 1),
+            "temp_mean_cur": np.append(np.full(n, 18.0), 5.0),
+            "temp_mean_ref": np.append(np.full(n, 17.0), 6.0),
+        }
+    )
+    assert sig.calibrate(rows)["calibrated"].iloc[-1]
+
+
+def test_spc_skips_days_outside_baseline_weather(sig):
+    d = _spc_daily()
+    d.iloc[:-8, 1] = d.iloc[:-8, 1] / 5  # baseline hdd 0–2 (mild) …
+    d.iloc[:-8, 0] = 10 + 2 * d.iloc[:-8, 1]
+    d.iloc[-8:, 1] = 9.0  # … monitored days far colder: extrapolated
+    d.iloc[-8:, 0] = 10 + 2 * 9.0 + 3.0  # convex response the linear baseline cannot know
+    assert sig.spc_signals(d, "total_kwh", d.index[-1]) == []
+
+
+def test_records_lifetime_scope_needs_full_year(sig):
+    vals = np.full(300, 10.0)
+    vals[-1] = 30.0
+    d = _series(vals, start="2026-02-01")  # 300 days, ends 2026-11-27
+    recs = sig.find_records(d, d.index[-1], ["total_kwh"])
+    assert [r.scope for r in recs] == ["year"]  # "so far this year" is honest; "since recording began" is not yet
+
+
+def test_calibrate_does_not_extrapolate_usual_change(sig):
+    rows = _walk_rows()
+    rows.loc[rows.index[-1], "dT"] = 12.0  # far outside the pool's −5…+5 K
+    w = sig.calibrate(rows)
+    assert not w["calibrated"].iloc[-1]
+
+
+def test_calibrate_extrapolated_comparison_is_no_insight(sig):
+    rows = _walk_rows()
+    rows["extrapolated"] = False
+    rows.loc[rows.index[-1], "extrapolated"] = True  # the +30 % outlier sits outside the reference weather
+    w = sig.calibrate(rows)
+    assert w["calibrated"].iloc[-1]
+    assert not w["cal_significant"].iloc[-1]
+
+
+def test_spc_sigma_robust_to_autocorrelation(sig):
+    # slow wander (autocorrelated): moving-range σ is tiny, the real spread is ±20 W → no signal
+    idx = pd.date_range("2026-01-01", periods=80, freq="D", name="date")
+    base = 200 + 20 * np.sin(np.arange(80) * 2 * np.pi / 24)
+    d = pd.DataFrame({"base_w": base, "hdd_s": 0.0}, index=idx)
+    assert sig.spc_signals(d, "base_w", idx[-1], weather=False) == []
+
+
+def test_queue_short_term_never_more_than_one_day_late(sig):
+    ins = pd.DataFrame(
+        [
+            _ins("2026-01-10", "week", priority=2.0),
+            _ins("2026-01-10", "record", col="a", priority=3.0),
+            _ins("2026-01-11", "record", col="b", priority=3.0),
+        ]
+    )
+    shown = sig.simulate_queue(ins, pd.date_range("2026-01-10", "2026-01-14"))
+    assert "week" not in set(shown["kind"])  # crowded out on days 0 and 1 → dropped, not shown 2 days late
