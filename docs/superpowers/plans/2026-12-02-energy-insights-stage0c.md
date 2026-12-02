@@ -53,3 +53,14 @@ Deferred minors:
 - SPC baseline moving range and lag-1 autocorrelation treat rows across data gaps as consecutive days.
 - 2-of-3 rule has no dedicated test; its effect check uses the 3-day mean, which can veto a real signal and dilutes the printed value.
 - Trend rule has no autocorrelation guard (2 trend signals in the walk).
+
+## Stage 0d — owner feedback 2026-12-02
+
+Owner: the August base-load step is the known battery system loss (ha-energy-manager `project_baseline_scorer`: inverter low-power loss ~0.12 kWh/h while discharging); January 2026 was unusually cold; July 2026 was the PV installation (possible artefact); late-August holiday confirmed. Keep trivial records at low priority; add plain week/month comparisons.
+
+- `KNOWN_BREAKS` (2026-07-26, battery night discharge) for `BREAK_COLS` (total, rest, base load): no comparison window, SPC baseline, record scope or calendar comparison spans it; a cut record scope says "since 2026-07-26". Sub-metered heating/DHW/appliances are unaffected. YoY on the total is therefore off until 2027-07.
+- Record priority: lifetime/365-day records of total/heating stay top (3.x); all others 0.5 — they fill quiet days and age out.
+- Calendar comparisons (not weather-adjusted): last Mon–Sun week vs the week before (on Sundays) and last calendar month vs the month before, ≥ 85 % day coverage, priority 0.7/0.8.
+- Walk: 164 found, 118 shown → **29.6 % of days**; base-load SPC signals 28 → 4.
+- Jan 20 (52.9 vs 35.9 kWh) is not an extrapolation (smoothed HDD 14.8 within baseline 8–20); left as a real alert.
+- Still open: April 2026 "+72 %" week (cold reference weeks, likely method artefact); July 2026 "less than usual" weeks (installation period — exclude if confirmed).

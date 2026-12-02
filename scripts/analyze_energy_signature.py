@@ -43,9 +43,25 @@ SPC_MIN_BASE = 40  # baseline days with data needed for control limits
 SPC_COLS = ("total_kwh", "heating_kwh", "dhw_kwh", "rest_kwh", "base_w")  # appliances: event-driven, not a process
 NO_WEATHER_COLS = ("base_w",)  # monitored against their own mean, not an energy signature
 RECORD_COLS = (*KWH_COLS, "base_w")
-SHELF_DAYS = {"record": 1, "spc": 1, "week": 1, "month": 7, "year": 14}  # short-term: ≤ 1 day late (vision)
-COOLDOWN_DAYS = {"record": 0, "spc": 7, "week": 7, "month": 14, "year": 28}
-PRIORITY = {"record": 3.0, "spc": 2.5, "week": 2.0, "month": 1.0, "year": 1.0}
+SHELF_DAYS = {
+    "record": 1,
+    "spc": 1,
+    "week": 1,
+    "month": 7,
+    "year": 14,
+    "cal_week": 1,
+    "cal_month": 7,
+}  # short-term: ≤ 1 day late (vision)
+COOLDOWN_DAYS = {"record": 0, "spc": 7, "week": 7, "month": 14, "year": 28, "cal_week": 0, "cal_month": 0}
+PRIORITY = {"record": 3.0, "spc": 2.5, "week": 2.0, "month": 1.0, "year": 1.0, "cal_month": 0.8, "cal_week": 0.7}
+TRIVIAL_RECORD_PRIORITY = 0.5  # records that only fill quiet days and age out otherwise (owner 2026-12-02)
+HEADLINE_RECORD_COLS = ("total_kwh", "heating_kwh")  # with lifetime/365-day scope: top priority; all else trivial
+CAL_COVERAGE = 0.85  # calendar week/month comparison needs data on this share of each period's days
+# Known structural breaks: no comparison window, SPC baseline, record scope or calendar comparison spans one.
+# 2026-07-26: battery starts covering the night — inverter low-power loss (~0.12 kWh/h while discharging,
+# ha-energy-manager memory project_baseline_scorer) lifts night base load by ~100 W and the total with it.
+KNOWN_BREAKS = (pd.Timestamp("2026-07-26"),)
+BREAK_COLS = ("total_kwh", "rest_kwh", "base_w")  # the loss is in the house total; sub-meters do not see it
 HEATING_CSV = "sub_em_kermi_bridge_kermi_electricity_heating.csv"
 DHW_CSV = "sub_em_kermi_bridge_kermi_electricity_dhw.csv"
 KINDS = ("week", "month", "year")
@@ -127,6 +143,21 @@ def _night_base_w(e: pd.DataFrame, components: dict[str, pd.DataFrame | None]) -
     return (1000.0 * g.mean())[full]
 
 
+def _col_breaks(col: str, breaks) -> tuple:
+    """Breaks that affect *col* (:data:`BREAK_COLS`); sub-metered heating/DHW/appliances are unaffected."""
+    return tuple(breaks) if col in BREAK_COLS else ()
+
+
+def _spans_break(start: pd.Timestamp, end: pd.Timestamp, breaks) -> bool:
+    """True when a break day lies in (start, end]: data before and after it are not comparable."""
+    return any(start < b <= end for b in breaks)
+
+
+def _after_last_break(start: pd.Timestamp, end: pd.Timestamp, breaks) -> pd.Timestamp:
+    """*start* moved forward to the last break in (start, end], if any."""
+    return max([start, *[b for b in breaks if start < b <= end]])
+
+
 # ── Energy signature ──────────────────────────────────────────────────────────
 
 
@@ -204,8 +235,13 @@ def compare(
     reference: tuple[pd.Timestamp, pd.Timestamp],
     z: float | None = None,
     xcol: str = "hdd_s",
+    breaks=(),
 ) -> Comparison | None:
-    """Current window's actual ``col`` vs what the reference window's signature expects at current weather."""
+    """Current window's actual ``col`` vs what the reference window's signature expects at current weather.
+    None when a known break lies between the reference start and the current end."""
+    breaks = _col_breaks(col, breaks)
+    if _spans_break(min(reference[0], current[0]), max(reference[1], current[1]), breaks):
+        return None
     cur = daily.loc[current[0] : current[1]].dropna(subset=[col, xcol])
     ref = daily.loc[reference[0] : reference[1]].dropna(subset=[col, xcol])
     window_days = (current[1] - current[0]).days + 1
@@ -295,13 +331,13 @@ def render(kind: str, comp: Comparison, min_effect_pct: float = 5.0) -> str | No
     return text
 
 
-def walk(daily: pd.DataFrame, cols: list[str], min_effect_pct: float = 5.0) -> pd.DataFrame:
+def walk(daily: pd.DataFrame, cols: list[str], min_effect_pct: float = 5.0, breaks=()) -> pd.DataFrame:
     """Every end date × kind × col that yields a comparison, with its significance."""
     rows = []
     for end in daily.index:
         for kind, (cur, ref) in windows(end).items():
             for col in cols:
-                c = compare(daily, col, cur, ref)
+                c = compare(daily, col, cur, ref, breaks=breaks)
                 if c is None:
                     continue
                 rows.append(
@@ -397,16 +433,18 @@ class Record:
     high: bool
     scope: str  # "lifetime" | "365d" | "year"
     days: int = 1  # 1 = single day, 7 = the 7 days ending on *date*
+    since: pd.Timestamp | None = None  # scope cut short by a known break: "since <date>"
 
 
 _SCOPE_TEXT = {"lifetime": "since recording began", "365d": "in the last 365 days", "year": "so far this year"}
 
 
-def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str], days: int = 1) -> list[Record]:
+def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str], days: int = 1, breaks=()) -> list[Record]:
     """Highest/lowest day (or *days*-day sum) per scope for *end*; mature scopes only, the
     widest scope with a record reported. Lifetime/365-day scopes need a full year
     of data (else every cold day of the first winter
-    is a "lifetime" record); calendar-year scopes need :data:`RECORD_MIN_DAYS`. Multi-day sums need every day."""
+    is a "lifetime" record); calendar-year scopes need :data:`RECORD_MIN_DAYS`. Multi-day sums need every day.
+    Every scope starts no earlier than the last known break."""
     scopes = {
         "lifetime": daily.index.min(),
         "365d": end - pd.Timedelta(days=364),
@@ -414,12 +452,14 @@ def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str], days: 
     }
     out: list[Record] = []
     for col in cols:
+        cut = {k: _after_last_break(v, end, _col_breaks(col, breaks)) for k, v in scopes.items()}
         series = daily[col] if days == 1 else daily[col].asfreq("D").rolling(days, min_periods=days).sum()
         if end not in series.index or pd.isna(series.at[end]):
             continue
         v = float(series.at[end])
         seen_starts: set[pd.Timestamp] = set()
-        for scope, start in scopes.items():
+        for scope, start in cut.items():
+            since = start if start != scopes[scope] else None
             s = series.loc[start:end].dropna()
             if len(s) < RECORD_MIN_DAYS or s.index.min() in seen_starts:
                 continue
@@ -428,9 +468,9 @@ def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str], days: 
             seen_starts.add(s.index.min())
             others = s.drop(end)
             if v > others.max():
-                out.append(Record(col, end, v, True, scope, days))
+                out.append(Record(col, end, v, True, scope, days, since))
             elif v < others.min():
-                out.append(Record(col, end, v, False, scope, days))
+                out.append(Record(col, end, v, False, scope, days, since))
             else:
                 continue
             break  # widest scope only: a lifetime record implies the 365-day and calendar-year ones
@@ -439,14 +479,15 @@ def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str], days: 
 
 def render_record(r: Record) -> str:
     kind = "highest" if r.high else "lowest"
+    scope = f"since {r.since:%Y-%m-%d}" if r.since is not None else _SCOPE_TEXT[r.scope]
     if r.col == "base_w":
-        return f"Night-time base load on {r.date:%Y-%m-%d} was your {kind} {_SCOPE_TEXT[r.scope]} ({r.value:.0f} W)."
+        return f"Night-time base load on {r.date:%Y-%m-%d} was your {kind} {scope} ({r.value:.0f} W)."
     if r.days > 1:
         return (
             f"The last {r.days} days (to {r.date:%Y-%m-%d}) were your {kind} {_label(r.col)} week"
-            f" {_SCOPE_TEXT[r.scope]} ({r.value:.1f} kWh)."
+            f" {scope} ({r.value:.1f} kWh)."
         )
-    return f"On {r.date:%Y-%m-%d} you had your {kind} {_label(r.col)} day {_SCOPE_TEXT[r.scope]} ({r.value:.1f} kWh)."
+    return f"On {r.date:%Y-%m-%d} you had your {kind} {_label(r.col)} day {scope} ({r.value:.1f} kWh)."
 
 
 def simulate_queue(insights: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFrame:
@@ -489,8 +530,18 @@ def render_calibrated(row: pd.Series) -> str:
     )
 
 
+def _record_priority(r: Record) -> float:
+    """Lifetime/365-day records of the total or heating lead; every other record only fills quiet days."""
+    headline = r.col in HEADLINE_RECORD_COLS and r.scope in ("lifetime", "365d")
+    return PRIORITY["record"] if headline else TRIVIAL_RECORD_PRIORITY
+
+
 def collect_insights(
-    w_cal: pd.DataFrame, daily: pd.DataFrame, cols: list[str], record_days: tuple[int, ...] = (1, 7)
+    w_cal: pd.DataFrame,
+    daily: pd.DataFrame,
+    cols: list[str],
+    record_days: tuple[int, ...] = (1, 7),
+    breaks=(),
 ) -> pd.DataFrame:
     """Queue candidates: calibrated significant comparisons plus daily and weekly records, one row per insight.
     Multi-day records are kept to kWh columns (a sum of W is meaningless)."""
@@ -512,7 +563,11 @@ def collect_insights(
             r
             for days in record_days
             for r in find_records(
-                daily, pd.Timestamp(end), [c for c in cols if days == 1 or c.endswith("_kwh")], days=days
+                daily,
+                pd.Timestamp(end),
+                [c for c in cols if days == 1 or c.endswith("_kwh")],
+                days=days,
+                breaks=breaks,
             )
         ]
         for rec in recs:
@@ -522,7 +577,7 @@ def collect_insights(
                     kind="record",
                     col=f"{rec.col}:{rec.scope}:{rec.days}d",
                     sign=1 if rec.high else -1,
-                    priority=PRIORITY["record"] + scope_rank[rec.scope],
+                    priority=_record_priority(rec) + scope_rank[rec.scope],
                     text=render_record(rec),
                 )
             )
@@ -544,7 +599,12 @@ class SpcSignal:
 
 
 def spc_signals(
-    daily: pd.DataFrame, col: str, end: pd.Timestamp, weather: bool = True, min_effect_pct: float = 5.0
+    daily: pd.DataFrame,
+    col: str,
+    end: pd.Timestamp,
+    weather: bool = True,
+    min_effect_pct: float = 5.0,
+    breaks=(),
 ) -> list[SpcSignal]:
     """Individuals control chart on the day-by-day residual against the expected value.
 
@@ -562,7 +622,11 @@ def spc_signals(
     if end not in daily.index or pd.isna(daily.at[end, col]):
         return []
     run_start = end - pd.Timedelta(days=SPC_RUN - 1)
-    base = daily.loc[run_start - pd.Timedelta(days=SPC_BASE_DAYS) : run_start - pd.Timedelta(days=1)]
+    breaks = _col_breaks(col, breaks)
+    if _spans_break(run_start - pd.Timedelta(days=1), end, breaks):
+        return []  # the monitored run itself straddles a break
+    base_start = _after_last_break(run_start - pd.Timedelta(days=SPC_BASE_DAYS), run_start, breaks)
+    base = daily.loc[base_start : run_start - pd.Timedelta(days=1)]
     base = base[base[col].notna()]
     if len(base) < SPC_MIN_BASE:
         return []
@@ -647,14 +711,14 @@ def render_spc(s: SpcSignal) -> str:
     )
 
 
-def collect_spc(daily: pd.DataFrame, ends, cols: list[str]) -> pd.DataFrame:
+def collect_spc(daily: pd.DataFrame, ends, cols: list[str], breaks=()) -> pd.DataFrame:
     """Queue candidates from :func:`spc_signals` for every end date (kind ``spc``, col ``<col>:<rule>``)."""
     rows = []
     for end in ends:
         for col in cols:
             if col not in daily.columns:
                 continue
-            for s in spc_signals(daily, col, pd.Timestamp(end), weather=col not in NO_WEATHER_COLS):
+            for s in spc_signals(daily, col, pd.Timestamp(end), weather=col not in NO_WEATHER_COLS, breaks=breaks):
                 rows.append(
                     dict(
                         found=s.date,
@@ -665,6 +729,82 @@ def collect_spc(daily: pd.DataFrame, ends, cols: list[str]) -> pd.DataFrame:
                         text=render_spc(s),
                     )
                 )
+    return pd.DataFrame(rows, columns=["found", "kind", "col", "sign", "priority", "text"])
+
+
+# ── Calendar comparisons (plain, not weather-adjusted) ─────────────────────────
+
+
+@dataclass(frozen=True)
+class CalendarComparison:
+    kind: str  # "cal_week" (Mon–Sun) | "cal_month"
+    start: pd.Timestamp
+    end: pd.Timestamp
+    prev_start: pd.Timestamp
+    cur_kwh: float
+    prev_kwh: float
+    temp_cur: float
+    temp_prev: float
+
+
+def _period_total(daily: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> tuple[float, float] | None:
+    """(kWh scaled to the full period, mean temperature) when coverage ≥ :data:`CAL_COVERAGE`, else None."""
+    d = daily.loc[start:end].dropna(subset=["total_kwh"])
+    n = (end - start).days + 1
+    if len(d) < CAL_COVERAGE * n:
+        return None
+    return float(d["total_kwh"].mean() * n), float(d["temp_mean"].mean())
+
+
+def calendar_comparisons(daily: pd.DataFrame, end: pd.Timestamp, breaks=()) -> list[CalendarComparison]:
+    """Last calendar week (on Sundays) and last calendar month (on its last day) vs the period before."""
+    periods = []
+    if end.dayofweek == 6:
+        start = end - pd.Timedelta(days=6)
+        periods.append(("cal_week", start, end, start - pd.Timedelta(days=7)))
+    if (end + pd.Timedelta(days=1)).day == 1:
+        start = end.replace(day=1)
+        periods.append(("cal_month", start, end, (start - pd.Timedelta(days=1)).replace(day=1)))
+    out = []
+    for kind, start, stop, prev_start in periods:
+        if _spans_break(prev_start, stop, breaks):
+            continue
+        cur, prev = _period_total(daily, start, stop), _period_total(daily, prev_start, start - pd.Timedelta(days=1))
+        if cur is None or prev is None or prev[0] <= 0:
+            continue
+        out.append(CalendarComparison(kind, start, stop, prev_start, cur[0], prev[0], cur[1], prev[1]))
+    return out
+
+
+def render_calendar(c: CalendarComparison) -> str:
+    pct = 100 * (c.cur_kwh / c.prev_kwh - 1)
+    temps = f"({c.temp_cur:.1f} °C vs {c.temp_prev:.1f} °C)"
+    if c.kind == "cal_week":
+        head, before = f"Last week ({c.start:%Y-%m-%d} to {c.end:%Y-%m-%d})", "the week before"
+    else:
+        head, before = f"{c.start:%B %Y}", f"{c.prev_start:%B}"
+    change = (
+        f"about the same as {before}"
+        if round(pct) == 0
+        else f"{abs(pct):.0f}% {'more' if pct > 0 else 'less'} than {before}"
+    )
+    return f"{head}: {c.cur_kwh:.0f} kWh, {change} {temps}."
+
+
+def collect_calendar(daily: pd.DataFrame, ends, breaks=()) -> pd.DataFrame:
+    """Queue candidates from :func:`calendar_comparisons` (low priority: they fill quiet days)."""
+    rows = [
+        dict(
+            found=c.end,
+            kind=c.kind,
+            col="total_kwh",
+            sign=int(np.sign(c.cur_kwh - c.prev_kwh)),
+            priority=PRIORITY[c.kind],
+            text=render_calendar(c),
+        )
+        for end in ends
+        for c in calendar_comparisons(daily, pd.Timestamp(end), breaks)
+    ]
     return pd.DataFrame(rows, columns=["found", "kind", "col", "sign", "priority", "text"])
 
 
@@ -727,24 +867,30 @@ def main(argv: list[str] | None = None) -> int:
             if c is not None:
                 print(_fmt(kind, c, args.min_effect))
 
-    w = calibrate(walk(daily.loc[:end], cols, args.min_effect), min_effect_pct=args.min_effect)
+    breaks = KNOWN_BREAKS
+    w = calibrate(walk(daily.loc[:end], cols, args.min_effect, breaks), min_effect_pct=args.min_effect)
     today = w[w["end"] == end]
     print(f"\nInsights for {end:%Y-%m-%d} (calibrated against this method's own track record):")
     texts = [render_calibrated(r) for _, r in today[today["cal_significant"]].iterrows()]
-    texts += [render_spc(s) for c in SPC_COLS for s in spc_signals(daily, c, end, weather=c not in NO_WEATHER_COLS)]
-    texts += [render_record(r) for r in find_records(daily, end, list(RECORD_COLS))]
-    texts += [render_record(r) for r in find_records(daily, end, cols, days=7)]
+    texts += [
+        render_spc(s)
+        for c in SPC_COLS
+        for s in spc_signals(daily, c, end, weather=c not in NO_WEATHER_COLS, breaks=breaks)
+    ]
+    texts += [render_record(r) for r in find_records(daily, end, list(RECORD_COLS), breaks=breaks)]
+    texts += [render_record(r) for r in find_records(daily, end, cols, days=7, breaks=breaks)]
+    texts += [render_calendar(c) for c in calendar_comparisons(daily, end, breaks)]
     print("\n".join(f"  - {t}" for t in texts) or "  (none)")
     n_uncal = int((~today["calibrated"]).sum())
     if n_uncal:
         print(f"  ({n_uncal} of {len(today)} comparisons not calibrated yet — too little history of their kind)")
 
     if args.walk:
-        _print_walk(w, daily, cols, args.min_effect)
+        _print_walk(w, daily, cols, args.min_effect, breaks)
     return 0
 
 
-def _print_walk(w: pd.DataFrame, daily: pd.DataFrame, cols: list[str], min_effect: float) -> None:
+def _print_walk(w: pd.DataFrame, daily: pd.DataFrame, cols: list[str], min_effect: float, breaks=()) -> None:
     n_days = w["end"].nunique()
     print(f"\nWalk over {n_days} end dates (min effect {min_effect:g}%): raw CI test vs calibrated")
     for kind in (*KINDS, "all"):
@@ -771,7 +917,12 @@ def _print_walk(w: pd.DataFrame, daily: pd.DataFrame, cols: list[str], min_effec
 
     days = pd.date_range(w["end"].min(), w["end"].max(), freq="D")
     ins = pd.concat(
-        [collect_insights(w, daily, list(RECORD_COLS)), collect_spc(daily, days, list(SPC_COLS))], ignore_index=True
+        [
+            collect_insights(w, daily, list(RECORD_COLS), breaks=breaks),
+            collect_spc(daily, days, list(SPC_COLS), breaks),
+            collect_calendar(daily, days, breaks),
+        ],
+        ignore_index=True,
     )
     shown = simulate_queue(ins, days)
     print(f"\nDelivery queue over {len(days)} days: {len(ins)} insights found, {len(shown)} shown")

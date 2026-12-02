@@ -480,7 +480,7 @@ def test_collect_insights_from_calibrated_rows_and_records(sig):
     assert sorted(ins["kind"]) == ["record", "record", "week"]  # daily + weekly lifetime high
     rec = ins[ins["kind"] == "record"].iloc[0]
     assert {c.split(":")[-1] for c in ins[ins["kind"] == "record"]["col"]} == {"1d", "7d"}
-    assert rec["priority"] > ins[ins["kind"] == "week"].iloc[0]["priority"]
+    assert rec["priority"] < ins[ins["kind"] == "week"].iloc[0]["priority"]  # "so far this year": quiet-day filler
     assert "so far this year" in rec["text"]  # 100 days of history: no lifetime claim yet
     assert (ins["found"] == end).all()
 
@@ -716,3 +716,101 @@ def test_render_calibrated_names_window_end(sig):
     assert sig.render_calibrated(row) == (
         "7 days to 2026-11-29: 9% more energy than usual for this weather (1.5 °C vs 7.2 °C)."
     )
+
+
+# ── Stage 0d: known breaks, low-priority trivial records, calendar comparisons ─
+
+
+def test_compare_rejects_windows_spanning_break(sig):
+    daily = _daily("2026-01-01", 90)
+    cur, ref = (T("2026-03-01"), T("2026-03-28")), (T("2026-01-01"), T("2026-02-28"))
+    assert sig.compare(daily, "total_kwh", cur, ref) is not None
+    assert sig.compare(daily, "total_kwh", cur, ref, breaks=(T("2026-02-10"),)) is None
+
+
+def test_spc_baseline_does_not_span_break(sig):
+    d = _spc_daily()
+    d.iloc[-1, 0] += 5.0
+    assert sig.spc_signals(d, "total_kwh", d.index[-1]) != []
+    assert sig.spc_signals(d, "total_kwh", d.index[-1], breaks=(d.index[-30],)) == []  # too little baseline after it
+
+
+def test_records_scope_starts_at_break(sig):
+    vals = np.full(200, 10.0)
+    vals[50] = 40.0  # before the break: no longer comparable
+    vals[-1] = 30.0
+    d = _series(vals, start="2026-01-01")
+    assert sig.find_records(d, d.index[-1], ["total_kwh"]) == []
+    recs = sig.find_records(d, d.index[-1], ["total_kwh"], breaks=(d.index[100],))
+    assert [(r.high, r.scope) for r in recs] == [(True, "year")]
+
+
+def test_record_priority_trivial_records_low(sig):
+    vals = np.full(400, 10.0)
+    vals[-1] = 30.0
+    daily = _series(vals, start="2025-11-01")
+    daily["dhw_kwh"] = daily["total_kwh"] / 10
+    w = pd.DataFrame(
+        {
+            "end": [daily.index[-1]],
+            "kind": ["week"],
+            "col": ["total_kwh"],
+            "cal_significant": [False],
+            "adj_delta_pct": [0.0],
+            "temp_mean_cur": [1.0],
+            "temp_mean_ref": [1.0],
+        }
+    )
+    ins = sig.collect_insights(w, daily, ["total_kwh", "dhw_kwh"], record_days=(1,))
+    pr = dict(zip(ins["col"], ins["priority"], strict=True))
+    assert pr["total_kwh:lifetime:1d"] >= 3.0  # a real lifetime record on the total stays top priority
+    assert pr["dhw_kwh:lifetime:1d"] < 1.0  # hot-water / appliance / "so far this year" records only fill quiet days
+
+
+def _flat_daily(start, end, per_day, temp=5.0):
+    idx = pd.date_range(start, end, freq="D", name="date")
+    return pd.DataFrame({"total_kwh": per_day, "temp_mean": temp}, index=idx)
+
+
+def test_calendar_week_comparison_on_sunday(sig):
+    d = pd.concat(
+        [_flat_daily("2026-11-16", "2026-11-22", 20.0, 6.0), _flat_daily("2026-11-23", "2026-11-29", 22.0, 3.1)]
+    )
+    (c,) = sig.calendar_comparisons(d, T("2026-11-29"))  # Sunday
+    assert (c.kind, c.cur_kwh, c.prev_kwh) == ("cal_week", pytest.approx(154.0), pytest.approx(140.0))
+    assert sig.render_calendar(c) == (
+        "Last week (2026-11-23 to 2026-11-29): 154 kWh, 10% more than the week before (3.1 °C vs 6.0 °C)."
+    )
+    assert sig.calendar_comparisons(d, T("2026-11-28")) == []  # not a period end
+
+
+def test_calendar_month_comparison_on_last_day(sig):
+    d = pd.concat(
+        [_flat_daily("2026-10-01", "2026-10-31", 10.0, 11.0), _flat_daily("2026-11-01", "2026-11-30", 15.0, 5.2)]
+    )
+    cs = sig.calendar_comparisons(d, T("2026-11-30"))  # Monday and month end
+    month = next(c for c in cs if c.kind == "cal_month")
+    assert sig.render_calendar(month) == "November 2026: 450 kWh, 45% more than October (5.2 °C vs 11.0 °C)."
+
+
+def test_calendar_comparison_needs_coverage_and_no_break(sig):
+    d = pd.concat([_flat_daily("2026-11-16", "2026-11-22", 20.0), _flat_daily("2026-11-23", "2026-11-29", 22.0)])
+    assert sig.calendar_comparisons(d.drop(d.index[2:4]), T("2026-11-29")) == []  # previous week only 5/7 days
+    assert sig.calendar_comparisons(d, T("2026-11-29"), breaks=(T("2026-11-25"),)) == []
+
+
+def test_record_text_names_break_when_scope_is_cut(sig):
+    vals = np.full(200, 10.0)
+    vals[50] = 40.0
+    vals[-1] = 30.0
+    d = _series(vals, start="2026-01-01")
+    (r,) = sig.find_records(d, d.index[-1], ["total_kwh"], breaks=(T("2026-04-11"),))
+    assert sig.render_record(r) == "On 2026-07-19 you had your highest energy day since 2026-04-11 (30.0 kWh)."
+
+
+def test_breaks_do_not_apply_to_sub_metered_heating(sig):
+    vals = np.full(200, 10.0)
+    vals[50] = 40.0  # earlier heating high stays comparable: the battery loss is not on the heating meter
+    vals[-1] = 30.0
+    d = _series(vals, start="2026-01-01").rename(columns={"total_kwh": "heating_kwh"})
+    assert sig.find_records(d, d.index[-1], ["heating_kwh"], breaks=(T("2026-04-11"),)) == []
