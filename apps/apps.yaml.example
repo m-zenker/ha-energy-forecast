@@ -51,6 +51,11 @@ energy_forecast:
   # Lower = recent data matters more. Typical range: 60–180. Set to 0 to disable weighting.
   weight_halflife_days: 90
 
+  # The model is trained with every feature group by default. List groups here to leave them out.
+  # `heating_intensity` (#106, on by default) tracks how much heating your house currently needs per degree,
+  # so the forecast follows changes such as new insulation or a new heat pump. To turn it off:
+  # drop_feature_groups: [heating_intensity]
+
   # Optional: ISO 3166-1 alpha-2 country code for public holidays (default: CH).
   # Change to match your country (e.g. DE, GB, FR, US). Consumption patterns
   # around public holidays are country-specific — using the wrong country
