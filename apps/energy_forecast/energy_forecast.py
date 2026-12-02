@@ -379,6 +379,8 @@ class EnergyForecast(hass.Hass):
         # Feature groups left out of training (#120). An unknown group name raises, stopping startup.
         self._drop_feature_groups: list[str] = list(self.args.get("drop_feature_groups") or [])
         self._drop_features: tuple[str, ...] = resolve_feature_groups(self._drop_feature_groups)
+        # #106 trailing heating intensity: on unless `drop_feature_groups` lists `heating_intensity`
+        self._heating_intensity_feature: bool = "heating_intensity" not in self._drop_feature_groups
         self._cache_path: Path = Path(self.args.get("cache_path", str(CACHE_PATH)))
         self._cache_path_15m: Path = self._cache_path.parent / "energy_history_15m.csv"
         _energy_unit: str = str(self.args.get("energy_unit", "kWh"))
@@ -659,7 +661,8 @@ class EnergyForecast(hass.Hass):
         _LOGGER.info(
             "Config validated — lat=%s, lon=%s, plz=%s, timezone=%s, "
             "holiday_country=%s, weight_halflife=%sd, baseline_mode=%s, "
-            "drop_feature_groups=%s, ev_threshold=%s kWh/h, ev_charger=%s kW, sub_energy_sensors=%s, "
+            "drop_feature_groups=%s, heating_intensity=%s, "
+            "ev_threshold=%s kWh/h, ev_charger=%s kW, sub_energy_sensors=%s, "
             "anomaly_sigma_threshold=%s, shap_top_n=%s, mqtt_discovery=%s",
             self._lat,
             self._lon,
@@ -669,6 +672,7 @@ class EnergyForecast(hass.Hass):
             self._weight_halflife,
             self._baseline_mode,
             self._drop_feature_groups,
+            "on" if self._heating_intensity_feature else "off",
             self._ev_threshold,
             self._ev_charger_kw,
             len(self._sub_energy_sensors),
@@ -1948,6 +1952,7 @@ class EnergyForecast(hass.Hass):
             heating_buffer_temp_df=self._physics_heating_buffer_df,
             heating_feature_df=heating_feature_df,
             drop_features=self._drop_features,
+            heating_intensity_feature=self._heating_intensity_feature,
         )
         capture_id = _capture_retrain_inputs(self, train_kwargs)
         self._ml_model.train(**train_kwargs)

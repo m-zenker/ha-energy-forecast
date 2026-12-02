@@ -146,6 +146,8 @@ FEATURE_GROUPS: dict[str, tuple[str, ...]] = {
         "infiltration_pressure",
     ),
     "heating_buffer": ("heating_buffer_temp",),
+    # #106: on by default; listing this group turns the feature off (it is then never computed).
+    "heating_intensity": ("heating_intensity",),
 }
 
 

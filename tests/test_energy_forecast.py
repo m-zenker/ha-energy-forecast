@@ -888,6 +888,7 @@ class _FakeValidateSelf:
         self._ev_charger_kw = ev_charger_kw
         self._baseline_mode = False
         self._drop_feature_groups = []
+        self._heating_intensity_feature = True
         self._adaptive_retrain_threshold = 2.0
         self._anomaly_sigma_threshold = 3.0
         self._shap_top_n = 5
@@ -1175,6 +1176,29 @@ class TestDropFeatureGroupsConfig:
         stub._drop_features = self.THERMAL_PRESSURE
         EnergyForecast._retrain(stub)
         assert stub._ml_model.train.call_args.kwargs["drop_features"] == self.THERMAL_PRESSURE
+
+    # --- #106: heating_intensity on by default, off via drop_feature_groups ---------------------------------
+
+    def test_heating_intensity_on_by_default(self):
+        app = _make_app({})
+        app.initialize()
+        assert app._heating_intensity_feature is True and app._drop_features == ()
+
+    def test_heating_intensity_off_via_drop_feature_groups(self):
+        app = _make_app({"drop_feature_groups": ["heating_intensity", "thermal_pressure"]})
+        app.initialize()
+        assert app._heating_intensity_feature is False
+        assert app._drop_features == ("heating_intensity", *self.THERMAL_PRESSURE)
+
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_retrain_passes_heating_intensity_feature(self, tmp_path, monkeypatch, flag):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        TestRetrainExcludedRanges()._patch_retrain_deps(monkeypatch, _make_energy_df(200))
+        stub = _FakeRetrain(tmp_path / "energy_history.csv")
+        stub._heating_intensity_feature = flag
+        EnergyForecast._retrain(stub)
+        assert stub._ml_model.train.call_args.kwargs["heating_intensity_feature"] is flag
 
 
 # ── Setup checker sensor (#17) ────────────────────────────────────────────────
@@ -4315,6 +4339,7 @@ class _FakeRetrain:
         self._program_sensors = {}
         self._baseline_mode = False
         self._drop_features = ()
+        self._heating_intensity_feature = True
         self._baseline_included_sensors = []
         self._lat = 47.0
         self._lon = 8.5
