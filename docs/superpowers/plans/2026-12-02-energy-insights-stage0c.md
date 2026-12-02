@@ -41,3 +41,15 @@ Stage 0b reported calibrated heating-season bias +0.08 (week) / −0.11 (month).
 ## Why coverage is still far from 90 %
 
 Insights come in runs and are correctly de-duplicated, and the long-horizon kinds (month, year) that are meant to fill quiet days cannot calibrate in year 1. Next levers, in order: second winter of data (heating calibration, YoY), heating sensitivity vs last winter (needs that winter), weather-adjusted records, longer-shelf "digest" insights only if they pass the same significance bar.
+
+## Independent review (2026-12-02, fresh reviewer on 0b + 0c)
+
+No look-ahead found; tests exercise the features they name. Fixed:
+- Queued texts said "Yesterday" but may be shown a day late → every queued sentence now names its date ("On 2026-11-29 …", "7 days to 2026-11-29: …").
+- Nested record scopes produced the same record twice (lifetime today, "so far this year" tomorrow) → only the widest scope with a record is reported.
+
+Deferred minors:
+- 365-day scope maturity uses the dropna'd slice: a missing day exactly 364 days back silently drops the scope (missed record, never a false one).
+- SPC baseline moving range and lag-1 autocorrelation treat rows across data gaps as consecutive days.
+- 2-of-3 rule has no dedicated test; its effect check uses the 3-day mean, which can veto a real signal and dilutes the printed value.
+- Trend rule has no autocorrelation guard (2 trend signals in the walk).

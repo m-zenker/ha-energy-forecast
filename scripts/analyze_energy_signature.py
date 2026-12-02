@@ -403,8 +403,9 @@ _SCOPE_TEXT = {"lifetime": "since recording began", "365d": "in the last 365 day
 
 
 def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str], days: int = 1) -> list[Record]:
-    """Highest/lowest day (or *days*-day sum) per scope for *end*; mature scopes only, scopes with identical data
-    reported once. Lifetime/365-day scopes need a full year of data (else every cold day of the first winter
+    """Highest/lowest day (or *days*-day sum) per scope for *end*; mature scopes only, the
+    widest scope with a record reported. Lifetime/365-day scopes need a full year
+    of data (else every cold day of the first winter
     is a "lifetime" record); calendar-year scopes need :data:`RECORD_MIN_DAYS`. Multi-day sums need every day."""
     scopes = {
         "lifetime": daily.index.min(),
@@ -430,6 +431,9 @@ def find_records(daily: pd.DataFrame, end: pd.Timestamp, cols: list[str], days: 
                 out.append(Record(col, end, v, True, scope, days))
             elif v < others.min():
                 out.append(Record(col, end, v, False, scope, days))
+            else:
+                continue
+            break  # widest scope only: a lifetime record implies the 365-day and calendar-year ones
     return out
 
 
@@ -442,9 +446,7 @@ def render_record(r: Record) -> str:
             f"The last {r.days} days (to {r.date:%Y-%m-%d}) were your {kind} {_label(r.col)} week"
             f" {_SCOPE_TEXT[r.scope]} ({r.value:.1f} kWh)."
         )
-    return (
-        f"Yesterday ({r.date:%Y-%m-%d}) was your {kind} {_label(r.col)} day {_SCOPE_TEXT[r.scope]} ({r.value:.1f} kWh)."
-    )
+    return f"On {r.date:%Y-%m-%d} you had your {kind} {_label(r.col)} day {_SCOPE_TEXT[r.scope]} ({r.value:.1f} kWh)."
 
 
 def simulate_queue(insights: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFrame:
@@ -474,14 +476,15 @@ def simulate_queue(insights: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFra
     return pd.DataFrame(shown, columns=cols)
 
 
-_WINDOW_TEXT = {"week": "Last 7 days", "month": "Last 4 weeks", "year": "Last 4 weeks vs a year ago"}
+_WINDOW_TEXT = {"week": "7 days to {end}", "month": "4 weeks to {end}", "year": "4 weeks to {end} vs a year earlier"}
 
 
 def render_calibrated(row: pd.Series) -> str:
     """Sentence for a calibrated walk row: the part of the change that is unusual for this weather change."""
     direction = "more" if row["adj_delta_pct"] > 0 else "less"
+    window = _WINDOW_TEXT[row["kind"]].format(end=f"{row['end']:%Y-%m-%d}")
     return (
-        f"{_WINDOW_TEXT[row['kind']]}: {abs(row['adj_delta_pct']):.0f}% {direction} {_label(row['col'])} than usual"
+        f"{window}: {abs(row['adj_delta_pct']):.0f}% {direction} {_label(row['col'])} than usual"
         f" for this weather ({row['temp_mean_cur']:.1f} °C vs {row['temp_mean_ref']:.1f} °C)."
     )
 
@@ -629,7 +632,7 @@ def render_spc(s: SpcSignal) -> str:
         level = "high" if s.sign > 0 else "low"
         context = " for the weather" if weather else ""
         return (
-            f"Yesterday's {label} ({_fmt_value(s.col, s.actual, False)}) was unusually {level}{context}"
+            f"On {s.date:%Y-%m-%d} {label} ({_fmt_value(s.col, s.actual, False)}) was unusually {level}{context}"
             f" ({usual} {_fmt_value(s.col, s.expected, False)})."
         )
     if s.rule == "2of3":
@@ -640,7 +643,7 @@ def render_spc(s: SpcSignal) -> str:
     against = "relative to the weather" if weather else "steadily"
     return (
         f"{label.capitalize()} has been {direction} {against} for {SPC_TREND} days in a row"
-        f" (yesterday {_fmt_value(s.col, s.actual, False)} vs {usual} {_fmt_value(s.col, s.expected, False)})."
+        f" ({s.date:%Y-%m-%d}: {_fmt_value(s.col, s.actual, False)} vs {usual} {_fmt_value(s.col, s.expected, False)})."
     )
 
 

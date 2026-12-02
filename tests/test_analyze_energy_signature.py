@@ -390,7 +390,7 @@ def test_records_lifetime_high_reported_once(sig):
     vals[-1] = 30.0
     d = _series(vals, start="2025-05-01")  # exactly a year: lifetime and 365-day scopes hold the same days
     recs = sig.find_records(d, d.index[-1], ["total_kwh"])
-    assert [(r.col, r.high, r.scope) for r in recs] == [("total_kwh", True, "lifetime"), ("total_kwh", True, "year")]
+    assert [(r.col, r.high, r.scope) for r in recs] == [("total_kwh", True, "lifetime")]  # widest scope only
 
 
 def test_records_scopes_once_history_exceeds_year(sig):
@@ -399,7 +399,7 @@ def test_records_scopes_once_history_exceeds_year(sig):
     vals[-1] = 30.0  # new 365-day and calendar-year high, not lifetime
     d = _series(vals, start="2025-08-01")
     recs = sig.find_records(d, d.index[-1], ["total_kwh"])
-    assert {r.scope for r in recs if r.high} == {"365d", "year"}
+    assert {r.scope for r in recs if r.high} == {"365d"}  # the calendar-year record is implied, not repeated
 
 
 def test_records_immature_calendar_year_skipped(sig):
@@ -408,7 +408,7 @@ def test_records_immature_calendar_year_skipped(sig):
     d = _series(vals, start="2025-01-01")  # end = 2026-02-04, only 35 days into 2026
     recs = sig.find_records(d, d.index[-1], ["total_kwh"])
     assert "year" not in {r.scope for r in recs}
-    assert "365d" in {r.scope for r in recs}
+    assert {r.scope for r in recs} == {"lifetime"}  # widest mature scope only
 
 
 def test_records_no_record_and_young_history(sig):
@@ -420,7 +420,7 @@ def test_records_no_record_and_young_history(sig):
 def test_render_record(sig):
     r = sig.Record(col="heating_kwh", date=T("2026-11-29"), value=31.24, high=True, scope="lifetime")
     assert sig.render_record(r) == (
-        "Yesterday (2026-11-29) was your highest heating energy day since recording began (31.2 kWh)."
+        "On 2026-11-29 you had your highest heating energy day since recording began (31.2 kWh)."
     )
 
 
@@ -593,7 +593,7 @@ def test_render_spc(sig):
         col="heating_kwh", date=T("2026-11-29"), rule="outlier", sign=1, actual=31.0, expected=22.0, days=1
     )
     assert sig.render_spc(s) == (
-        "Yesterday's heating energy (31.0 kWh) was unusually high for the weather (expected 22.0 kWh)."
+        "On 2026-11-29 heating energy (31.0 kWh) was unusually high for the weather (expected 22.0 kWh)."
     )
 
 
@@ -700,3 +700,19 @@ def test_queue_short_term_never_more_than_one_day_late(sig):
     )
     shown = sig.simulate_queue(ins, pd.date_range("2026-01-10", "2026-01-14"))
     assert "week" not in set(shown["kind"])  # crowded out on days 0 and 1 → dropped, not shown 2 days late
+
+
+def test_render_calibrated_names_window_end(sig):
+    row = pd.Series(
+        {
+            "kind": "week",
+            "col": "total_kwh",
+            "end": T("2026-11-29"),
+            "adj_delta_pct": 9.4,
+            "temp_mean_cur": 1.5,
+            "temp_mean_ref": 7.2,
+        }
+    )
+    assert sig.render_calibrated(row) == (
+        "7 days to 2026-11-29: 9% more energy than usual for this weather (1.5 °C vs 7.2 °C)."
+    )
