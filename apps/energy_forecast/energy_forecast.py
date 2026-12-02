@@ -324,6 +324,7 @@ def _write_predict_capture(
             "model_predictions": model_predictions,
             "published_predictions": published_predictions.copy(),
             "tomorrow_kwh": aggregated["tomorrow"],
+            "bands": aggregated.get("bands"),
         }
         meta = {
             # The model that served model_predictions (a retrain may have completed since the snapshot).

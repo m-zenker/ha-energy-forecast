@@ -451,3 +451,10 @@ def test_published_output_identical_with_real_intervals(tmp_path, monkeypatch):
     assert on[0] == off[0]
     assert on[1] == off[1]
     assert on[1]["bands"], "bands must be stored regardless of the capture flag"
+
+
+def test_predict_capture_records_bands(tmp_path, monkeypatch):
+    _predict_stub(tmp_path, monkeypatch, capture_on=True)
+    payload, _ = _load_predict()
+    assert "bands" in payload
+    assert payload["bands"]["status"] in {"unavailable", "warming_up", "shadow", "live"}
