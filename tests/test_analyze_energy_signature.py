@@ -961,3 +961,21 @@ def test_year_record_names_first_data_day_when_meter_starts_mid_year(sig):
     assert (
         sig.render_record(r) == "On 2026-07-05 you had your highest appliances energy day since 2026-03-08 (4.1 kWh)."
     )
+
+
+def test_digest_lists_the_last_days_and_their_alerts(sig):
+    ins = pd.DataFrame(
+        [
+            _ins("2026-11-20", "cal_week", priority=0.7),
+            _ins("2026-11-27", "spc", col="heating_kwh:outlier", priority=2.5),
+            _ins("2026-11-28", "spc", col="cop:outlier", priority=2.5),
+            _ins("2026-11-28", "record", col="total_kwh:year:1d", priority=3.0),
+        ]
+    )
+    shown = sig.simulate_queue(ins, pd.date_range("2026-11-20", "2026-11-29"))
+    lines = sig.digest_lines(ins, shown, T("2026-11-29"), days=7)
+    assert lines[0] == "Last 7 days to 2026-11-29: 2 messages on 2 of 7 days."
+    assert "2026-11-20" not in "\n".join(lines)  # outside the window
+    assert "  2026-11-27  spc heating_kwh:outlier 2026-11-27" in lines
+    assert "  2026-11-28  spc cop:outlier 2026-11-28" in lines
+    assert lines[-2:] == ["Alerts found (unusual for the conditions): 2", "Records held back for the next days: 1"]
