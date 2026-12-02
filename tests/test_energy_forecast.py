@@ -804,6 +804,7 @@ class _FakeSelf:
     def __init__(self):
         self._ml_model = MagicMock()
         self._ml_model.model = None  # prevents _update_sensors execution
+        self._band_history = {}
         self._lock = MagicMock()
         self._lock.acquire.return_value = False  # always "busy" → immediate return
         self._timezone = "Europe/Zurich"
@@ -2815,6 +2816,75 @@ class TestFetchCorrectionDfs:
 # ── Prediction history persistence ────────────────────────────────────────────
 
 
+class TestAccumulateBandHistory:
+    """#121: served P10/P90 stored per hour next to pred_history."""
+
+    NOW = pd.Timestamp("2024-01-10 12:30")
+
+    @staticmethod
+    def _iv(ts_list, lo=1.0, hi=3.0):
+        return pd.DataFrame({"timestamp": ts_list, "low_kwh": [lo] * len(ts_list), "high_kwh": [hi] * len(ts_list)})
+
+    def test_band_history_stores_only_new_pred_hours(self):
+        from energy_forecast.energy_forecast import _accumulate_band_history
+
+        t1 = pd.Timestamp("2024-01-10 20:00")
+        t2 = pd.Timestamp("2024-01-10 21:00")
+        result = _accumulate_band_history({}, self._iv([t1, t2], 1.5, 2.5), {t1}, self.NOW)
+        assert result == {t1: (1.5, 2.5)}
+
+    def test_band_history_keep_first(self):
+        from energy_forecast.energy_forecast import _accumulate_band_history
+
+        t1 = pd.Timestamp("2024-01-10 20:00")
+        result = _accumulate_band_history({t1: (0.1, 0.2)}, self._iv([t1], 1.5, 2.5), set(), self.NOW)
+        assert result == {t1: (0.1, 0.2)}
+
+    def test_band_history_none_intervals(self):
+        from energy_forecast.energy_forecast import _accumulate_band_history
+
+        t1 = pd.Timestamp("2024-01-10 20:00")
+        assert _accumulate_band_history({t1: (1.0, 2.0)}, None, {t1}, self.NOW) == {t1: (1.0, 2.0)}
+
+    def test_band_history_prunes_30d(self):
+        from energy_forecast.energy_forecast import _accumulate_band_history
+
+        cutoff = self.NOW.floor("1h") - pd.Timedelta(days=30)
+        old = cutoff - pd.Timedelta(hours=1)
+        result = _accumulate_band_history({old: (1.0, 2.0), cutoff: (1.0, 2.0)}, None, set(), self.NOW)
+        assert old not in result
+        assert cutoff in result
+
+
+class TestShiftIntervals:
+    @staticmethod
+    def _iv():
+        ts = pd.date_range("2024-01-10 00:00", periods=4, freq="1h")
+        return pd.DataFrame({"timestamp": ts, "low_kwh": [1.0] * 4, "high_kwh": [2.0] * 4})
+
+    def test_shift_applied_and_floored(self):
+        from energy_forecast.energy_forecast import _shift_intervals
+
+        iv = self._iv()
+        t1, t2 = iv["timestamp"][1], iv["timestamp"][2]
+        out = _shift_intervals(iv, pd.Series({t1: 1.0, t2: -5.0}))
+        assert out["high_kwh"][1] == pytest.approx(3.0)
+        assert out["low_kwh"][2] == 0.0
+        assert out["high_kwh"][2] == 0.0
+        assert out["low_kwh"][0] == 1.0 and out["high_kwh"][3] == 2.0
+        assert iv["high_kwh"][1] == 2.0  # input not mutated
+
+    def test_tz_aware_delta_index_still_matches(self):
+        from energy_forecast.energy_forecast import _shift_intervals
+
+        iv = self._iv()
+        t1 = iv["timestamp"][1]
+        delta = pd.Series({t1.tz_localize("Europe/Zurich"): 1.0})
+        out = _shift_intervals(iv, delta)
+        assert out["high_kwh"][1] == pytest.approx(3.0)
+        assert out["low_kwh"][1] == pytest.approx(2.0)
+
+
 class TestPredHistoryPersistence:
     """Tests for _load_pred_history and _save_pred_history methods."""
 
@@ -2830,6 +2900,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app.log = MagicMock()
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
 
         # Prepare test data
@@ -2872,6 +2943,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app.log = MagicMock()
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
 
         # Create data with one old entry (35 days ago) and one recent (5 days ago)
@@ -2915,6 +2987,7 @@ class TestPredHistoryPersistence:
 
         # Pre-populate in-memory dict
         app._pred_history = {ts_key: 1.0}
+        app._band_history = {}
         app._actuals_history = {}
 
         # Write file with different value for the same key
@@ -2943,6 +3016,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app.log = MagicMock()
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
 
         # File doesn't exist
@@ -2968,6 +3042,7 @@ class TestPredHistoryPersistence:
         app = MagicMock(spec=EnergyForecast)
         app._timezone = "Europe/Zurich"
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
 
         # Write invalid JSON
@@ -2995,6 +3070,7 @@ class TestPredHistoryPersistence:
 
         now = pd.Timestamp.now().normalize()
         app._pred_history = {now - pd.Timedelta(days=1): 1.5}
+        app._band_history = {}
         app._actuals_history = {now - pd.Timedelta(days=2): 2.0}
         app._actuals_on_target_basis = True
 
@@ -3026,6 +3102,7 @@ class TestPredHistoryPersistence:
         app = MagicMock(spec=EnergyForecast)
         app._timezone = "Europe/Zurich"
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
         app._actuals_on_target_basis = True
 
@@ -3048,6 +3125,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app.log = MagicMock()
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
         return app, mock_path
 
@@ -3092,6 +3170,50 @@ class TestPredHistoryPersistence:
         app._actuals_on_target_basis = True
         EnergyForecast._load_pred_history(app)
         assert app._actuals_on_target_basis is True
+
+    def test_save_load_roundtrip_bands(self, tmp_path, monkeypatch):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        monkeypatch.setattr("energy_forecast.energy_forecast.PRED_HISTORY_PATH", tmp_path / "pred_history.json")
+        app = MagicMock(spec=EnergyForecast)
+        app._timezone = "Europe/Zurich"
+        app._pred_history = {}
+        app._actuals_history = {}
+        app._actuals_on_target_basis = True
+        now = pd.Timestamp.now().normalize()
+        bands = {now - pd.Timedelta(days=1): (0.5, 1.5), now - pd.Timedelta(days=2): (0.0, 2.25)}
+        app._band_history = dict(bands)
+        EnergyForecast._save_pred_history(app)
+
+        app2 = MagicMock(spec=EnergyForecast)
+        app2._timezone = "Europe/Zurich"
+        app2._pred_history = {}
+        app2._actuals_history = {}
+        app2._band_history = {}
+        EnergyForecast._load_pred_history(app2)
+        assert app2._band_history == bands
+        assert all(isinstance(v, tuple) for v in app2._band_history.values())
+
+    def test_load_without_bands_key(self, tmp_path, monkeypatch, caplog):
+        import json
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        path = tmp_path / "pred_history.json"
+        monkeypatch.setattr("energy_forecast.energy_forecast.PRED_HISTORY_PATH", path)
+        now = pd.Timestamp.now().normalize()
+        path.write_text(json.dumps({"pred": {(now - pd.Timedelta(days=1)).isoformat(): 1.0}, "actuals": {}}))
+        app = MagicMock(spec=EnergyForecast)
+        app._timezone = "Europe/Zurich"
+        app._pred_history = {}
+        app._actuals_history = {}
+        app._band_history = {}
+        with caplog.at_level(logging.WARNING):
+            EnergyForecast._load_pred_history(app)
+        assert app._band_history == {}
+        assert len(app._pred_history) == 1
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 class TestUpdateCheckStatePersistence:
@@ -4679,6 +4801,7 @@ class _FakeUpdateSensors:
         self._anomaly_sigma_threshold = 3.0
         self._mqtt_discovery = False
         self._pred_history = {}
+        self._band_history = {}
         self._actuals_history = {}
         self._actuals_on_target_basis = True
         self._actuals_migration_warned = frozenset()

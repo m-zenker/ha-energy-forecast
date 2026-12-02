@@ -536,6 +536,8 @@ class EnergyForecast(hass.Hass):
         # Prediction history for adaptive retrain: {target_timestamp: predicted_kwh}.
         # Keep-first semantics so we track h≈24+ ahead predictions, not h=1.
         self._pred_history: dict[Any, float] = {}
+        # Served P10/P90 per target hour, kept alongside _pred_history (keep-first, 30d): {ts: (low, high)}
+        self._band_history: dict[Any, tuple[float, float]] = {}
         self._actuals_history: dict[Any, float] = {}  # key: pd.Timestamp (floored 1h), rolling 30d actuals
         self._actuals_on_target_basis: bool = True  # False until legacy gross actuals are migrated (#117)
         self._actuals_migration_warned: frozenset = frozenset()  # dedupe: missing-prefix set already warned about
@@ -2263,9 +2265,19 @@ class EnergyForecast(hass.Hass):
         )
         if intervals is not None:
             intervals["timestamp"] = pd.to_datetime(intervals["timestamp"]).dt.tz_localize(None)
+            # Shift P10/P90 by the same DHW override delta the point forecast got, before they are stored or aggregated.
+            if _override_delta is not None:
+                intervals = _shift_intervals(intervals, _override_delta)
 
         # ── Store predictions for adaptive retrain tracking ───────────────────
+        _old_pred_keys = set(self._pred_history)
         self._pred_history = _accumulate_pred_history(self._pred_history, predictions, now_ts)
+        try:
+            self._band_history = _accumulate_band_history(
+                self._band_history, intervals, set(self._pred_history) - _old_pred_keys, now_ts
+            )
+        except Exception as exc:  # band history must never break a forecast update
+            _LOGGER.warning("Band history accumulation failed: %s", exc)
 
         # ── Populate rolling actuals history for mae_7d / mae_30d sensors (#41, #117) ─
         # keep-last semantics: fresher actuals overwrite older ones for the same hour.
@@ -3353,6 +3365,12 @@ class EnergyForecast(hass.Hass):
                 if ts >= cutoff and ts not in self._actuals_history:
                     self._actuals_history[ts] = float(kwh)
 
+            # Band history (absent in files written before #121)
+            for ts_str, band in (data.get("bands") or {}).items():
+                ts = pd.Timestamp(ts_str)
+                if ts >= cutoff and ts not in self._band_history:
+                    self._band_history[ts] = (float(band[0]), float(band[1]))
+
             n_pred = len(self._pred_history)
             n_actuals = len(self._actuals_history)
             _LOGGER.info("Loaded pred_history: %d predictions, %d actuals", n_pred, n_actuals)
@@ -3370,6 +3388,7 @@ class EnergyForecast(hass.Hass):
             data = {
                 "pred": {ts.isoformat(): float(kwh) for ts, kwh in self._pred_history.items()},
                 "actuals": {ts.isoformat(): float(kwh) for ts, kwh in self._actuals_history.items()},
+                "bands": {ts.isoformat(): [float(lo), float(hi)] for ts, (lo, hi) in self._band_history.items()},
                 "actuals_basis": "target" if self._actuals_on_target_basis else "gross",
             }
             tmp_path = PRED_HISTORY_PATH.with_suffix(".json.tmp")
@@ -3797,6 +3816,50 @@ def _accumulate_pred_history(
         if ts not in result and (ts - now_h).total_seconds() / 3600 <= 25:
             result[ts] = float(row["predicted_kwh"])
     return result
+
+
+def _accumulate_band_history(
+    band_history: dict,
+    intervals: Any,
+    new_ts: set,
+    now_ts: Any,
+) -> dict:
+    """Store served (low_kwh, high_kwh) for the hours _accumulate_pred_history added in this update.
+
+    Only hours in ``new_ts`` are stored so point and band come from the same forecast. Prunes with the same
+    cutoff as pred_history (now floored to the hour minus 30 days). ``intervals is None`` returns the pruned input.
+    """
+    import pandas as pd
+
+    cutoff = now_ts.floor("1h") - pd.Timedelta(days=30)
+    result = {ts: band for ts, band in band_history.items() if pd.Timestamp(ts) >= cutoff}
+    if intervals is None:
+        return result
+    for ts, lo, hi in zip(intervals["timestamp"], intervals["low_kwh"], intervals["high_kwh"], strict=True):
+        ts = pd.Timestamp(ts)
+        if ts in new_ts and ts not in result:
+            result[ts] = (float(lo), float(hi))
+    return result
+
+
+def _shift_intervals(intervals: Any, delta: Any) -> Any:
+    """Return a copy of ``intervals`` with low_kwh/high_kwh shifted by ``delta`` (matched by timestamp, missing = 0).
+
+    Both indices are normalised to tz-naive before matching; each bound is floored at 0.
+    """
+    import numpy as np
+    import pandas as pd
+
+    out = intervals.copy()
+    d = delta.copy()
+    d.index = pd.DatetimeIndex(d.index).tz_localize(None) if pd.DatetimeIndex(d.index).tz is not None else d.index
+    ts = pd.DatetimeIndex(pd.to_datetime(out["timestamp"]))
+    if ts.tz is not None:
+        ts = ts.tz_localize(None)
+    shift = d.reindex(ts).fillna(0.0).to_numpy()
+    for col in ("low_kwh", "high_kwh"):
+        out[col] = np.maximum(0.0, out[col].to_numpy() + shift)
+    return out
 
 
 def _compute_live_mae(
