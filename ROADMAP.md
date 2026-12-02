@@ -25,7 +25,7 @@ Start here. Everything below this section is detail and history.
 | 9 | Shadow decision on the **EM decision rule** (owner 2026-12-01, replaces the separate #120 and cold-bias-candidate verdicts): `python -m backtest.em_score data/captures --out data/backtest/shadow --out data/backtest/shadow_combo`. All arms on one yardstick: day-window (09–18 h) and night-window (18–09 h) \|error\| and 3 h MAE of the 06 h and 18 h runs, non-inferior at max(3 %, 0.2 kWh, `s1` noise), ≥ 1 better beyond `s1` noise; guardrails #118 bias, block P90 exceedance ≤ 15 %, swing ≤ base. Best `score` among PASS arms is the change to plan; a #120 flip and a cold-bias fix are both forecast-changing and get separate windows. Per-day relative bias against daily mean temperature (owner 2026-11-29) stays as a report. Rule in `backtest/README.md` "EM decision rule" | owner | rule implemented 2026-12-01 (`feat/em-window-decision-rule`). First look, 4 days (11-26..29), all INCONCLUSIVE. Score (kWh, lower is better): base 8.28; rescale 6.73 (fails P90, gate, swing), dnb_clrecent 7.07, clrecent 7.15, droptp_nb 7.39, shapecl 8.04, shapecl_clrecent 8.32. Combination arms (`backtest/experiments/combo_arms.py`, `data/backtest/shadow_combo`): `droptp_nb` stacks with the regime arms on bias (dnb_clrecent +0.7 % vs clrecent +3.5 %, droptp_nb +16.6 %, base +16.7 %); shapecl + clrecent overlap and are worse than either alone. Every regime arm, alone or combined, fails day-window non-inferiority: the cold over-forecast is at night, but the regime fixes lower the whole day profile. Amended 2026-12-01 (owner): the non-inferiority margin also covers `s1`'s distance from base, because the seed alone moved the day window by 0.2–0.5 kWh | step 5 and ≥ 14 capture days after 2026-11-25 (earliest 2026-12-10; moved from 11-27 by owner 2026-11-25) |
 | 10 | **Closed 2026-11-16** (continues offline only; a PASS re-enters as an ML feature). #105: merge `train/next` into `feat/ua-eff-daily`, build the harness items listed in the criteria draft, run the verdict once | plan to be written | criteria approved and frozen 2026-11-14 | steps 4, 5, 8 (gate PASS) and the minimum data: ≥ 14 cold days in ≥ 4 weeks, ≥ 8 low-edge days, ≥ 3 days ≤ 5 °C |
 | 11 | #124 verify override history against the tank before training replay | shipped alpha-42 2026-11-16 (own window, without the #120 flip or #105); deployed; first retrain ran 2026-11-17 18:19 (alpha-43 startup retrain, override_history 34 of 52 replayed; `memory/project_physics_removal_deploy_note.md`) | live check 2026-11-16: 48 → 34 replayed | none |
-| 12 | #121, #122, #123 | — | as capacity allows | #122 deployed v0.12.1-alpha-1 2026-11-23; live check PASS 2026-11-28 (`memory/project_122_override_trim_measurement_2026_11_23.md`) |
+| 12 | #121, #122, #123, #131 (battery-discharge cache repair, added 2026-12-02) | — | as capacity allows | #122 deployed v0.12.1-alpha-1 2026-11-23; live check PASS 2026-11-28 (`memory/project_122_override_trim_measurement_2026_11_23.md`) |
 
 **Rules that apply to all of it.**
 - Judge changes on 3 h-block MAE and daily bias; hourly MAE is secondary (Design Decisions).
@@ -556,6 +556,18 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 - Statistics buckets are labelled by hour start in UTC. Verify they align with the naive-local `timestamp` convention and the DST handling in `_check_dst_duplicates`.
 
 **Effort:** ~1 day after a ~2 h feasibility spike. **Impact:** removes the whole class of history-size/timeout failures for high-frequency meters and speeds up retrain fetches for all users.
+
+---
+
+### #131 — Repair Battery-Discharge Cache History (pre-alpha-25 reset hours)
+
+**Source:** energy-insights analysis 2026-12-02 (read-only check of the cached correction inputs against HA hourly long-term statistics; `memory/project_battery_discharge_cache_gap.md`). The live `battery_discharge.csv` cache has 0 kWh in 98 hours between 2026-07-27 and 2026-10-16 where HA statistics of `sensor.solaredge_i1_b1_energy_export` show discharge, **−36.6 kWh** in total, all at the b1 counter's reset hours (20–23 h, 06 h). The reset-aware counter fix (3fc9265, alpha-25, deployed 2026-10-16) only covers hours fetched after it; older cached rows were never recomputed. Since then hef matches HA exactly. Minor on the same check: `battery_charge` −1.8 kWh (installation days 2026-07-24..26, 09-14), `grid_export` one gap 2026-08-20 (−11.2 kWh).
+
+**Impact:** corrected training target ~0.45 kWh/day low on the affected days (evening/morning hours, so mostly the 18–09 h night window ha-energy-manager acts on); summer/autumn rows of the 365-day training set and any replay/backtest that reads the cache. Night base load (01–05 h) unaffected.
+
+**Proposal:** one-off repair script (`scripts/`, dry-run by default): fetch hourly `change` statistics for the battery charge/discharge (and grid export) sensors via `recorder/statistics_during_period` (same approach as #100), replace cache rows where |cache − statistics| > 0.2 kWh before 2026-10-17, report the diff, back up the original; owner runs the write step (live data change), then a forced retrain. Raw-state refetch cannot do it — the recorder keeps only ~10 days.
+
+**Effort:** S (~2–3 h incl. test on a local copy). **Depends on:** nothing; does not change model code. Counts as forecast-changing only through the retrain target → own deploy window.
 
 ---
 
