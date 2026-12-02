@@ -179,7 +179,7 @@
 - `score_shadow(rows: pd.DataFrame, actuals: pd.Series) -> dict`. Rows whose block has fewer than 3 actual hours are dropped first. `n_days` = distinct `run_day` values that still have scored rows. Weekly buckets are ISO weeks of `block_start`. Gives `n_days` plus, per side `s` (shipped) and `c` (calibrated): `cover`, `below`, `above`, `width`, `pin10`, `pin90`, `IS` (the interval score `width + 10·max(lo−y, 0) + 10·max(y−hi, 0)`, mean), and `max_week_above_c` (the highest calendar-week P90 exceedance of the calibrated side). It also reports daily `tomorrow_low/high` coverage for both sides, as a report only.
 - `verdict(res: dict) -> str`, pre-registered:
   - `INCONCLUSIVE` if `n_days < 14`.
-  - `PASS` if all hold: `IS_c ≤ 0.9·IS_s`, `above_c ≤ 0.15`, `below_c ≤ 0.20`, `max_week_above_c ≤ 0.25 (over ISO weeks with ≥ 20 scored blocks; amended 2026-12-02 before any shadow data)`.
+  - `PASS` if all hold: `IS_c ≤ 0.9·IS_s`, `above_c ≤ 0.15`, `below_c ≤ 0.20`, `max_week_above_c ≤ 0.25 (over ISO weeks with ≥ 4 scored run days; amended 2026-12-02 before any shadow data)`.
   - Otherwise `FAIL`.
 - CLI `python -m backtest.interval_shadow data/captures --pred-history data/pred_history.json --since YYYY-MM-DD` prints the table and the verdict. Read-only, no HA contact, no credentials; needs the live env (unpickles captures).
 

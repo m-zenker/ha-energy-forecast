@@ -151,12 +151,12 @@ def test_collect_ignores_captures_before_since(tmp_path):
     assert ish.collect(tmp_path, D0).empty
 
 
-def test_max_week_above_ignores_thin_weeks():
-    # week 1: 3 blocks with one exceedance (thin); week 2: 20 blocks, none above
-    starts = [D0 + pd.Timedelta(hours=3 * i) for i in range(3)] + [
-        D0 + pd.Timedelta(days=7) + pd.Timedelta(hours=3 * i) for i in range(20)
-    ]
-    n = len(starts)
+def _week_rows(first_week_days, second_week_days):
+    """Week 1 (Mon 2026-11-30) days all exceed P90; week 2 (Mon 2026-12-07) days never do. 4 blocks per day."""
+    days = [pd.Timestamp("2026-11-30") + pd.Timedelta(days=i) for i in range(first_week_days)]
+    days += [pd.Timestamp("2026-12-07") + pd.Timedelta(days=i) for i in range(second_week_days)]
+    starts = [d + pd.Timedelta(hours=3 * k) for d in days for k in range(4)]
+    n_bad = 4 * first_week_days
     rows = pd.DataFrame(
         {
             "run_day": [s.normalize() for s in starts],
@@ -166,10 +166,29 @@ def test_max_week_above_ignores_thin_weeks():
             "lo_s": 2.0,
             "hi_s": 4.0,
             "lo_c": 2.0,
-            "hi_c": [2.5] + [4.0] * (n - 1),  # first block: y=3 > 2.5
+            "hi_c": [2.5] * n_bad + [4.0] * (len(starts) - n_bad),  # y=3 > 2.5 in week 1
         }
     )
-    act = pd.concat([_actuals(D0, 9), _actuals(D0 + pd.Timedelta(days=7), 60)])
+    act = pd.concat([_actuals(pd.Timestamp("2026-11-30"), 24 * 14)])
+    return rows, act
+
+
+def test_max_week_above_ignores_weeks_with_fewer_than_4_run_days():
+    rows, act = _week_rows(3, 4)
     res = ish.score_shadow(rows, act)
     assert res["above_c"] > 0 and res["max_week_above_c"] == 0.0
     assert ish.verdict({**_res(), "max_week_above_c": res["max_week_above_c"]}) == "PASS"
+
+
+def test_max_week_above_counts_weeks_with_4_run_days():
+    rows, act = _week_rows(4, 4)
+    res = ish.score_shadow(rows, act)
+    assert res["max_week_above_c"] == 1.0
+    assert ish.verdict({**_res(), "max_week_above_c": res["max_week_above_c"]}) == "FAIL"
+
+
+def test_collect_reports_unloadable_and_skipped_counts(tmp_path):
+    _write(tmp_path, D0 + pd.Timedelta(hours=6, minutes=10), {**_bands(), "status": "off"})
+    rows = ish.collect(tmp_path, D0)
+    assert rows.attrs["capture_stats"] == {"unloadable": 0, "skipped_status": 1}
+    assert "skipped (bands status): 1" in ish.report({"n_rows": 0}, rows.attrs["capture_stats"])

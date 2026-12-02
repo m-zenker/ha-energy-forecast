@@ -140,7 +140,7 @@ all 3 actual hours. Interval score: `width + 10·max(lo−y,0) + 10·max(y−hi,
 Verdict rule (pre-registered, do not change after seeing data):
 
 - `INCONCLUSIVE` if scored days < 14.
-- `PASS` if `IS_c ≤ 0.9·IS_s`, `above_c ≤ 0.15`, `below_c ≤ 0.20` and `max_week_above_c ≤ 0.25` (worst ISO-week P90 exceedance of the calibrated side, over ISO weeks with ≥ 20 scored blocks only, `MIN_WEEK_BLOCKS`; 0.0 if no week qualifies; amended 2026-12-02 before any shadow data).
+- `PASS` if `IS_c ≤ 0.9·IS_s`, `above_c ≤ 0.15`, `below_c ≤ 0.20` and `max_week_above_c ≤ 0.25` (worst ISO-week P90 exceedance of the calibrated side, over ISO weeks with ≥ 4 distinct scored run days only, `MIN_WEEK_DAYS`; 0.0 if no week qualifies; amended 2026-12-02 before any shadow data).
 - Otherwise `FAIL`.
 
 ```bash

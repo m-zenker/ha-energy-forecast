@@ -9,7 +9,7 @@ capture at/after 06 h and the first at/after 18 h are the two runs; captures who
 
     INCONCLUSIVE  if n_days < 14
     PASS          if IS_c <= 0.9 * IS_s and above_c <= 0.15 and below_c <= 0.20 and max_week_above_c <= 0.25
-                  (max over ISO weeks with >= 20 scored blocks; 0.0 if none qualifies)
+                  (max over ISO weeks with >= 4 scored run days; 0.0 if none qualifies)
     FAIL          otherwise
 """
 
@@ -28,7 +28,7 @@ IS_RATIO = 0.9
 MAX_ABOVE = 0.15
 MAX_BELOW = 0.20
 MAX_WEEK_ABOVE = 0.25
-MIN_WEEK_BLOCKS = 20  # weeks with fewer scored blocks are too noisy for the weekly exceedance check
+MIN_WEEK_DAYS = 4  # weeks with fewer scored run days are too noisy for the weekly exceedance check
 IS_PENALTY = 10.0
 RUN_HOURS = (6, 18)
 OK_STATUS = ("shadow", "live")
@@ -65,6 +65,8 @@ def collect(root: Path, since: pd.Timestamp) -> pd.DataFrame:
         except Exception:
             continue
 
+    stats = {"unloadable": 0, "skipped_status": 0}
+
     def _load(sc):
         """Slim view of a capture: now_local, bands and the hourly p50 series; None when unusable."""
         try:
@@ -75,7 +77,9 @@ def collect(root: Path, since: pd.Timestamp) -> pd.DataFrame:
             p = pd.Series(
                 pub["predicted_kwh"].to_numpy(float), index=pd.to_datetime(pub["timestamp"]).dt.floor("h").to_numpy()
             )
+            p = p[~p.index.duplicated(keep="last")]  # DST fall-back duplicates would make reindex raise
         except Exception:
+            stats["unloadable"] += 1
             return None
         return dict(now=now, bands=bands, p=p)
 
@@ -86,6 +90,7 @@ def collect(root: Path, since: pd.Timestamp) -> pd.DataFrame:
             continue
         bands = cap["bands"]
         if not bands or bands.get("status") not in OK_STATUS or not bands.get("shipped") or not bands.get("calibrated"):
+            stats["skipped_status"] += 1
             continue
         rh = _run_hour(cap["now"])
         key = (cap["now"].normalize(), rh)
@@ -102,8 +107,8 @@ def collect(root: Path, since: pd.Timestamp) -> pd.DataFrame:
                 if not is_tomorrow and start <= now:
                     continue
                 hours = pd.date_range(start, periods=3, freq="h")
-                p50 = float(p.reindex(hours).sum())
                 try:
+                    p50 = float(p.reindex(hours).sum())
                     row = dict(
                         run_day=run_day,
                         run_hour=run_hour,
@@ -121,10 +126,12 @@ def collect(root: Path, since: pd.Timestamp) -> pd.DataFrame:
                             day_lo_c=c["tomorrow_low"],
                             day_hi_c=c["tomorrow_high"],
                         )
-                except (KeyError, TypeError):
+                except (KeyError, TypeError, ValueError):
                     continue
                 rows.append(row)
-    return pd.DataFrame(rows)
+    df = pd.DataFrame(rows)
+    df.attrs["capture_stats"] = stats
+    return df
 
 
 def load_actuals(pred_history_path: Path) -> pd.Series:
@@ -145,14 +152,13 @@ def _pinball(q: float, y: pd.Series, f: pd.Series) -> float:
     return float(np.maximum(q * d, (q - 1) * d).mean())
 
 
-def _max_week(above: pd.Series, week: pd.Series) -> float:
-    """Highest weekly P90 exceedance over ISO weeks with at least MIN_WEEK_BLOCKS scored blocks (0.0 if none)."""
-    g = above.groupby(week)
-    rate = g.mean()[g.size() >= MIN_WEEK_BLOCKS]
+def _max_week(above: pd.Series, week: pd.Series, run_day: pd.Series) -> float:
+    """Highest weekly P90 exceedance over ISO weeks with at least MIN_WEEK_DAYS scored run days (0.0 if none)."""
+    rate = above.groupby(week).mean()[run_day.groupby(week).nunique() >= MIN_WEEK_DAYS]
     return float(rate.max()) if len(rate) else 0.0
 
 
-def _side(y: pd.Series, lo: pd.Series, hi: pd.Series, week: pd.Series) -> dict:
+def _side(y: pd.Series, lo: pd.Series, hi: pd.Series, week: pd.Series, run_day: pd.Series) -> dict:
     above = y > hi
     below = y < lo
     width = hi - lo
@@ -165,7 +171,7 @@ def _side(y: pd.Series, lo: pd.Series, hi: pd.Series, week: pd.Series) -> dict:
         pin10=_pinball(0.1, y, lo),
         pin90=_pinball(0.9, y, hi),
         IS=float(score.mean()),
-        max_week_above=_max_week(above, week),
+        max_week_above=_max_week(above, week, run_day),
     )
 
 
@@ -183,7 +189,7 @@ def score_shadow(rows: pd.DataFrame, actuals: pd.Series) -> dict:
     res["n_days"] = int(rows["run_day"].nunique())
     res["n_rows"] = int(len(rows))
     for side in ("s", "c"):
-        m = _side(rows["y"], rows[f"lo_{side}"], rows[f"hi_{side}"], week)
+        m = _side(rows["y"], rows[f"lo_{side}"], rows[f"hi_{side}"], week, rows["run_day"])
         res.update({f"{k}_{side}": v for k, v in m.items() if k != "max_week_above"})
         if side == "c":
             res["max_week_above_c"] = m["max_week_above"]
@@ -214,10 +220,19 @@ def verdict(res: dict) -> str:
     return "PASS" if ok else "FAIL"
 
 
-def report(res: dict) -> str:
+def report(res: dict, stats: dict | None = None) -> str:
+    note = ""
+    if stats:
+        note = (
+            f"captures unloadable: {stats.get('unloadable', 0)}  "
+            f"skipped (bands status): {stats.get('skipped_status', 0)}"
+        )
     if not res.get("n_rows"):
-        return "interval shadow: no scored rows yet\nverdict: INCONCLUSIVE"
-    lines = [f"days scored: {res['n_days']}  block rows: {res['n_rows']}", ""]
+        return "\n".join(filter(None, ["interval shadow: no scored rows yet", note, "verdict: INCONCLUSIVE"]))
+    lines = [f"days scored: {res['n_days']}  block rows: {res['n_rows']}"]
+    if note:
+        lines.append(note)
+    lines.append("")
     lines.append(f"{'':<10}{'shipped':>10}{'calibrated':>12}")
     for k in ("cover", "below", "above", "width", "pin10", "pin90", "IS"):
         lines.append(f"{k:<10}{res[k + '_s']:>10.3f}{res[k + '_c']:>12.3f}")
@@ -238,7 +253,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--since", required=True, help="first run day, YYYY-MM-DD")
     args = ap.parse_args(argv)
     rows = collect(args.root, pd.Timestamp(args.since))
-    print(report(score_shadow(rows, load_actuals(args.pred_history))))
+    print(report(score_shadow(rows, load_actuals(args.pred_history)), rows.attrs.get("capture_stats")))
     return 0
 
 

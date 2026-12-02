@@ -2271,7 +2271,7 @@ class EnergyForecast(hass.Hass):
             intervals["timestamp"] = pd.to_datetime(intervals["timestamp"]).dt.tz_localize(None)
             # Shift P10/P90 by the same DHW override delta the point forecast got, before they are stored or aggregated.
             if _override_delta is not None:
-                intervals = _shift_intervals(intervals, _override_delta)
+                intervals = _safe_shift_intervals(intervals, _override_delta)
 
         # ── Store predictions for adaptive retrain tracking ───────────────────
         _old_pred_keys = set(self._pred_history)
@@ -4028,7 +4028,8 @@ def _shift_intervals(intervals: Any, delta: Any) -> Any:
 
     out = intervals.copy()
     d = delta.copy()
-    d.index = pd.DatetimeIndex(d.index).tz_localize(None) if pd.DatetimeIndex(d.index).tz is not None else d.index
+    d_idx = pd.DatetimeIndex(d.index)
+    d.index = d_idx.tz_localize(None) if d_idx.tz is not None else d.index
     ts = pd.DatetimeIndex(pd.to_datetime(out["timestamp"]))
     if ts.tz is not None:
         ts = ts.tz_localize(None)
@@ -4036,6 +4037,15 @@ def _shift_intervals(intervals: Any, delta: Any) -> Any:
     for col in ("low_kwh", "high_kwh"):
         out[col] = np.maximum(0.0, out[col].to_numpy() + shift)
     return out
+
+
+def _safe_shift_intervals(intervals: Any, delta: Any) -> Any:
+    """``_shift_intervals`` that never raises: calibration must not break a forecast update (keeps unshifted bands)."""
+    try:
+        return _shift_intervals(intervals, delta)
+    except Exception as exc:
+        _LOGGER.warning("Interval override shift failed, keeping unshifted bands: %s", exc)
+        return intervals
 
 
 def _compute_live_mae(

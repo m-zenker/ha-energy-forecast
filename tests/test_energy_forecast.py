@@ -3108,6 +3108,16 @@ class TestAccumulateBandHistory:
 
 
 class TestShiftIntervals:
+    def test_safe_shift_keeps_unshifted_on_error(self, monkeypatch):
+        import energy_forecast.energy_forecast as ef
+
+        def boom(*a, **k):
+            raise ValueError("cannot reindex on an axis with duplicate labels")
+
+        monkeypatch.setattr(ef, "_shift_intervals", boom)
+        iv = self._iv()
+        assert ef._safe_shift_intervals(iv, pd.Series(dtype=float)) is iv
+
     @staticmethod
     def _iv():
         ts = pd.date_range("2024-01-10 00:00", periods=4, freq="1h")
