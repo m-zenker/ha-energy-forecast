@@ -1041,6 +1041,9 @@ class EnergyForecastModel:
             recent_actuals["gross_kwh"].to_numpy(dtype=float), index=pd.to_datetime(recent_actuals["timestamp"])
         )
         temp = pd.Series(weather["temp_c"].to_numpy(dtype=float), index=pd.to_datetime(weather["timestamp"]))
+        # hourly grid for both the coverage check and the value, so they always count the same hours
+        load = load.groupby(load.index.floor("1h")).mean()
+        temp = temp.groupby(temp.index.floor("1h")).mean()
         covered = _heating_intensity_coverage(load, temp, pd.Timestamp(start))
         if covered < HEATING_INTENSITY_MIN_HOURS:
             return self._hi_fallback(fallback, covered)
