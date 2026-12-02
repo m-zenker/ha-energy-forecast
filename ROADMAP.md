@@ -235,6 +235,8 @@ With an override pending, each update adds about +1 kWh at the override hour, a 
 
 **Priority:** Low. **Status:** confirmed 2026-11-13; expected accuracy effect inside the noise floor.
 
+**Measured 2026-12-02** (`docs/analysis/2026-12-02-131-123-hygiene-sims.md`): **item 1** keep-NaN-lag rows passes the EM rule on 10-08..12-01 (3 h MAE −5.3 %, cold-day bias +12.9 → +8.3 %, night windows better, day windows +0.07 kWh worse) — plan `docs/superpowers/plans/2026-12-02-123-keep-nan-lag-rows.md` (default-off constant; flip only on out-of-sample check C-2026-12-02-HEF-3 ≥ 2026-12-18). **Item 2 closed**: at the live retrain cadence (max gap 2.19 d) live's 3-day tail is bit-identical to a contiguous frame; stalled weekly retrains cost +0.006 kWh 3 h MAE, below the noise floor.
+
 1. **NaN-lag cascade:** `dropna` on lag columns (`model.py:731`) deletes 1 675 of 9 139 rows (23–27 % of each winter month) because one missing hour blanks up to nine later rows. LightGBM handles missing values; keep the rows.
 2. **Weather look-backs:** temperature lags and rolling sums are row shifts over the frozen tail plus a 3-day live frame (`model.py:1109-1119`, `3250-3282`), so they land on the wrong day once the model is older than 3 days (0.3–0.5 kWh/day). Make them time-based or fetch a longer live tail.
 3. **Imputation:** short lags are filled with same-hour means, `lag_24h` and the sub-meter lags with medians (heating `lag_24h` served 0.001 against 0.185 trained), and `rolling_std_24h` is served as exactly 0. Use one rule.
@@ -590,6 +592,8 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 **Proposal:** one-off repair script (`scripts/`, dry-run by default): fetch hourly `change` statistics for the battery charge/discharge (and grid export) sensors via `recorder/statistics_during_period` (same approach as #100), replace cache rows where |cache − statistics| > 0.2 kWh before 2026-10-17, report the diff, back up the original; owner runs the write step (live data change), then a forced retrain. Raw-state refetch cannot do it — the recorder keeps only ~10 days.
 
 **Effort:** S (~2–3 h incl. test on a local copy). **Depends on:** nothing; does not change model code. Counts as forecast-changing only through the retrain target → own deploy window.
+
+**Simulated 2026-12-02** (`docs/analysis/2026-12-02-131-123-hygiene-sims.md`): 101 h / +37.06 kWh (07-25..10-16); repaired training target is non-inferior on every EM metric, better on none → **low priority**, data-correctness fix. Discharge only (grid-export statistics are artifacts). Plan `docs/superpowers/plans/2026-12-02-131-battery-discharge-cache-repair.md`.
 
 ---
 
