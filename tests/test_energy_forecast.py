@@ -24,14 +24,17 @@ from energy_forecast.energy_forecast import (
     _blend_today_totals,
     _build_regime_log_record,
     _build_shap_narrative,
+    _calibrated_bands,
     _compute_anomaly,
     _compute_live_mae,
     _ev_mae_excluded_hours,
     _ev_sensor_kwh_by_hour,
+    _fit_band_calibration,
     _subtract_sub_sensors,
     _tomorrow_local_date,
 )
 from energy_forecast.heating_season import default_thresholds
+from energy_forecast.interval_calibration import BlockCalibration
 from energy_forecast.model import EnergyForecastModel
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -292,6 +295,136 @@ class TestIntervalBlend:
         assert abs(blocks_high["00_03"] - 6.0) < 1e-6
 
 
+# ── _calibrated_bands (#121) ──────────────────────────────────────────────────
+
+
+def _hand_cal() -> BlockCalibration:
+    """All slot factors 0.5 except q_up[18] = 1.0; pools 0.5."""
+    q_up = {h: 0.5 for h in range(0, 24, 3)}
+    q_up[18] = 1.0
+    q_dn = {h: 0.5 for h in range(0, 24, 3)}
+    return BlockCalibration(q_up=q_up, q_dn=q_dn, q_up_pool=0.5, q_dn_pool=0.5, n_days=14, n_blocks=112)
+
+
+class TestCalibratedBands:
+    """48 h of p50 = 1, lo = 0.5, hi = 2.0 per hour (block: p50 3, lo 1.5, hi 6)."""
+
+    TODAY = pd.Timestamp("2026-03-12 00:00")
+
+    def _run(self, now: pd.Timestamp, actuals: pd.DataFrame | None = None) -> dict:
+        ts = pd.date_range(self.TODAY, periods=48, freq="1h").values.astype("datetime64[ns]")
+        today_np = np.datetime64(self.TODAY, "ns")
+        return _calibrated_bands(
+            ts,
+            np.full(48, 1.0),
+            ts,
+            np.full(48, 0.5),
+            np.full(48, 2.0),
+            actuals,
+            today_np,
+            today_np + np.timedelta64(1, "D"),
+            np.datetime64(now, "ns"),
+            _hand_cal(),
+        )
+
+    def test_returns_exactly_the_shipped_band_keys(self):
+        bands = self._run(self.TODAY)
+        assert set(bands) == {
+            "next_3h_low",
+            "next_3h_high",
+            "today_low",
+            "today_high",
+            "tomorrow_low",
+            "tomorrow_high",
+            "blocks_today_low",
+            "blocks_today_high",
+            "blocks_tomorrow_low",
+            "blocks_tomorrow_high",
+        }
+        assert list(bands["blocks_tomorrow_low"]) == [f"{h:02d}_{h + 3:02d}" for h in range(0, 24, 3)]
+
+    def test_tomorrow_block_values(self):
+        bands = self._run(self.TODAY)
+        assert bands["blocks_tomorrow_low"]["00_03"] == pytest.approx(3 - 0.5 * 1.5)
+        assert bands["blocks_tomorrow_high"]["00_03"] == pytest.approx(3 + 0.5 * 3)
+        assert bands["blocks_tomorrow_high"]["18_21"] == pytest.approx(3 + 1.0 * 3)
+        assert bands["blocks_tomorrow_low"]["18_21"] == pytest.approx(2.25)
+
+    def test_tomorrow_total_is_rss(self):
+        bands = self._run(self.TODAY)
+        assert bands["tomorrow_high"] == pytest.approx(24 + math.sqrt(7 * 1.5**2 + 3.0**2), abs=1e-3)
+        assert bands["tomorrow_low"] == pytest.approx(24 - math.sqrt(8 * 0.75**2), abs=1e-3)
+
+    def test_next_3h_uses_pooled_factors(self):
+        bands = self._run(self.TODAY + pd.Timedelta(hours=10))
+        assert bands["next_3h_low"] == pytest.approx(3 - 0.5 * 1.5)
+        assert bands["next_3h_high"] == pytest.approx(3 + 0.5 * 3)
+
+    def test_partial_today_block(self):
+        now = self.TODAY + pd.Timedelta(hours=10)
+        actuals = pd.DataFrame({"timestamp": [self.TODAY + pd.Timedelta(hours=9)], "gross_kwh": [4.0]})
+        bands = self._run(now, actuals)
+        # 09:00 actual 4.0 + calibrated future part (p50 2, lo 1, hi 4) with q = 0.5
+        assert bands["blocks_today_low"]["09_12"] == pytest.approx(4.0 + (2 - 0.5 * 1.0))
+        assert bands["blocks_today_high"]["09_12"] == pytest.approx(4.0 + (2 + 0.5 * 2.0))
+        # A fully future today block is calibrated as a tomorrow block.
+        assert bands["blocks_today_low"]["12_15"] == pytest.approx(2.25)
+        assert bands["blocks_today_high"]["18_21"] == pytest.approx(6.0)
+        # today: elapsed actuals (only 4.0 present) + rss of the future parts (10:00-24:00)
+        dn = math.sqrt(0.5**2 + 4 * 0.75**2)
+        up = math.sqrt(1.0**2 + 3 * 1.5**2 + 3.0**2)
+        assert bands["today_low"] == pytest.approx(4.0 + 14 - dn, abs=1e-3)
+        assert bands["today_high"] == pytest.approx(4.0 + 14 + up, abs=1e-3)
+
+    def test_elapsed_block_equals_actuals(self):
+        now = self.TODAY + pd.Timedelta(hours=6)
+        actuals = _make_actuals(self.TODAY, 6, kwh=2.0)
+        bands = self._run(now, actuals)
+        assert bands["blocks_today_low"]["00_03"] == pytest.approx(6.0)
+        assert bands["blocks_today_high"]["00_03"] == pytest.approx(6.0)
+
+    def test_values_rounded_to_3dp(self):
+        bands = self._run(self.TODAY)
+        assert bands["tomorrow_high"] == round(bands["tomorrow_high"], 3)
+
+    def test_fit_skipped_while_basis_pending(self):
+        with patch("energy_forecast.energy_forecast.fit_block_calibration") as fit:
+            assert _fit_band_calibration({}, {}, {}, self.TODAY, on_target_basis=False) == (None, "basis_pending")
+        fit.assert_not_called()
+
+    def test_fit_error_is_swallowed(self):
+        with patch("energy_forecast.energy_forecast.fit_block_calibration", side_effect=ValueError("boom")):
+            assert _fit_band_calibration({}, {}, {}, self.TODAY, on_target_basis=True) == (None, "error")
+
+    def test_fit_too_little_history_warms_up(self):
+        assert _fit_band_calibration({}, {}, {}, self.TODAY, on_target_basis=True) == (None, None)
+
+    def test_band_order_holds_everywhere(self):
+        """Every calibrated band contains the published point, even where the shipped lo exceeds it."""
+        today = pd.Timestamp.now().normalize()
+        now = today + pd.Timedelta(hours=13)
+        rng = np.random.default_rng(7)
+        ts = pd.date_range(today, periods=48, freq="1h")
+        p50 = rng.uniform(0.2, 3.0, 48)
+        preds = pd.DataFrame({"timestamp": ts, "predicted_kwh": p50})
+        ivs = pd.DataFrame(
+            {
+                "timestamp": ts,
+                # shipped lo may sit above p50 and hi below it (quantile crossing)
+                "low_kwh": p50 * rng.uniform(0.3, 1.2, 48),
+                "high_kwh": p50 * rng.uniform(0.9, 2.5, 48),
+            }
+        )
+        actuals = pd.DataFrame({"timestamp": ts[:13], "gross_kwh": rng.uniform(0.2, 3.0, 13)})
+        result = TestAggregate()._run(today, now, preds, actuals=actuals, intervals=ivs, band_cal=_hand_cal())
+        cal = result["bands"]["calibrated"]
+        for key in ("next_3h", "today", "tomorrow"):
+            assert cal[f"{key}_low"] <= result[key] <= cal[f"{key}_high"], key
+        for day in ("today", "tomorrow"):
+            for slot, point in result[f"blocks_{day}"].items():
+                assert cal[f"blocks_{day}_low"][slot] <= point <= cal[f"blocks_{day}_high"][slot], (day, slot)
+
+
 # ── _aggregate ────────────────────────────────────────────────────────────────
 
 
@@ -310,13 +443,19 @@ def _pred_df(start: pd.Timestamp, n: int = 48, kwh: float = 1.0) -> pd.DataFrame
 class TestAggregate:
     """_aggregate wires predictions + actuals into the sensor value dict."""
 
-    def _run(self, today, now, predictions, actuals=None, intervals=None):
+    def _run(self, today, now, predictions, actuals=None, intervals=None, band_cal=None, band_status=None):
         from energy_forecast.energy_forecast import EnergyForecast
 
         with patch("pandas.Timestamp.now") as mock_now:
             mock_now.return_value = now
             return EnergyForecast._aggregate(
-                _fake_self_for_aggregate(), predictions, actuals, live_temp=None, intervals=intervals
+                _fake_self_for_aggregate(),
+                predictions,
+                actuals,
+                live_temp=None,
+                intervals=intervals,
+                band_cal=band_cal,
+                band_status=band_status,
             )
 
     def test_next_1h_sums_only_one_future_hour(self):
@@ -459,6 +598,118 @@ class TestAggregate:
         assert result["blocks_today_high"]["06_09"] == pytest.approx(7.0)
         assert result["blocks_today_low"]["00_03"] == pytest.approx(9.0)
         assert result["blocks_today_high"]["21_24"] == pytest.approx(6.0)
+
+    # ── Calibrated bands / status (#121) ──────────────────────────────────────
+
+    _BAND_KEYS = (
+        "next_3h_low",
+        "next_3h_high",
+        "today_low",
+        "today_high",
+        "tomorrow_low",
+        "tomorrow_high",
+        "blocks_today_low",
+        "blocks_today_high",
+        "blocks_tomorrow_low",
+        "blocks_tomorrow_high",
+    )
+
+    def _band_inputs(self):
+        today = pd.Timestamp.now().normalize()
+        ts = pd.date_range(today, periods=48, freq="1h")
+        preds = _pred_df(today, n=48, kwh=1.0)
+        ivs = pd.DataFrame({"timestamp": ts, "low_kwh": np.full(48, 0.5), "high_kwh": np.full(48, 2.0)})
+        return today, preds, ivs
+
+    def _top_level(self, result):
+        return {k: result[k] for k in self._BAND_KEYS}
+
+    def test_status_unavailable_without_intervals(self):
+        today, preds, _ = self._band_inputs()
+        result = self._run(today, today, preds, intervals=None, band_cal=_hand_cal())
+        assert result["bands"] == {
+            "status": "unavailable",
+            "shipped": None,
+            "calibrated": None,
+            "n_days": None,
+            "q_up_pool": None,
+            "q_dn_pool": None,
+        }
+        assert not any(k in result for k in self._BAND_KEYS)
+
+    def test_status_warming_up_without_cal(self):
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs)
+        bands = result["bands"]
+        assert bands["status"] == "warming_up"
+        assert bands["calibrated"] is None
+        assert bands["n_days"] is None
+        assert self._top_level(result) == bands["shipped"]
+
+    def test_status_basis_pending(self):
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs, band_status="basis_pending")
+        assert result["bands"]["status"] == "basis_pending"
+        assert result["bands"]["calibrated"] is None
+        assert self._top_level(result) == result["bands"]["shipped"]
+
+    def test_shadow_publishes_shipped(self):
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs, band_cal=_hand_cal())
+        bands = result["bands"]
+        assert bands["status"] == "shadow"
+        assert bands["n_days"] == 14
+        assert bands["q_up_pool"] == 0.5
+        assert bands["q_dn_pool"] == 0.5
+        assert set(bands["shipped"]) == set(bands["calibrated"]) == set(self._BAND_KEYS)
+        assert self._top_level(result) == bands["shipped"]
+        assert bands["shipped"] != bands["calibrated"]
+        assert result["tomorrow_high"] == pytest.approx(48.0)  # shipped: 24 × 2.0
+
+    def test_live_publishes_calibrated(self, monkeypatch):
+        import energy_forecast.energy_forecast as ef_mod
+
+        monkeypatch.setattr(ef_mod, "INTERVAL_CALIBRATION_LIVE", True)
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs, band_cal=_hand_cal())
+        bands = result["bands"]
+        assert bands["status"] == "live"
+        assert self._top_level(result) == bands["calibrated"]
+        assert result["tomorrow_high"] == pytest.approx(24 + math.sqrt(7 * 1.5**2 + 3.0**2), abs=1e-3)
+
+    def test_live_flag_without_cal_keeps_shipped(self, monkeypatch):
+        import energy_forecast.energy_forecast as ef_mod
+
+        monkeypatch.setattr(ef_mod, "INTERVAL_CALIBRATION_LIVE", True)
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs)
+        assert result["bands"]["status"] == "warming_up"
+        assert self._top_level(result) == result["bands"]["shipped"]
+
+    def test_status_error_publishes_shipped(self, monkeypatch, caplog):
+        import logging
+
+        import energy_forecast.energy_forecast as ef_mod
+
+        def _boom(*args, **kwargs):
+            raise ValueError("boom")
+
+        monkeypatch.setattr(ef_mod, "_calibrated_bands", _boom)
+        monkeypatch.setattr(ef_mod, "INTERVAL_CALIBRATION_LIVE", True)
+        today, preds, ivs = self._band_inputs()
+        with caplog.at_level(logging.WARNING, logger=ef_mod._LOGGER.name):
+            result = self._run(today, today, preds, intervals=ivs, band_cal=_hand_cal())
+        bands = result["bands"]
+        assert bands["status"] == "error"
+        assert bands["calibrated"] is None
+        assert self._top_level(result) == bands["shipped"]
+        assert "boom" in caplog.text
+
+    def test_status_error_from_fit(self):
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs, band_status="error")
+        assert result["bands"]["status"] == "error"
+        assert self._top_level(result) == result["bands"]["shipped"]
 
 
 # ── M4 — EV blending consistency ─────────────────────────────────────────────

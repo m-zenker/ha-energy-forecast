@@ -41,6 +41,8 @@ from .const import (
     CAPTURE_DIR,
     EV_CHARGING_THRESHOLD_KWH,
     GITHUB_RELEASES_URL,
+    INTERVAL_CAL_Q_WARN,
+    INTERVAL_CALIBRATION_LIVE,
     PRED_HISTORY_PATH,
     PRESENCE_STATE_HOME,
     REGIME_LOG_PATH,
@@ -50,6 +52,7 @@ from .const import (
     resolve_timezone,
 )
 from .const import strip_tz as _strip_tz_util
+from .interval_calibration import BlockCalibration, calibrated_band, fit_block_calibration, rss_band
 from .model import EnergyForecastModel
 from .physics import _VALID_OVERRIDE_KINDS, ThermalPhysicsModel
 
@@ -2395,6 +2398,11 @@ class EnergyForecast(hass.Hass):
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("SHAP summary failed: %s", exc)
 
+        # ── Block band calibration (#121) ─────────────────────────────────────
+        band_cal, band_status = _fit_band_calibration(
+            self._pred_history, self._band_history, self._actuals_history, now_ts, self._actuals_on_target_basis
+        )
+
         # ── Aggregate and publish ─────────────────────────────────────────────
         aggregated = self._aggregate(
             predictions,
@@ -2403,7 +2411,24 @@ class EnergyForecast(hass.Hass):
             intervals=intervals,
             sub_sensors_recent=sub_sensors_recent or None,
             ev_actuals_df=_ev_actuals_df,
+            band_cal=band_cal,
+            band_status=band_status,
         )
+        _bands = aggregated["bands"]
+        _LOGGER.info(
+            "Interval calibration: status=%s n_days=%s q_up_pool=%s q_dn_pool=%s",
+            _bands["status"],
+            _bands["n_days"],
+            _bands["q_up_pool"],
+            _bands["q_dn_pool"],
+        )
+        if any(q is not None and q > INTERVAL_CAL_Q_WARN for q in (_bands["q_up_pool"], _bands["q_dn_pool"])):
+            _LOGGER.warning(
+                "Interval calibration factor above %s: q_up_pool=%s q_dn_pool=%s",
+                INTERVAL_CAL_Q_WARN,
+                _bands["q_up_pool"],
+                _bands["q_dn_pool"],
+            )
         try:
             _now_local = pd.Timestamp.now(self._timezone).tz_localize(None)
             _append_regime_log(
@@ -3162,6 +3187,8 @@ class EnergyForecast(hass.Hass):
         intervals: Any = None,
         sub_sensors_recent: dict[str, Any] | None = None,
         ev_actuals_df: Any = None,
+        band_cal: BlockCalibration | None = None,
+        band_status: str | None = None,
     ) -> dict:
         import numpy as np
         import pandas as pd
@@ -3220,6 +3247,14 @@ class EnergyForecast(hass.Hass):
         }
 
         # ── Prediction intervals ─────────────────────────────────────────────
+        bands_info: dict[str, Any] = {
+            "status": "unavailable",
+            "shipped": None,
+            "calibrated": None,
+            "n_days": None,
+            "q_up_pool": None,
+            "q_dn_pool": None,
+        }
         if intervals is not None:
             iv_times = pd.to_datetime(intervals["timestamp"]).values.astype("datetime64[ns]")
             iv_low = intervals["low_kwh"].values.astype(float)
@@ -3263,6 +3298,40 @@ class EnergyForecast(hass.Hass):
                 )
                 for h in range(0, 24, 3)
             }
+
+            # Calibrated bands (#121): computed next to the shipped ones, published only when live.
+            shipped = copy.deepcopy({k: result[k] for k in _BAND_KEYS})
+            calibrated = None
+            status = band_status or "warming_up"
+            if band_cal is not None:
+                try:
+                    calibrated = _calibrated_bands(
+                        p_times,
+                        p_vals,
+                        iv_times,
+                        iv_low,
+                        iv_high,
+                        blended_actuals,
+                        today_np,
+                        tomorrow_np,
+                        now_np,
+                        band_cal,
+                    )
+                    status = "live" if INTERVAL_CALIBRATION_LIVE else "shadow"
+                except Exception as exc:  # calibration must never break a forecast update
+                    _LOGGER.warning("Calibrated bands failed: %s", exc)
+                    status = "error"
+            if status == "live":
+                result.update(copy.deepcopy(calibrated))
+            bands_info = {
+                "status": status,
+                "shipped": shipped,
+                "calibrated": calibrated,
+                "n_days": band_cal.n_days if band_cal is not None else None,
+                "q_up_pool": round(band_cal.q_up_pool, 3) if band_cal is not None else None,
+                "q_dn_pool": round(band_cal.q_dn_pool, 3) if band_cal is not None else None,
+            }
+        result["bands"] = bands_info
 
         # ── EV kWh from actuals ───────────────────────────────────────────────
         if full_actuals is not None and not full_actuals.empty:
@@ -3744,6 +3813,17 @@ def _migrate_actuals_to_target(
     return dict(zip(stamps, corrected["gross_kwh"].astype(float))), True
 
 
+def _actual_sum_fn(full_actuals: Any) -> Any:
+    """Return ``f(s, e)`` summing actual kWh over ``[s, e)``; 0.0 when full_actuals is None or empty."""
+    import numpy as np
+
+    if full_actuals is None or getattr(full_actuals, "empty", True):
+        return lambda s, e: 0.0
+    fa_times = full_actuals["timestamp"].values.astype("datetime64[ns]")
+    fa_vals = full_actuals["gross_kwh"].values.astype(float)
+    return lambda s, e: float(np.sum(fa_vals[(fa_times >= s) & (fa_times < e)]))
+
+
 def _blend_today_totals(
     p_times: Any,  # np.ndarray of datetime64[ns] — prediction timestamps
     p_vals: Any,  # np.ndarray of float — predicted kWh per hour
@@ -3760,19 +3840,10 @@ def _blend_today_totals(
     """
     import numpy as np
 
-    fa_times = None
-    fa_vals = None
-    if full_actuals is not None and not getattr(full_actuals, "empty", True):
-        fa_times = full_actuals["timestamp"].values.astype("datetime64[ns]")
-        fa_vals = full_actuals["gross_kwh"].values.astype(float)
+    _actual_sum = _actual_sum_fn(full_actuals)
 
     def _pred_sum(s: Any, e: Any) -> float:
         return float(np.sum(p_vals[(p_times >= s) & (p_times < e)]))
-
-    def _actual_sum(s: Any, e: Any) -> float:
-        if fa_times is None:
-            return 0.0
-        return float(np.sum(fa_vals[(fa_times >= s) & (fa_times < e)]))
 
     def _blended(s: Any, e: Any) -> float:
         elapsed_end = min(e, now_np)
@@ -3793,6 +3864,110 @@ def _blend_today_totals(
         for h in range(0, 24, 3)
     }
     return today_total, blocks
+
+
+def _fit_band_calibration(
+    pred_history: dict,
+    band_history: dict,
+    actuals_history: dict,
+    now_ts: Any,
+    on_target_basis: bool,
+) -> tuple[BlockCalibration | None, str | None]:
+    """Fit the block calibration for this update; returns (cal, pre-fit status) and never raises."""
+    if not on_target_basis:
+        return None, "basis_pending"
+    try:
+        return fit_block_calibration(pred_history, band_history, actuals_history, now_ts), None
+    except Exception as exc:  # calibration must never break a forecast update
+        _LOGGER.warning("Interval calibration fit failed: %s", exc)
+        return None, "error"
+
+
+_BAND_KEYS = (
+    "next_3h_low",
+    "next_3h_high",
+    "today_low",
+    "today_high",
+    "tomorrow_low",
+    "tomorrow_high",
+    "blocks_today_low",
+    "blocks_today_high",
+    "blocks_tomorrow_low",
+    "blocks_tomorrow_high",
+)
+
+
+def _calibrated_bands(
+    p_times: Any,  # np.ndarray datetime64[ns] — prediction timestamps
+    p_vals: Any,  # np.ndarray float — P50 kWh per hour
+    iv_times: Any,  # np.ndarray datetime64[ns] — interval timestamps
+    iv_low: Any,  # np.ndarray float — P10 kWh per hour
+    iv_high: Any,  # np.ndarray float — P90 kWh per hour
+    blended_actuals: Any,  # pd.DataFrame | None — cols: timestamp, gross_kwh
+    today_np: Any,
+    tomorrow_np: Any,
+    now_np: Any,  # current hour (floored)
+    cal: BlockCalibration,
+) -> dict:
+    """Calibrated P10/P90 for the shipped band keys (#121).
+
+    3 h blocks scale the summed shipped band by the slot's factors; today's blocks keep elapsed actuals
+    and calibrate only the future part. Day totals add block half-widths in quadrature (rss_band);
+    next_3h uses the pooled factors.
+    """
+    import numpy as np
+
+    actual_sum = _actual_sum_fn(blended_actuals)
+    hour = np.timedelta64(1, "h")
+
+    def _sums(s: Any, e: Any) -> tuple[float, float, float]:
+        pm = (p_times >= s) & (p_times < e)
+        im = (iv_times >= s) & (iv_times < e)
+        return float(np.sum(p_vals[pm])), float(np.sum(iv_low[im])), float(np.sum(iv_high[im]))
+
+    def _piece(s: Any, e: Any, q_up: float, q_dn: float) -> tuple[float, float, float]:
+        p50, lo, hi = _sums(s, e)
+        c_lo, c_hi = calibrated_band(p50, lo, hi, q_up, q_dn)
+        return p50, c_lo, c_hi
+
+    out: dict[str, Any] = {k: {} for k in _BAND_KEYS if k.startswith("blocks_")}
+    tomorrow_parts: list[tuple[float, float, float]] = []
+    today_parts: list[tuple[float, float, float]] = []
+    for h in range(0, 24, 3):
+        key = f"{h:02d}_{h + 3:02d}"
+        q_up, q_dn = cal.q_up[h], cal.q_dn[h]
+
+        t_part = _piece(tomorrow_np + h * hour, tomorrow_np + (h + 3) * hour, q_up, q_dn)
+        tomorrow_parts.append(t_part)
+        out["blocks_tomorrow_low"][key] = round(t_part[1], 3)
+        out["blocks_tomorrow_high"][key] = round(t_part[2], 3)
+
+        s, e = today_np + h * hour, today_np + (h + 3) * hour
+        elapsed_end, future_start = min(e, now_np), max(s, now_np)
+        act = actual_sum(s, elapsed_end) if elapsed_end > s else 0.0
+        lo = hi = act
+        if future_start < e:
+            f_part = _piece(future_start, e, q_up, q_dn)
+            today_parts.append(f_part)
+            lo, hi = act + f_part[1], act + f_part[2]
+        out["blocks_today_low"][key] = round(lo, 3)
+        out["blocks_today_high"][key] = round(hi, 3)
+
+    t_lo, t_hi = rss_band(tomorrow_parts)
+    elapsed = actual_sum(today_np, min(tomorrow_np, now_np)) if now_np > today_np else 0.0
+    d_lo, d_hi = rss_band(today_parts)
+    n_lo, n_hi = calibrated_band(*_sums(now_np, now_np + 3 * hour), cal.q_up_pool, cal.q_dn_pool)
+    out.update(
+        {
+            "next_3h_low": round(n_lo, 3),
+            "next_3h_high": round(n_hi, 3),
+            "today_low": round(elapsed + d_lo, 3),
+            "today_high": round(elapsed + d_hi, 3),
+            "tomorrow_low": round(t_lo, 3),
+            "tomorrow_high": round(t_hi, 3),
+        }
+    )
+    return out
 
 
 def _accumulate_pred_history(
