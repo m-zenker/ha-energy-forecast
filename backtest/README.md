@@ -129,6 +129,27 @@ set `drop_feature_groups: [thermal_pressure]`; the flip is a forecast-changing d
 Limits: perfect weather (measured cost of real forecast weather: 1–2 %); history is today's view of the past; the
 physics state is the capture's at every cutoff; days before a sensor existed have no such inputs, as live had none.
 
+## #121 interval shadow
+
+Offline scorer for the calibrated P10/P90 block bands (`INTERVAL_CALIBRATION_LIVE` off): compares the `shipped` and
+`calibrated` bands stored in each live predict capture (`payload["bands"]`) against `pred_history.json` actuals.
+Runs are the first predict capture at/after 06 h and at/after 18 h per local day; captures with status other than
+`shadow`/`live` are skipped. Tomorrow's blocks are scored from both runs (correlated samples, accepted). Blocks need
+all 3 actual hours. Interval score: `width + 10·max(lo−y,0) + 10·max(y−hi,0)`.
+
+Verdict rule (pre-registered, do not change after seeing data):
+
+- `INCONCLUSIVE` if scored days < 14.
+- `PASS` if `IS_c ≤ 0.9·IS_s`, `above_c ≤ 0.15`, `below_c ≤ 0.20` and `max_week_above_c ≤ 0.25` (worst ISO-week P90 exceedance of the calibrated side).
+- Otherwise `FAIL`.
+
+```bash
+PYTHONPATH=apps:. python -m backtest.interval_shadow data/captures --pred-history data/pred_history.json --since 2026-12-03
+```
+
+Read-only, no HA contact, no credentials; needs the live env (it unpickles captures). Daily `tomorrow_*` coverage is
+printed as a report only and does not enter the verdict.
+
 ## Cold-bias candidates
 
 Three arms for the cold-day over-forecast of November 2026 (history from before the facade was insulated):
