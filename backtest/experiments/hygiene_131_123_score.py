@@ -18,7 +18,7 @@ from .hygiene_131_123 import discharge_repair, repaired_actuals
 FIRST_DAY = pd.Timestamp("2026-10-08")
 RECENT_DAY = pd.Timestamp("2026-11-16")
 AFFECTED_END = pd.Timestamp("2026-10-16")
-EM_ARMS = ("repair131", "keeplag", "keepall", "base_live")
+EM_ARMS = ("repair131", "keeplag", "keepall", "base_live", "keeplag_head", "keeplag_gap")
 WEEKLY = ("weekly_gap", "weekly_gapfix")
 
 
@@ -32,10 +32,12 @@ def accuracy_pass(v: dict) -> bool:
     return bool(noninf) and all(noninf) and any(bool(b) for b in better)
 
 
-def hygiene_guards(summary: pd.DataFrame, swing: pd.DataFrame, em_sum: pd.DataFrame, arm: str, ref: str) -> dict:
-    jit_d = abs(summary.loc["jit", "cold_bias_pct"] - summary.loc["base", "cold_bias_pct"])
+def hygiene_guards(
+    summary: pd.DataFrame, swing: pd.DataFrame, em_sum: pd.DataFrame, arm: str, ref: str, noise: str = "jit"
+) -> dict:
+    jit_d = abs(summary.loc[noise, "cold_bias_pct"] - summary.loc["base", "cold_bias_pct"])
     cold = summary.loc[arm, "cold_bias_pct"] - summary.loc[ref, "cold_bias_pct"] <= max(1.0, jit_d) + 1e-9
-    sw = swing.loc[arm, "range"] <= max(swing.loc[ref, "range"], swing.loc["jit", "range"]) + 1e-9
+    sw = swing.loc[arm, "range"] <= max(swing.loc[ref, "range"], swing.loc[noise, "range"]) + 1e-9
     p90a = em_sum.xs(arm, level="arm")["p90_exceed"]
     p90r = em_sum.xs(ref, level="arm")["p90_exceed"]
     p90 = bool(((p90a - p90r) <= 0.03 + 1e-9).all())
@@ -60,6 +62,7 @@ def main(argv=None) -> int:
     ap.add_argument("captures_dir", type=Path)
     ap.add_argument("--capture-id")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--noise", default="jit", help="noise arm for em_verdict and the guards (owner rule: s1)")
     ap.add_argument("--first-day", default=str(FIRST_DAY.date()), help="first scored target day")
     args = ap.parse_args(argv)
 
@@ -109,10 +112,10 @@ def main(argv=None) -> int:
                     f"worse days {p['worse_days']}/{p['days']}"
                 )
 
-    print("\n== pre-registered decisions")
+    print(f"\n== pre-registered decisions (noise arm: {args.noise})")
     for arm in [a for a in EM_ARMS if a in arms]:
-        v = ws.em_verdict(win, table, swing, arm, ref="base", noise="jit")
-        g = hygiene_guards(summary, swing, em_sum, arm, "base")
+        v = ws.em_verdict(win, table, swing, arm, ref="base", noise=args.noise)
+        g = hygiene_guards(summary, swing, em_sum, arm, "base", args.noise)
         print(f"{arm}: EM-accuracy {'PASS' if accuracy_pass(v) else 'no'}  hygiene guards {g}")
         print("\n".join(verdict_lines(v)))
     if {"weekly", "weekly_gap", "weekly_gapfix"} <= set(arms):
