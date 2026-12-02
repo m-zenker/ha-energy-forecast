@@ -8,11 +8,18 @@ the metered components (heating, DHW, appliances, rest).
 
 Usage:
   python scripts/analyze_energy_signature.py [--data-dir DIR] [--end YYYY-MM-DD] [--walk] [--fetch-tail]
+                                             [--fetch-ha-stats]
+
+--fetch-ha-stats reads (read-only) HA long-term statistics of the heat pump's lifetime heat and electricity
+counters into DATA_DIR/kermi_hourly_stats.csv (needs EM_HA_TOKEN); the daily heating COP is derived from it.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,13 +47,34 @@ SPC_BASE_DAYS = 56  # SPC baseline: 8 weeks before the monitored run
 SPC_RUN = 8  # monitored days (Western Electric run rule: 8 in a row on one side)
 SPC_TREND = 6  # Nelson rule 3: 6 points steadily rising/falling
 SPC_MIN_BASE = 40  # baseline days with data needed for control limits
-SPC_COLS = ("total_kwh", "heating_kwh", "dhw_kwh", "rest_kwh", "base_w")  # appliances: event-driven, not a process
+SPC_COLS = (
+    "total_kwh",
+    "heating_kwh",
+    "dhw_kwh",
+    "rest_kwh",
+    "base_w",
+    "cop",
+)  # appliances: event-driven, not a process
 # Columns monitored against their own mean instead of a signature (none at present).
 NO_WEATHER_COLS: tuple[str, ...] = ()
 # SPC predictor per column (default smoothed HDD). Night base load includes the heating circulation pump, which is
 # not on the heating sub-meter: it follows heating operation, not the weather (heating nights +20-70 W; HDD as
 # predictor left 4 false autumn alerts, heating energy none — owner hint 2026-12-02).
-SPC_PREDICTOR = {"base_w": "heating_kwh"}
+SPC_PREDICTOR = {"base_w": "heating_kwh", "cop": "temp_mean"}
+# Heating COP exists on heating-only days (sparse, ~1 in 3 in season) and its curve against the outdoor
+# temperature is a property of the heat pump, stable across seasons: baseline = all earlier days (None).
+SPC_BASE_DAYS_BY_COL: dict[str, int | None] = {"cop": None}
+SPC_MIN_BASE_BY_COL = {"cop": 20}
+HA_URL = "ws://homeassistant:8123/api/websocket"
+KERMI_STATS_CSV = "kermi_hourly_stats.csv"
+KERMI_STATS = {  # HA statistic id → column
+    "sensor.em_kermi_bridge_kermi_lifetime_heat": "heat_kwh",
+    "sensor.em_kermi_bridge_kermi_lifetime_electricity": "elec_kwh",
+}
+COP_MIN_HOURS = 6  # heating-only hours a day needs for a daily COP
+COP_MIN_ELEC_KWH = 1.5
+COP_HEATING_HOUR_KWH = 0.2  # an hour counts as heating with at least this much heating electricity …
+COP_DHW_HOUR_KWH = 0.02  # … and no more hot-water electricity than this
 RECORD_COLS = (*KWH_COLS, "base_w")
 SHELF_DAYS = {
     "record": 1,
@@ -313,6 +341,8 @@ def windows(end: pd.Timestamp) -> dict[str, tuple[Window, Window]]:
 def _label(col: str) -> str:
     if col == "base_w":
         return "night-time base load"
+    if col == "cop":
+        return "heat-pump efficiency"
     return "energy" if col == "total_kwh" else f"{col.removesuffix('_kwh')} energy"
 
 
@@ -643,10 +673,12 @@ def spc_signals(
     breaks = _col_breaks(col, breaks)
     if _spans_break(run_start - pd.Timedelta(days=1), end, breaks):
         return []  # the monitored run itself straddles a break
-    base_start = _after_last_break(run_start - pd.Timedelta(days=SPC_BASE_DAYS), run_start, breaks)
+    base_days = SPC_BASE_DAYS_BY_COL.get(col, SPC_BASE_DAYS)
+    first = daily.index[0] if base_days is None else run_start - pd.Timedelta(days=base_days)
+    base_start = _after_last_break(first, run_start, breaks)
     base = daily.loc[base_start : run_start - pd.Timedelta(days=1)]
     base = base[base[col].notna()]
-    if len(base) < SPC_MIN_BASE:
+    if len(base) < SPC_MIN_BASE_BY_COL.get(col, SPC_MIN_BASE):
         return []
     x = SPC_PREDICTOR.get(col, "hdd_s")
     if weather:
@@ -700,12 +732,14 @@ def spc_signals(
 
 
 def _fmt_value(col: str, v: float, per_day: bool) -> str:
+    if col == "cop":
+        return f"COP {v:.1f}"
     return f"{v:.0f} W" if col == "base_w" else f"{v:.1f} kWh{'/day' if per_day else ''}"
 
 
 def render_spc(s: SpcSignal) -> str:
     weather = s.col not in NO_WEATHER_COLS
-    driver = "heating use" if SPC_PREDICTOR.get(s.col) == "heating_kwh" else "weather"
+    driver = {"heating_kwh": "heating use", "temp_mean": "outdoor temperature"}.get(SPC_PREDICTOR.get(s.col), "weather")
     label = _label(s.col)
     side = "above" if s.sign > 0 else "below"
     ref = f"what the {driver} predicts" if weather else "its usual level"
@@ -839,6 +873,63 @@ def collect_calendar(daily: pd.DataFrame, ends, breaks=()) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["found", "kind", "col", "sign", "priority", "text"])
 
 
+# ── Heat-pump COP from HA long-term statistics ────────────────────────────────
+
+
+def _stats_frame(result: dict, names: dict[str, str], tz: str = "Europe/Berlin") -> pd.DataFrame:
+    """HA ``recorder/statistics_during_period`` result → hourly kWh per column, naive local hour start.
+
+    Columns are mapped by statistic id: HA does not keep the requested order."""
+    cols = {}
+    for sid, col in names.items():
+        rows = result.get(sid, [])
+        idx = pd.to_datetime([r["start"] for r in rows], unit="ms", utc=True).tz_convert(tz).tz_localize(None)
+        cols[col] = pd.Series([r["change"] for r in rows], index=idx, dtype=float)
+    out = pd.DataFrame(cols)
+    out.index.name = "timestamp"
+    return out
+
+
+def fetch_kermi_stats(data_dir: Path, start: str = "2026-01-01") -> Path:
+    """Read-only: hourly statistics of the heat pump's lifetime heat/electricity → DATA_DIR/kermi_hourly_stats.csv."""
+    import websockets
+
+    async def run() -> dict:
+        async with websockets.connect(HA_URL, max_size=2**27) as ws:
+            await ws.recv()
+            await ws.send(json.dumps({"type": "auth", "access_token": os.environ["EM_HA_TOKEN"]}))
+            if json.loads(await ws.recv()).get("type") != "auth_ok":
+                raise RuntimeError("HA websocket authentication failed")
+            req = {
+                "id": 1,
+                "type": "recorder/statistics_during_period",
+                "start_time": f"{start}T00:00:00Z",
+                "statistic_ids": list(KERMI_STATS),
+                "period": "hour",
+                "types": ["change"],
+            }
+            await ws.send(json.dumps(req))
+            return json.loads(await ws.recv())["result"]
+
+    path = data_dir / KERMI_STATS_CSV
+    _stats_frame(asyncio.run(run()), KERMI_STATS).to_csv(path)
+    return path
+
+
+def heating_cop(stats: pd.DataFrame, heating: pd.Series, dhw: pd.Series) -> pd.Series:
+    """Daily heating COP = heat ÷ electricity over heating-only hours (no hot water running in that hour).
+
+    The lifetime counters include hot water, which runs at a lower COP: mixed hours are left out. NaN for days
+    with fewer than :data:`COP_MIN_HOURS` such hours or less than :data:`COP_MIN_ELEC_KWH`."""
+    j = stats.join(heating.rename("he"), how="inner").join(dhw.rename("dhw"), how="inner")
+    j = j[(j["he"] >= COP_HEATING_HOUR_KWH) & (j["dhw"] <= COP_DHW_HOUR_KWH)]
+    day = j.groupby(j.index.normalize()).agg(heat=("heat_kwh", "sum"), elec=("elec_kwh", "sum"), hours=("he", "size"))
+    day = day[(day["hours"] >= COP_MIN_HOURS) & (day["elec"] >= COP_MIN_ELEC_KWH)]
+    out = day["heat"] / day["elec"]
+    out.index.name = "date"
+    return out.rename("cop")
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 
@@ -855,7 +946,12 @@ def _load(data_dir: Path, fetch_tail: bool, hdd_base: float) -> pd.DataFrame:
     appl = [df for df in (opt(n) for n in bd.APPLIANCE_CSVS) if df is not None]
     appliances = pd.concat(appl).groupby("timestamp", as_index=False)["kwh"].sum() if appl else None
     comps = {"heating": opt(HEATING_CSV), "dhw": opt(DHW_CSV), "appliances": appliances}
-    return build_daily(inputs.energy, weather, comps, hdd_base=hdd_base)
+    daily = build_daily(inputs.energy, weather, comps, hdd_base=hdd_base)
+    if (data_dir / KERMI_STATS_CSV).exists() and comps["heating"] is not None and comps["dhw"] is not None:
+        stats = pd.read_csv(data_dir / KERMI_STATS_CSV, parse_dates=["timestamp"], index_col="timestamp")
+        hourly = {k: comps[k].set_index("timestamp")["kwh"] for k in ("heating", "dhw")}
+        daily = daily.join(heating_cop(stats, hourly["heating"], hourly["dhw"]))
+    return daily
 
 
 def _fmt(kind: str, c: Comparison, min_effect_pct: float) -> str:
@@ -873,11 +969,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--end", default=None, help="last day of the current window (default: last day with data)")
     ap.add_argument("--walk", action="store_true", help="replay every day and report how often insights occur")
     ap.add_argument("--fetch-tail", action="store_true", help="append recent Open-Meteo weather (network)")
+    ap.add_argument("--fetch-ha-stats", action="store_true", help="read heat-pump statistics from HA (read-only)")
     ap.add_argument("--hdd-base", type=float, default=15.0)
     ap.add_argument("--min-effect", type=float, default=5.0, help="minimum |weather-adjusted delta| in %%")
     args = ap.parse_args(argv)
 
     data_dir = args.data_dir or Path(__file__).resolve().parents[1] / "data"
+    if args.fetch_ha_stats:
+        print(f"HA statistics written to {fetch_kermi_stats(data_dir)}")
     daily = _load(data_dir, args.fetch_tail, args.hdd_base)
     end = pd.Timestamp(args.end) if args.end else daily.index.max()
     cols = list(KWH_COLS)
@@ -906,6 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
     texts += [
         render_spc(s)
         for c in SPC_COLS
+        if c in daily.columns
         for s in spc_signals(daily, c, end, weather=c not in NO_WEATHER_COLS, breaks=breaks)
     ]
     texts += [render_record(r) for r in find_records(daily, end, list(RECORD_COLS), breaks=breaks)]

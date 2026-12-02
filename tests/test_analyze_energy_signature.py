@@ -858,3 +858,53 @@ def test_spc_base_load_follows_heating_energy(sig):
     assert sig.collect_spc(d, [idx[-1]], ["base_w"]).empty
     d.iloc[-1, 0] += 60.0  # a real night-time jump is still caught
     assert ("outlier", 1) in _rules(sig.spc_signals(d, "base_w", idx[-1]))
+
+
+def test_stats_frame_maps_columns_by_entity_id(sig):
+    ms = int(pd.Timestamp("2026-11-20 10:00", tz="UTC").timestamp() * 1000)
+    result = {  # HA returns statistics keyed by id, in no guaranteed order
+        "sensor.em_kermi_bridge_kermi_lifetime_electricity": [{"start": ms, "change": 1.0}],
+        "sensor.em_kermi_bridge_kermi_lifetime_heat": [{"start": ms, "change": 4.5}],
+    }
+    f = sig._stats_frame(result, sig.KERMI_STATS)
+    assert list(f.columns) == ["heat_kwh", "elec_kwh"]
+    assert f.index[0] == T("2026-11-20 11:00")  # local (Europe/Berlin) hour start, naive like the other CSVs
+    assert (f["heat_kwh"].iloc[0], f["elec_kwh"].iloc[0]) == (4.5, 1.0)
+
+
+def test_heating_cop_uses_only_heating_hours(sig):
+    idx = pd.date_range("2026-11-20", periods=48, freq="h", name="timestamp")
+    stats = pd.DataFrame({"heat_kwh": 4.0, "elec_kwh": 1.0}, index=idx)
+    heating = pd.Series(1.0, index=idx)
+    dhw = pd.Series(0.0, index=idx)
+    stats.iloc[3:5] = [[5.0, 2.0], [5.0, 2.0]]  # hot-water hours on day 1: poorer COP, must not count
+    heating.iloc[3:5], dhw.iloc[3:5] = 0.0, 2.0
+    heating.iloc[24:43] = 0.0  # day 2: only 5 heating hours → too little to judge
+    cop = sig.heating_cop(stats, heating, dhw)
+    assert cop.loc[T("2026-11-20")] == pytest.approx(4.0)
+    assert pd.isna(cop.get(T("2026-11-21"), np.nan))
+
+
+def _cop_daily(n=150, seed=3):
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2026-01-01", periods=n, freq="D", name="date")
+    t = rng.uniform(-2, 12, n)
+    cop = pd.Series(3.6 + 0.18 * t + rng.normal(0, 0.1, n), index=idx)
+    cop[np.arange(n) % 3 != 0] = np.nan  # heating-only days are sparse
+    cop.iloc[-1] = 3.6 + 0.18 * t[-1]
+    return pd.DataFrame({"cop": cop, "temp_mean": t, "hdd_s": 0.0}, index=idx)
+
+
+def test_spc_cop_against_temperature_with_full_history_baseline(sig):
+    d = _cop_daily()  # only ~19 COP days in any 8-week window: needs the whole history as baseline
+    assert sig.collect_spc(d, [d.index[-1]], ["cop"]).empty
+    d.iloc[-1, 0] *= 0.75
+    (s,) = sig.spc_signals(d, "cop", d.index[-1])
+    assert (s.rule, s.sign) == ("outlier", -1)
+
+
+def test_render_spc_cop(sig):
+    s = sig.SpcSignal(col="cop", date=T("2026-11-20"), rule="outlier", sign=-1, actual=3.6, expected=4.4, days=1)
+    assert sig.render_spc(s) == (
+        "On 2026-11-20 heat-pump efficiency (COP 3.6) was unusually low for the outdoor temperature (expected COP 4.4)."
+    )

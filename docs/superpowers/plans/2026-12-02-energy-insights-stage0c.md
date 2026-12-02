@@ -79,3 +79,16 @@ Owner picked: month to date, heating need per degree-day (#4), heat-pump COP (#5
 - **#5 COP (not built):** `kermi_cop_heating_live` has 964 hourly values, 2026-10-11 … 2026-11-17 only — no 8-week baseline; the series stops 2026-11-17 (check the sensor/pull).
 - **#6 thermostats (not built):** setpoints are stable schedules with whole-house +2 °C days (Oct 31, Nov 1/8/13/14). House-mean daily setpoint moves only ±0.3 °C on those days; adding it to the heating model: R² 0.90 → 0.91, ~2.9 kWh/°C — explains ~0.8 of the 2.9 kWh Nov 13 excess. Too weak to explain alerts.
 - **Appliance per-run drift (not built):** hourly 0.1 kWh quantisation and split runs — dishwasher eco 0.39 ± 0.21 kWh/run over 134 runs, washing machine cottons 0.39 ± 0.35 — drift below ~40 % undetectable. DHW drift stays covered by SPC.
+
+## Stage 0f — heat-pump COP from HA statistics (owner 2026-12-02)
+
+- The local `physics_cop_*.csv` ends 2026-11-17 because hef retired its COP cache (51467a7, v0.12.0) — not a sensor fault; the live COP sensor and all energy counters update normally (checked read-only on HA 2026-12-02).
+- `--fetch-ha-stats` reads (read-only, websocket) HA hourly long-term statistics of `kermi_lifetime_heat` / `kermi_lifetime_electricity` into `data/kermi_hourly_stats.csv` (from 2026-03-24, no gaps; electricity = heating + DHW sub-meters within 0.01 kWh/day). Statistics are mapped by id — HA does not keep the requested order (caught in exploration).
+- Daily heating COP = heat ÷ electricity over heating-only hours (heating ≥ 0.2 kWh, DHW ≤ 0.02 kWh; ≥ 6 h, ≥ 1.5 kWh): 60 days, median 4.77; COP ≈ 3.60 + 0.178·T, R² 0.86, residual SD 0.23, lag-1 0.32; spring and autumn on the same curve.
+- SPC on `cop` against outdoor temperature, baseline = all earlier COP days (≥ 20), because heating-only days are sparse. History: 0 signals (no false alarms). Injected drops on the real data from 2026-11-16: sustained ≥ 5 % flagged within 1–2 days; single-day 10–20 % caught on 4–6 of 14 days (misses are the cold days outside the baseline temperature range, not judged by design).
+- Value: a guardrail (efficiency loss, defrost trouble, settings change) — adds no insight in a year where the heat pump behaved; coverage unchanged at 44.2 %.
+- #4 revisited with thermal heat: heat per HDD (heat − 3 × DHW electricity) Oct 5.06 vs Nov 5.55 (elec-based 0.94 vs 1.23) — far less confounded than electricity per HDD, still ±10 % between months; stays deferred.
+
+### Data issue found on the way (live hef, not changed)
+
+`battery_discharge.csv` (hef's correction cache on HA) misses 36.6 kWh in 98 hours 2026-07-27 … 2026-10-16 (hef 0 kWh where HA statistics show discharge, at the battery counter's reset hours 20–23 h / 06 h). The reset-aware fix 3fc9265 (alpha-25, deployed 2026-10-16) only applies to newly fetched hours; older cached rows were never recomputed. Effect: training target (and this analysis's total) ~0.45 kWh/day low on those days; night base load unaffected. Repair needs the cache rebuilt from HA hourly statistics (raw history only keeps 10 days) — a live-data change, left to the owner.
