@@ -201,7 +201,7 @@ Walk-forward on a retrain capture: truncate the captured live inputs at each cut
 
 ### #121 — Block and Daily Band Calibration (rescoped 2026-12-02)
 
-**Priority:** Medium. **Status:** simulated 2026-12-02; plan `docs/superpowers/plans/2026-12-02-121-block-band-calibration.md` (branch `feat/121-block-band-calibration`). Findings: `memory/project_121_interval_recalibration_2026_12_02.md`; scripts `data/backtest/interval_121_2026_12_02/`.
+**Priority:** Medium. **Status:** phase 1 implemented 2026-12-02 (shadow; `INTERVAL_CALIBRATION_LIVE = False`), branch `feat/121-block-band-calibration` → train/next; plan `docs/superpowers/plans/2026-12-02-121-block-band-calibration.md`. Shadow verdict after ≥ 14 days with status `shadow` (≈ deploy + 26 days: ~11-day warm-up until 10 days of bands are stored), PM check `C-121-HEF-1`. Week gate amended before any data: weeks with ≥ 4 scored days. Findings: `memory/project_121_interval_recalibration_2026_12_02.md`; scripts `data/backtest/interval_121_2026_12_02/`.
 
 **Rescoped from "hourly calibration" to the block and daily bands.** The hourly quantile models are roughly right (recalibrating them gains about 2 % interval score). The real problem is aggregation: block and daily bands are sums of hourly P10 / P90, and quantiles do not add. On walk-forward rows (winter Jan–Mar, Oct, Nov) plus 9 shadow days that match live, 3 h blocks cover 92–97 % in the heating season (P10 undershot 0.5–1 %, P90 exceeded 2–6 %; target 10 % each), and daily bands cover 100 % at 26–42 kWh width. EM reads the block bands (SOC predictor kwh10/kwh90, appliance scheduler, EV planner, price-timing load P90), so too-wide bands make it hold back surplus.
 
@@ -683,7 +683,7 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 | 118 | Cold-day gate: −12 % to +6 % of daily consumption, ≥ 14 cold days | trustworthy gate | S | **high** — gate shipped alpha-41 (2026-11-15); first valid reading pending |
 | 119 | Backtest capture-frame mode | enabler for #105, #120 | M | **done**, shipped alpha-40 2026-11-14 (b03b19d) |
 | 120 | Drop thermal-pressure features behind a flag | next-day swing −43 % on the holdout, accuracy neutral | S–M | medium — flag shipped alpha-41 2026-11-15 (off); 14-day shadow earliest 2026-12-10 |
-| 121 | Block and daily band calibration (rescoped 2026-12-02 from hourly) | 3 h block interval score −21 %, width −38 %; daily width 34 → 8 kWh | S–M | medium — plan written 2026-12-02; phase 1 shadow, phase 2 flip after a 14-day verdict |
+| 121 | Block and daily band calibration (rescoped 2026-12-02 from hourly) | 3 h block interval score −21 %, width −38 %; daily width 34 → 8 kWh | S–M | medium — phase 1 (shadow) on train/next 2026-12-02; phase 2 flip after the shadow verdict (≈ deploy + 26 d) |
 | 122 | Trim DHW override correction to the override hour | removes exact-0.0 forecasts; 3 h-block MAE −0.021 kWh | S | medium-low — deployed v0.12.1-alpha-1 2026-11-23, live check PASS 2026-11-28 |
 | 123 | Training-data hygiene (NaN-lag rows, time-based look-backs, imputation, dead features) | inside the noise floor | M | low |
 | 124 | Verify override history against the tank before training replay (hef only) | target differs on 2 % of hours, daily net ≈ 0 | S | low-medium — shipped alpha-42 2026-11-16; deployed; first retrain ran 2026-11-17 18:19 (alpha-43 startup retrain, override_history 34 of 52 replayed; `memory/project_physics_removal_deploy_note.md`) |
