@@ -758,7 +758,7 @@ def render_spc(s: SpcSignal) -> str:
     if s.rule == "shift":
         return f"{label.capitalize()} has been {side} {ref} for {s.days} days in a row ({vals})."
     direction = "rising" if s.sign > 0 else "falling"
-    against = "relative to the weather" if weather else "steadily"
+    against = f"relative to the {driver}" if weather else "steadily"
     return (
         f"{label.capitalize()} has been {direction} {against} for {SPC_TREND} days in a row"
         f" ({s.date:%Y-%m-%d}: {_fmt_value(s.col, s.actual, False)} vs {usual} {_fmt_value(s.col, s.expected, False)})."
@@ -884,7 +884,8 @@ def _stats_frame(result: dict, names: dict[str, str], tz: str = "Europe/Berlin")
     for sid, col in names.items():
         rows = result.get(sid, [])
         idx = pd.to_datetime([r["start"] for r in rows], unit="ms", utc=True).tz_convert(tz).tz_localize(None)
-        cols[col] = pd.Series([r["change"] for r in rows], index=idx, dtype=float)
+        # the repeated local hour when clocks go back arrives as two UTC buckets: one row, summed
+        cols[col] = pd.Series([r["change"] for r in rows], index=idx, dtype=float).groupby(level=0).sum()
     out = pd.DataFrame(cols)
     out.index.name = "timestamp"
     return out
@@ -993,7 +994,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     for kind, (cur, ref) in windows(end).items():
         for col in cols:
-            c = compare(daily, col, cur, ref)
+            c = compare(daily, col, cur, ref, breaks=KNOWN_BREAKS)
             if c is not None:
                 print(_fmt(kind, c, args.min_effect))
 

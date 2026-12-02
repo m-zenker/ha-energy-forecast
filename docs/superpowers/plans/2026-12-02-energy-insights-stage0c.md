@@ -92,3 +92,12 @@ Owner picked: month to date, heating need per degree-day (#4), heat-pump COP (#5
 ### Data issue found on the way (live hef, not changed)
 
 `battery_discharge.csv` (hef's correction cache on HA) misses 36.6 kWh in 98 hours 2026-07-27 … 2026-10-16 (hef 0 kWh where HA statistics show discharge, at the battery counter's reset hours 20–23 h / 06 h). The reset-aware fix 3fc9265 (alpha-25, deployed 2026-10-16) only applies to newly fetched hours; older cached rows were never recomputed. Effect: training target (and this analysis's total) ~0.45 kWh/day low on those days; night base load unaffected. Repair needs the cache rebuilt from HA hourly statistics (raw history only keeps 10 days) — a live-data change, left to the owner.
+
+## Independent review of 0d–0f (2026-12-02)
+
+No critical findings; breaks, month-to-date windows, no look-ahead, DST alignment of HA statistics vs sub-meter CSVs and the read-only `--fetch-ha-stats` path verified. Fixed:
+- Trend text said "relative to the weather" for base load / COP → names the predictor (`test_render_spc_trend_names_the_predictor`).
+- The repeated hour at the autumn clock change came as two rows from HA statistics → summed per local hour (`test_stats_frame_sums_the_repeated_dst_hour`).
+- Diagnostic comparison table in `main` ignored `KNOWN_BREAKS` → passes them.
+
+Deferred minor: 7-day records right after a break compare against rolling sums that still contain pre-break days (can hide a "lowest week since …", never create a false record).

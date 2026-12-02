@@ -908,3 +908,20 @@ def test_render_spc_cop(sig):
     assert sig.render_spc(s) == (
         "On 2026-11-20 heat-pump efficiency (COP 3.6) was unusually low for the outdoor temperature (expected COP 4.4)."
     )
+
+
+def test_render_spc_trend_names_the_predictor(sig):
+    s = sig.SpcSignal(col="base_w", date=T("2026-11-26"), rule="trend", sign=1, actual=277.0, expected=254.0, days=1)
+    assert "relative to the heating use" in sig.render_spc(s)
+
+
+def test_stats_frame_sums_the_repeated_dst_hour(sig):
+    def ms(ts):
+        return int(pd.Timestamp(ts, tz="UTC").timestamp() * 1000)
+
+    # 2026-10-25 00:00 and 01:00 UTC are both 02:00 local (clocks go back)
+    rows = [{"start": ms("2026-10-25 00:00"), "change": 1.0}, {"start": ms("2026-10-25 01:00"), "change": 2.0}]
+    result = {sid: rows for sid in sig.KERMI_STATS}
+    f = sig._stats_frame(result, sig.KERMI_STATS)
+    assert f.index.is_unique
+    assert f.loc[T("2026-10-25 02:00"), "heat_kwh"] == 3.0
