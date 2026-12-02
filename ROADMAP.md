@@ -205,7 +205,7 @@ Walk-forward on a retrain capture: truncate the captured live inputs at each cut
 
 **Rescoped from "hourly calibration" to the block and daily bands.** The hourly quantile models are roughly right (recalibrating them gains about 2 % interval score). The real problem is aggregation: block and daily bands are sums of hourly P10 / P90, and quantiles do not add. On walk-forward rows (winter Jan–Mar, Oct, Nov) plus 9 shadow days that match live, 3 h blocks cover 92–97 % in the heating season (P10 undershot 0.5–1 %, P90 exceeded 2–6 %; target 10 % each), and daily bands cover 100 % at 26–42 kWh width. EM reads the block bands (SOC predictor kwh10/kwh90, appliance scheduler, EV planner, price-timing load P90), so too-wide bands make it hold back surplus.
 
-**Method (simulated):** per 3 h block, conformal calibration on served day-ahead errors, normalised by the summed band: s_up = (y − p50) / (hi − p50), s_dn = (p50 − y) / (p50 − lo); bound = p50 ± Q0.9(s) · half-width. Trailing 28 days, samples from the `pred_history` mosaic (first forecast at ≤ 25 h lead per hour), per-slot quantile shrunk 50/50 toward the pooled one. Day and rest-of-today bands combine calibrated block half-widths by root-sum-of-squares.
+**Method (simulated):** per 3 h block, conformal calibration on served day-ahead errors, normalised by the summed band: s_up = (y − p50) / (hi − p50), s_dn = (p50 − y) / (p50 − lo); bound = p50 ± Q0.9(s) · half-width. Trailing 28 days, samples from the `pred_history` mosaic (the stored first forecast at ≤ 25 h lead, ≈ 24–25 h; the sim used the first at ≥ 24 h), per-slot quantile shrunk 50/50 toward the pooled one. Day and rest-of-today bands combine calibrated block half-widths by root-sum-of-squares.
 
 | 3 h blocks, all segments | shipped | calibrated |
 |---|---|---|
@@ -219,7 +219,7 @@ Day band (RSS of calibrated blocks): interval score 34.5 → 13.8, width 34 → 
 
 **Risks:** single-tail weekly rates swing 0–26 % with point bias (one week of 15 had P90 exceedance 18 %, above the EM guardrail of 15 %); needs ≥ 10 days of stored bands before it can calibrate (falls back to the summed bands until then). Also fixed in the plan: the published P50 carries the DHW override delta, P10 / P90 did not.
 
-**Rollout:** phase 1 ships compute-only (shadow: calibrated bands in the predict capture, published bands unchanged except the override shift). Phase 2 flips a code constant after a pre-registered 14-day shadow verdict (`python -m backtest.interval_shadow`), in its own deploy window. No new config key or sensor, so the v1.0 clock is unaffected. Open owner choice before the flip: P90 level 0.90 or more conservative.
+**Rollout:** phase 1 ships compute-only (shadow: calibrated bands in the predict capture, published bands unchanged except the override shift). Phase 2 flips a code constant after a pre-registered verdict on ≥ 14 days with status `shadow` (≈ deploy + 26 days, after a ~11-day warm-up) (`python -m backtest.interval_shadow`), in its own deploy window. No new config key or sensor, so the v1.0 clock is unaffected. Open owner choice before the flip: P90 level 0.90 or more conservative.
 
 ### #122 — Trim the DHW Override Correction to the Override Hour
 
