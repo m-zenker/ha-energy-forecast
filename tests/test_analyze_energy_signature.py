@@ -799,6 +799,36 @@ def test_calendar_comparison_needs_coverage_and_no_break(sig):
     assert sig.calendar_comparisons(d, T("2026-11-29"), breaks=(T("2026-11-25"),)) == []
 
 
+def _mtd(cs):
+    return [c for c in cs if c.kind == "cal_mtd"]
+
+
+def test_month_to_date_vs_same_days_last_month(sig):
+    d = pd.concat(
+        [_flat_daily("2026-10-01", "2026-10-31", 10.0, 11.0), _flat_daily("2026-11-01", "2026-11-10", 15.0, 5.2)]
+    )
+    (c,) = _mtd(sig.calendar_comparisons(d, T("2026-11-10")))
+    assert (c.cur_kwh, c.prev_kwh) == (pytest.approx(150.0), pytest.approx(100.0))
+    assert sig.render_calendar(c) == (
+        "November so far (1–10): 150 kWh, 50% more than 1–10 October (5.2 °C vs 11.0 °C)."
+    )
+
+
+def test_month_to_date_only_mid_month_and_when_it_differs(sig):
+    d = pd.concat([_flat_daily("2026-10-01", "2026-10-31", 10.0), _flat_daily("2026-11-01", "2026-11-30", 15.0)])
+    assert _mtd(sig.calendar_comparisons(d, T("2026-11-06"))) == []  # fewer than 7 days so far
+    assert _mtd(sig.calendar_comparisons(d, T("2026-11-30"))) == []  # month end: the full-month comparison speaks
+    flat = _flat_daily("2026-10-01", "2026-11-30", 10.0)
+    assert _mtd(sig.calendar_comparisons(flat, T("2026-11-15"))) == []  # < 5 % change is not worth a message
+    assert _mtd(sig.calendar_comparisons(d, T("2026-11-15"), breaks=(T("2026-10-20"),))) == []
+
+
+def test_month_to_date_skips_days_the_previous_month_lacks(sig):
+    d = pd.concat([_flat_daily("2027-02-01", "2027-02-28", 10.0), _flat_daily("2027-03-01", "2027-03-29", 15.0)])
+    assert len(_mtd(sig.calendar_comparisons(d, T("2027-03-28")))) == 1
+    assert _mtd(sig.calendar_comparisons(d, T("2027-03-29"))) == []  # February has no 29th
+
+
 def test_record_text_names_break_when_scope_is_cut(sig):
     vals = np.full(200, 10.0)
     vals[50] = 40.0

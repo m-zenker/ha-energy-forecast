@@ -56,11 +56,23 @@ SHELF_DAYS = {
     "year": 14,
     "cal_week": 1,
     "cal_month": 7,
+    "cal_mtd": 1,
 }  # short-term: ≤ 1 day late (vision)
-COOLDOWN_DAYS = {"record": 0, "spc": 7, "week": 7, "month": 14, "year": 28, "cal_week": 0, "cal_month": 0}
-PRIORITY = {"record": 3.0, "spc": 2.5, "week": 2.0, "month": 1.0, "year": 1.0, "cal_month": 0.8, "cal_week": 0.7}
+COOLDOWN_DAYS = {"record": 0, "spc": 7, "week": 7, "month": 14, "year": 28, "cal_week": 0, "cal_month": 0, "cal_mtd": 3}
+PRIORITY = {
+    "record": 3.0,
+    "spc": 2.5,
+    "week": 2.0,
+    "month": 1.0,
+    "year": 1.0,
+    "cal_month": 0.8,
+    "cal_week": 0.7,
+    "cal_mtd": 0.6,
+}
 TRIVIAL_RECORD_PRIORITY = 0.5  # records that only fill quiet days and age out otherwise (owner 2026-12-02)
 HEADLINE_RECORD_COLS = ("total_kwh", "heating_kwh")  # with lifetime/365-day scope: top priority; all else trivial
+MTD_MIN_DAYS = 7  # month-to-date comparison from this day of the month on
+MTD_MIN_CHANGE_PCT = 5.0  # smaller month-to-date changes are not worth a message
 CAL_COVERAGE = 0.85  # calendar week/month comparison needs data on this share of each period's days
 # Known structural breaks: no comparison window, SPC baseline, record scope or calendar comparison spans one.
 # 2026-07-26: battery starts covering the night — inverter low-power loss (~0.12 kWh/h while discharging,
@@ -745,7 +757,7 @@ def collect_spc(daily: pd.DataFrame, ends, cols: list[str], breaks=()) -> pd.Dat
 
 @dataclass(frozen=True)
 class CalendarComparison:
-    kind: str  # "cal_week" (Mon–Sun) | "cal_month"
+    kind: str  # "cal_week" (Mon–Sun) | "cal_month" | "cal_mtd" (month so far vs the same days of last month)
     start: pd.Timestamp
     end: pd.Timestamp
     prev_start: pd.Timestamp
@@ -765,7 +777,8 @@ def _period_total(daily: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -
 
 
 def calendar_comparisons(daily: pd.DataFrame, end: pd.Timestamp, breaks=()) -> list[CalendarComparison]:
-    """Last calendar week (on Sundays) and last calendar month (on its last day) vs the period before."""
+    """Last calendar week (on Sundays) and last calendar month (on its last day) vs the period before; month to
+    date vs the same days of the previous month (measured only: hef has no reliable forecast to the month end)."""
     periods = []
     if end.dayofweek == 6:
         start = end - pd.Timedelta(days=6)
@@ -773,12 +786,20 @@ def calendar_comparisons(daily: pd.DataFrame, end: pd.Timestamp, breaks=()) -> l
     if (end + pd.Timedelta(days=1)).day == 1:
         start = end.replace(day=1)
         periods.append(("cal_month", start, end, (start - pd.Timedelta(days=1)).replace(day=1)))
+    elif end.day >= MTD_MIN_DAYS:
+        start = end.replace(day=1)
+        prev_start = (start - pd.Timedelta(days=1)).replace(day=1)
+        if end.day <= prev_start.days_in_month:
+            periods.append(("cal_mtd", start, end, prev_start))
     out = []
     for kind, start, stop, prev_start in periods:
+        prev_stop = prev_start + (stop - start) if kind == "cal_mtd" else start - pd.Timedelta(days=1)
         if _spans_break(prev_start, stop, breaks):
             continue
-        cur, prev = _period_total(daily, start, stop), _period_total(daily, prev_start, start - pd.Timedelta(days=1))
+        cur, prev = _period_total(daily, start, stop), _period_total(daily, prev_start, prev_stop)
         if cur is None or prev is None or prev[0] <= 0:
+            continue
+        if kind == "cal_mtd" and abs(cur[0] / prev[0] - 1) * 100 < MTD_MIN_CHANGE_PCT:
             continue
         out.append(CalendarComparison(kind, start, stop, prev_start, cur[0], prev[0], cur[1], prev[1]))
     return out
@@ -789,6 +810,8 @@ def render_calendar(c: CalendarComparison) -> str:
     temps = f"({c.temp_cur:.1f} °C vs {c.temp_prev:.1f} °C)"
     if c.kind == "cal_week":
         head, before = f"Last week ({c.start:%Y-%m-%d} to {c.end:%Y-%m-%d})", "the week before"
+    elif c.kind == "cal_mtd":
+        head, before = f"{c.start:%B} so far (1–{c.end.day})", f"1–{c.end.day} {c.prev_start:%B}"
     else:
         head, before = f"{c.start:%B %Y}", f"{c.prev_start:%B}"
     change = (
