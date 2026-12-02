@@ -472,6 +472,7 @@ def test_collect_insights_from_calibrated_rows_and_records(sig):
             "delta_pct": [12.0, 3.0],
             "adj_delta_pct": [9.0, 1.0],
             "cal_significant": [True, False],
+            "actual_kwh": [197.0, 700.0],
             "temp_mean_cur": [1.5, 1.5],
             "temp_mean_ref": [7.2, 7.2],
         }
@@ -617,7 +618,7 @@ def test_records_weekly_sum(sig):
     assert recs[0].value == pytest.approx(77.0)
     assert sig.find_records(d, d.index[-1], ["total_kwh"]) == []  # no daily record
     assert sig.render_record(recs[0]) == (
-        "The last 7 days (to 2026-06-28) were your highest energy week so far this year (77.0 kWh)."
+        "The last 7 days (to 2026-06-28) were your highest energy week since 2026-03-01 (77.0 kWh)."
     )
 
 
@@ -694,8 +695,8 @@ def test_queue_short_term_never_more_than_one_day_late(sig):
     ins = pd.DataFrame(
         [
             _ins("2026-01-10", "week", priority=2.0),
-            _ins("2026-01-10", "record", col="a", priority=3.0),
-            _ins("2026-01-11", "record", col="b", priority=3.0),
+            _ins("2026-01-10", "spc", col="a", priority=3.0),
+            _ins("2026-01-11", "spc", col="b", priority=3.0),
         ]
     )
     shown = sig.simulate_queue(ins, pd.date_range("2026-01-10", "2026-01-14"))
@@ -709,13 +710,17 @@ def test_render_calibrated_names_window_end(sig):
             "col": "total_kwh",
             "end": T("2026-11-29"),
             "adj_delta_pct": 9.4,
+            "actual_kwh": 197.0,
             "temp_mean_cur": 1.5,
             "temp_mean_ref": 7.2,
         }
     )
     assert sig.render_calibrated(row) == (
-        "7 days to 2026-11-29: 9% more energy than usual for this weather (1.5 °C vs 7.2 °C)."
+        "7 days to 2026-11-29: 197 kWh, 9% more energy than usual for this weather (about 180 kWh)."
+        " Average 1.5 °C, vs 7.2 °C in the 4 weeks before."
     )
+    row["kind"] = "year"
+    assert sig.render_calibrated(row).endswith("vs 7.2 °C in the same 4 weeks a year earlier.")
 
 
 # ── Stage 0d: known breaks, low-priority trivial records, calendar comparisons ─
@@ -925,3 +930,34 @@ def test_stats_frame_sums_the_repeated_dst_hour(sig):
     f = sig._stats_frame(result, sig.KERMI_STATS)
     assert f.index.is_unique
     assert f.loc[T("2026-10-25 02:00"), "heat_kwh"] == 3.0
+
+
+def test_queue_month_to_date_at_most_weekly(sig):
+    ins = pd.DataFrame(
+        [_ins(f"2026-01-{d:02d}", "cal_mtd", sign=1 if d % 2 else -1, priority=0.6) for d in range(7, 31)]
+    )
+    shown = sig.simulate_queue(ins, pd.date_range("2026-01-07", "2026-01-31"))
+    assert shown["date"].diff().dropna().dt.days.min() >= 7  # owner 2026-12-02: max one per week, either sign
+
+
+def test_queue_holds_records_and_shows_the_latest_of_a_streak(sig):
+    streak = [_ins(f"2026-01-{d}", "record", col="total_kwh:year:1d", priority=0.5) for d in (10, 11, 12)]
+    shown = sig.simulate_queue(pd.DataFrame(streak), pd.date_range("2026-01-10", "2026-01-20"))
+    assert list(zip(shown["found"].dt.day, shown["date"].dt.day)) == [(12, 14)]  # held 2 days, the newest wins
+
+
+def test_queue_records_of_one_kind_at_most_weekly(sig):
+    ins = [_ins("2026-01-10", "record", col="rest_kwh:year:7d", priority=0.5)]
+    ins.append(_ins("2026-01-15", "record", col="rest_kwh:year:7d", priority=0.5))
+    shown = sig.simulate_queue(pd.DataFrame(ins), pd.date_range("2026-01-10", "2026-01-25"))
+    assert list(shown["found"].dt.day) == [10]  # owner: "too frequent, should be one per week"
+
+
+def test_year_record_names_first_data_day_when_meter_starts_mid_year(sig):
+    vals = np.full(120, 1.0)
+    vals[-1] = 4.1
+    d = _series(vals, start="2026-03-08").rename(columns={"total_kwh": "appliances_kwh"})
+    (r,) = sig.find_records(d, d.index[-1], ["appliances_kwh"])
+    assert (
+        sig.render_record(r) == "On 2026-07-05 you had your highest appliances energy day since 2026-03-08 (4.1 kWh)."
+    )

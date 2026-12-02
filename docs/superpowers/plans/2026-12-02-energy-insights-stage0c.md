@@ -101,3 +101,12 @@ No critical findings; breaks, month-to-date windows, no look-ahead, DST alignmen
 - Diagnostic comparison table in `main` ignored `KNOWN_BREAKS` → passes them.
 
 Deferred minor: 7-day records right after a break compare against rolling sums that still contain pre-break days (can hide a "lowest week since …", never create a false record).
+
+## Stage 1 verdict (owner, 2026-12-02)
+
+Owner marked all 176 replayed messages on the verdict artifact: **175 right, 1 wrong, 0 not interesting** — no family rejected. Notes and what changed:
+- "Month so far … too frequent, max one per week" → cal_mtd cooldown 3 → 7 days, regardless of sign.
+- "Temperature comparison unclear" (weather-adjusted week/4 weeks) and "include kWh" → "7 days to 2026-03-23: 123 kWh, 20% less energy than usual for this weather (about 153 kWh). Average 6.2 °C, vs 6.6 °C in the 4 weeks before."
+- "Too many of the same record — wait some days if the trend moves towards another record" and "weekly record too frequent, one per week" → records are held 2 days (a newer record of the same kind replaces the held one, so a streak is shown once, as its latest) and cool down 7 days per kind. Records may now arrive up to 3 days late (vision: ≤ 1 day for short-term) — owner's call.
+- The one "wrong" — 2026-11-08 "highest appliances energy day so far this year (4.1 kWh)", "wasn't there a higher one before?" — the value is real (dishwasher eco + power wash + eco + maintenance, 2.7 kWh, plus washer and dryer; next highest 2026 day 2.4 kWh), but appliance meters start 2026-03-08, so "so far this year" claimed Jan–Feb without data. Year-scope records now say "since <first data day>" when the data starts more than 7 days into the year.
+- Walk: 364 found, 131 shown → **32.9 % of days** (was 44.2 %): month so far 62 → 34 shown, records 44 → 27. Lower coverage is the price of the owner's frequency limits; the interim target allows it.
