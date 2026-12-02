@@ -7580,4 +7580,62 @@ class TestHeatingIntensityFeature:
         weather = pd.DataFrame({"timestamp": idx, "temp_c": 8.0})
         start = idx[-1] + pd.Timedelta(hours=1)
         assert m._serve_heating_intensity(actuals, weather, start) == pytest.approx(0.04)
-        assert m._serve_heating_intensity(None, weather, start) == 0.0
+        m._heating_intensity_last = None
+        assert m._serve_heating_intensity(None, weather, start) == 0.0  # no load, no training-end value
+
+    # --- review #1: short weather window at serve time -> training-end value, not 0 -------------------------
+
+    def _cold_frames(self, idx):
+        actuals = pd.DataFrame({"timestamp": idx, "gross_kwh": 0.3 + 0.04 * 10})
+        weather = pd.DataFrame({"timestamp": idx, "temp_c": 8.0})
+        return actuals, weather
+
+    def test_serve_uses_training_end_value_when_weather_window_short(self, tmp_path):
+        m = self._train(tmp_path / "m", heating_intensity_feature=True)
+        m._heating_intensity_base, m._heating_intensity_last = 0.3, 0.07
+        idx = pd.date_range("2026-11-20", periods=24 * 8, freq="1h")
+        actuals, weather = self._cold_frames(idx)
+        start = idx[-1] + pd.Timedelta(hours=1)
+        short = weather[weather.timestamp >= start - pd.Timedelta(hours=72)]  # 6 days after a retrain: 72 h only
+        assert m._serve_heating_intensity(actuals, short, start) == pytest.approx(0.07)
+        assert m._serve_heating_intensity(None, weather, start) == pytest.approx(0.07)  # no load history either
+
+    def test_serve_unchanged_when_window_covered(self, tmp_path):
+        m = self._train(tmp_path / "m", heating_intensity_feature=True)
+        m._heating_intensity_base, m._heating_intensity_last = 0.3, 0.07
+        idx = pd.date_range("2026-11-20", periods=24 * 8, freq="1h")
+        actuals, weather = self._cold_frames(idx)
+        assert m._serve_heating_intensity(actuals, weather, idx[-1] + pd.Timedelta(hours=1)) == pytest.approx(0.04)
+
+    def test_serve_low_heating_still_zero_with_full_coverage(self, tmp_path):
+        m = self._train(tmp_path / "m", heating_intensity_feature=True)
+        m._heating_intensity_base, m._heating_intensity_last = 0.3, 0.07
+        idx = pd.date_range("2026-07-01", periods=24 * 8, freq="1h")
+        actuals = pd.DataFrame({"timestamp": idx, "gross_kwh": 0.3})
+        warm = pd.DataFrame({"timestamp": idx, "temp_c": 22.0})  # no heating degree-hours: NaN -> 0, not fallback
+        assert m._serve_heating_intensity(actuals, warm, idx[-1] + pd.Timedelta(hours=1)) == 0.0
+
+    def test_training_end_value_set_and_persisted(self, tmp_path):
+        m = self._train(tmp_path / "m", heating_intensity_feature=True)
+        assert m._heating_intensity_last is None or np.isfinite(m._heating_intensity_last)
+        m._heating_intensity_last = 0.123
+        m._save()
+        reloaded = EnergyForecastModel(tmp_path / "m", timezone="Europe/Zurich")
+        assert reloaded._heating_intensity_last == pytest.approx(0.123)
+        off = self._train(tmp_path / "off")
+        assert off._heating_intensity_last is None
+
+    def test_predict_intervals_short_weather_no_crash(self, tmp_path):
+        m = self._train(tmp_path / "m", heating_intensity_feature=True)
+        m._weather_tail = None
+        _, forecast = _make_trained_model(tmp_path / "other")
+        out = m.predict_intervals(forecast, live_temp=None)
+        assert len(out) and np.isfinite(out.select_dtypes("number").to_numpy()).all()
+
+    def test_old_model_without_feature_never_serves_it(self, tmp_path, monkeypatch):
+        m = self._train(tmp_path / "m")
+        called = []
+        monkeypatch.setattr(m, "_serve_heating_intensity", lambda *a, **k: called.append(1) or 0.0)
+        _, forecast = _make_trained_model(tmp_path / "other")
+        m.predict(forecast, live_temp=None)
+        assert called == []

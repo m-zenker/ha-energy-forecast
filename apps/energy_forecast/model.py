@@ -313,6 +313,8 @@ class EnergyForecastModel:
         # Features this model was trained without (#120); informational, serving slices by feature_cols
         self._drop_features: tuple[str, ...] = ()
         self._heating_intensity_base: float | None = None  # #106: set when trained with heating_intensity
+        # #106: feature value at the end of the training data, served when the live window is too short
+        self._heating_intensity_last: float | None = None
 
         # Daily Regime Clustering (optional)
         self._enable_regimes: bool = False
@@ -732,6 +734,7 @@ class EnergyForecastModel:
         if heating_buffer_temp_series is not None:
             base_features = [*base_features, "heating_buffer_temp"]
         self._heating_intensity_base = None
+        self._heating_intensity_last = None
         if heating_intensity_feature:
             _hi_load = pd.Series(
                 energy_df["gross_kwh"].to_numpy(dtype=float), index=pd.to_datetime(energy_df["timestamp"])
@@ -747,7 +750,15 @@ class EnergyForecastModel:
             df["heating_intensity"] = _hi.fillna(0.0).to_numpy()
             base_features = [*base_features, "heating_intensity"]
             self._heating_intensity_base = _hi_base
-            _LOGGER.info("heating_intensity feature on (base rate %.3f kWh/h)", _hi_base)
+            _hi_end = _hi_load.index.max() + pd.Timedelta(hours=1)
+            _last = _heating_intensity(_hi_load, _hi_temp, _hi_base, pd.DatetimeIndex([_hi_end]), 0).iloc[0]
+            self._heating_intensity_last = None if pd.isna(_last) else float(_last)
+            self._hi_fallback_logged = False
+            _LOGGER.info(
+                "heating_intensity feature on (base rate %.3f kWh/h, training-end value %s)",
+                _hi_base,
+                "n/a" if self._heating_intensity_last is None else f"{self._heating_intensity_last:.4f}",
+            )
         if drop_features:
             base_features = [c for c in base_features if c not in drop_features]
             _LOGGER.info("Training without %d dropped feature(s): %s", len(drop_features), list(drop_features))
@@ -1016,19 +1027,36 @@ class EnergyForecastModel:
     def _serve_heating_intensity(self, recent_actuals, weather, start) -> float:
         """#106 at serve time: the window ending at the forecast start (lag 0), one value for all 48 rows.
 
-        0.0 (the training value for "no heating signal") when the inputs are missing or too short.
+        When fewer than 120 hours with both load and temperature reach back from the forecast start (the weather
+        tail ends at the last retrain and the forecast frame carries only ~3 past days, so this happens from ~5 days
+        after a retrain), the value at the end of the training data is served instead: 0.0 there would mean "no
+        heating" in mid-winter. With a covered window, NaN (too few heating degree-hours) still serves as 0.0.
         """
         import pandas as pd
 
+        fallback = self._heating_intensity_last if self._heating_intensity_last is not None else 0.0
         if recent_actuals is None or recent_actuals.empty or weather is None or weather.empty:
-            return 0.0
+            return self._hi_fallback(fallback, 0)
         load = pd.Series(
             recent_actuals["gross_kwh"].to_numpy(dtype=float), index=pd.to_datetime(recent_actuals["timestamp"])
         )
         temp = pd.Series(weather["temp_c"].to_numpy(dtype=float), index=pd.to_datetime(weather["timestamp"]))
+        covered = _heating_intensity_coverage(load, temp, pd.Timestamp(start))
+        if covered < HEATING_INTENSITY_MIN_HOURS:
+            return self._hi_fallback(fallback, covered)
         base = self._heating_intensity_base if self._heating_intensity_base is not None else 0.0
         value = _heating_intensity(load, temp, base, pd.DatetimeIndex([start]), 0).iloc[0]
         return 0.0 if pd.isna(value) else float(value)
+
+    def _hi_fallback(self, value: float, covered: int) -> float:
+        if not getattr(self, "_hi_fallback_logged", False):
+            _LOGGER.info(
+                "heating_intensity: %d h of load+weather in the 168 h window, serving the training-end value %.4f",
+                covered,
+                value,
+            )
+            self._hi_fallback_logged = True
+        return float(value)
 
     def _prepare_prediction_X(
         self,
@@ -1634,6 +1662,7 @@ class EnergyForecastModel:
             "feature_cols": self.feature_cols,
             "drop_features": list(self._drop_features),
             "heating_intensity_base": self._heating_intensity_base,
+            "heating_intensity_last": self._heating_intensity_last,
             "last_trained": self.last_trained,
             "last_mae": self.last_mae,
             "last_cv_mae": self.last_cv_mae,
@@ -2084,6 +2113,7 @@ class EnergyForecastModel:
                     self.feature_cols = meta.get("feature_cols", _FEATURES_BASE)
                     self._drop_features = tuple(meta.get("drop_features", []))
                     self._heating_intensity_base = meta.get("heating_intensity_base", None)
+                    self._heating_intensity_last = meta.get("heating_intensity_last", None)
                     self.last_trained = meta.get("last_trained", datetime.min)
                     self.last_mae = meta.get("last_mae")
                     self.last_cv_mae = meta.get("last_cv_mae")
@@ -3068,6 +3098,16 @@ def _heating_intensity_base(load: pd.Series, temp: pd.Series) -> float:
     day_t = joined["t"].groupby(joined.index.normalize()).transform("mean")
     warm = joined.loc[day_t >= HEATING_INTENSITY_WARM_DAY_C, "y"]
     return float(warm.median()) if len(warm) else float(joined["y"].quantile(0.1))
+
+
+def _heating_intensity_coverage(load: pd.Series, temp: pd.Series, at: pd.Timestamp) -> int:
+    """Hours with both load and temperature in the 168 h window ending at *at* (end exclusive)."""
+    import pandas as pd
+
+    lo = at - pd.Timedelta(hours=HEATING_INTENSITY_WINDOW_H)
+    lw = load[(load.index >= lo) & (load.index < at)].dropna()
+    tw = temp[(temp.index >= lo) & (temp.index < at)].dropna()
+    return int(len(lw.index.floor("1h").unique().intersection(tw.index.floor("1h").unique())))
 
 
 def _heating_intensity(
