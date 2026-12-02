@@ -165,3 +165,15 @@ def resolve_feature_groups(groups: Iterable[str]) -> tuple[str, ...]:
             if name not in names:
                 names.append(name)
     return tuple(names)
+
+
+# Calibrated P10/P90 block/day bands (#121). Published values stay unchanged while LIVE is False.
+INTERVAL_CALIBRATION_LIVE = False
+INTERVAL_CAL_WINDOW_DAYS = 28
+INTERVAL_CAL_MIN_DAYS = 10
+INTERVAL_CAL_LEVEL = 0.9
+INTERVAL_CAL_SHRINK = 0.5
+INTERVAL_CAL_MIN_SLOT_SAMPLES = 8
+INTERVAL_CAL_MIN_HALF_WIDTH = 1e-3
+INTERVAL_CAL_MIN_HALF_WIDTH_FRAC = 0.05
+INTERVAL_CAL_Q_WARN = 5.0
