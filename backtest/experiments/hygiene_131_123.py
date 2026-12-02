@@ -31,7 +31,7 @@ from pathlib import Path
 import pandas as pd
 
 from .. import walkforward as wf
-from ..env import DATA_DIR
+from ..env import DATA_DIR, lgbm_seed
 
 REPAIR_BEFORE = pd.Timestamp("2026-10-17")  # reset-aware counter fix deployed 2026-10-16 (alpha-25)
 REPAIR_MIN_KWH = 0.2
@@ -92,6 +92,36 @@ def relaxed_dropna(keep: str):
         pd.DataFrame.dropna = orig
 
 
+HEAD_HOURS = 336  # longest lag: the first 336 h of any history have NaN lag_336h
+
+
+@contextlib.contextmanager
+def split_dropna(part: str):
+    """Decomposition of ``relaxed_dropna("lag")``: keep the extra NaN-lag rows only in the first
+    ``HEAD_HOURS`` of the history (``part="head"``) or only outside it (``part="gap"``)."""
+    orig = pd.DataFrame.dropna
+
+    def _dropna(self, *args, **kwargs):
+        subset = kwargs.get("subset")
+        if isinstance(subset, list) and "gross_kwh" in subset and len(subset) > 1:
+            strict = orig(self, *args, **kwargs)
+            relaxed_kw = dict(kwargs, subset=[c for c in subset if not any(m in c for m in _LAG_MARKERS)])
+            relaxed = orig(self, *args, **relaxed_kw)
+            ts = pd.to_datetime(relaxed["timestamp"])
+            head = ts < pd.to_datetime(self["timestamp"]).min() + pd.Timedelta(hours=HEAD_HOURS)
+            extra = ~relaxed.index.isin(strict.index) & (head if part == "head" else ~head).to_numpy()
+            out = relaxed[relaxed.index.isin(strict.index) | extra]
+            DROP_LOG.append((len(strict), len(out)))
+            return out
+        return orig(self, *args, **kwargs)
+
+    pd.DataFrame.dropna = _dropna
+    try:
+        yield
+    finally:
+        pd.DataFrame.dropna = orig
+
+
 @contextlib.contextmanager
 def strict_dropna_log():
     """Reference arm helper: record how many rows the live ``dropna`` keeps (no behaviour change)."""
@@ -136,6 +166,9 @@ def register(data_dir: Path = DATA_DIR) -> None:
             "repair131": wf.WfArm("repair131", energy_transform=lambda kw: apply_repair(kw["energy_df"], delta)),
             "keeplag": wf.WfArm("keeplag", patch=lambda: relaxed_dropna("lag")),
             "keepall": wf.WfArm("keepall", patch=lambda: relaxed_dropna("all")),
+            "keeplag_head": wf.WfArm("keeplag_head", patch=lambda: split_dropna("head")),
+            "keeplag_gap": wf.WfArm("keeplag_gap", patch=lambda: split_dropna("gap")),
+            "s1": wf.WfArm("s1", patch=lambda: lgbm_seed(1)),
             "base_live": wf.WfArm("base_live", live_frame=True),
             "weekly_gapfix": wf.WfArm("weekly_gapfix", every_days=7, live_frame=True),
         }
