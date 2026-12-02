@@ -8,7 +8,9 @@ the metered components (heating, DHW, appliances, rest).
 
 Usage:
   python scripts/analyze_energy_signature.py [--data-dir DIR] [--end YYYY-MM-DD] [--walk] [--fetch-tail]
-                                             [--fetch-ha-stats]
+                                             [--fetch-ha-stats] [--digest DAYS]
+
+Weekly PM run: --fetch-tail --fetch-ha-stats --digest 7 prints what the queue would have shown in the last 7 days.
 
 --fetch-ha-stats reads (read-only) HA long-term statistics of the heat pump's lifetime heat and electricity
 counters into DATA_DIR/kermi_hourly_stats.csv (needs EM_HA_TOKEN); the daily heating COP is derived from it.
@@ -951,6 +953,37 @@ def heating_cop(stats: pd.DataFrame, heating: pd.Series, dhw: pd.Series) -> pd.S
     return out.rename("cop")
 
 
+# ── Queue history and weekly digest ──────────────────────────────────────────
+
+
+def queue_history(w: pd.DataFrame, daily: pd.DataFrame, breaks=()) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """All insight candidates over the walk's days and what the delivery queue would have shown."""
+    days = pd.date_range(w["end"].min(), w["end"].max(), freq="D")
+    ins = pd.concat(
+        [
+            collect_insights(w, daily, list(RECORD_COLS), breaks=breaks),
+            collect_spc(daily, days, list(SPC_COLS), breaks),
+            collect_calendar(daily, days, breaks),
+        ],
+        ignore_index=True,
+    )
+    return ins, simulate_queue(ins, days)
+
+
+def digest_lines(ins: pd.DataFrame, shown: pd.DataFrame, end: pd.Timestamp, days: int = 7) -> list[str]:
+    """Plain-text digest of the last *days* days to *end*: messages shown, alerts found, records still held."""
+    start = end - pd.Timedelta(days=days - 1)
+    sh = shown[shown["date"].between(start, end)]
+    win = ins[ins["found"].between(start, end)]
+    held = win[(win["kind"] == "record") & (win["found"] > end - pd.Timedelta(days=HOLD_DAYS["record"]))]
+    held = held[~held.set_index(["found", "col"]).index.isin(sh.set_index(["found", "col"]).index)]
+    lines = [f"Last {days} days to {end:%Y-%m-%d}: {len(sh)} messages on {sh['date'].nunique()} of {days} days."]
+    lines += [f"  {r.date:%Y-%m-%d}  {r.text}" for r in sh.itertuples()]
+    lines.append(f"Alerts found (unusual for the conditions): {int((win['kind'] == 'spc').sum())}")
+    lines.append(f"Records held back for the next days: {len(held)}")
+    return lines
+
+
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 
@@ -959,7 +992,7 @@ def _load(data_dir: Path, fetch_tail: bool, hdd_base: float) -> pd.DataFrame:
     from backtest import data as bd
 
     inputs = bd.load_inputs(data_dir)
-    weather = bd.load_weather(data_dir, fetch_tail=fetch_tail)
+    weather = bd.load_weather(data_dir, fetch_tail=fetch_tail, past_days=None)
 
     def opt(name: str) -> pd.DataFrame | None:
         return bd._csv(data_dir, name)[["timestamp", "kwh"]] if (data_dir / name).exists() else None
@@ -991,6 +1024,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--walk", action="store_true", help="replay every day and report how often insights occur")
     ap.add_argument("--fetch-tail", action="store_true", help="append recent Open-Meteo weather (network)")
     ap.add_argument("--fetch-ha-stats", action="store_true", help="read heat-pump statistics from HA (read-only)")
+    ap.add_argument("--digest", type=int, default=0, metavar="DAYS", help="print the last DAYS days the queue showed")
     ap.add_argument("--hdd-base", type=float, default=15.0)
     ap.add_argument("--min-effect", type=float, default=5.0, help="minimum |weather-adjusted delta| in %%")
     args = ap.parse_args(argv)
@@ -1039,6 +1073,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.walk:
         _print_walk(w, daily, cols, args.min_effect, breaks)
+    if args.digest:
+        ins, shown = queue_history(w, daily, breaks)
+        print("\nWeekly digest (what the energy-insights queue would have shown):")
+        print("\n".join(digest_lines(ins, shown, end, args.digest)))
     return 0
 
 
@@ -1067,16 +1105,8 @@ def _print_walk(w: pd.DataFrame, daily: pd.DataFrame, cols: list[str], min_effec
         cal = np.corrcoef(c["dT"], c["adj_delta_pct"])[0, 1] if len(c) >= 10 else float("nan")
         print(f"  {kind:<6}{col:<16} n {len(g):>4}  raw {raw:+.2f}  calibrated {cal:+.2f} (n {len(c)})")
 
+    ins, shown = queue_history(w, daily, breaks)
     days = pd.date_range(w["end"].min(), w["end"].max(), freq="D")
-    ins = pd.concat(
-        [
-            collect_insights(w, daily, list(RECORD_COLS), breaks=breaks),
-            collect_spc(daily, days, list(SPC_COLS), breaks),
-            collect_calendar(daily, days, breaks),
-        ],
-        ignore_index=True,
-    )
-    shown = simulate_queue(ins, days)
     print(f"\nDelivery queue over {len(days)} days: {len(ins)} insights found, {len(shown)} shown")
     print(f"  days with an insight shown {100 * len(shown) / len(days):.1f}%  (vision target ≥ 90%)")
     family = ins["kind"].where(ins["kind"] != "spc", "spc:" + ins["col"].str.split(":").str[-1])

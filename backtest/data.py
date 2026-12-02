@@ -110,14 +110,23 @@ def load_inputs(data_dir: Path = DATA_DIR) -> Inputs:
     return Inputs(energy=baseline.reset_index(drop=True), ev_df=ev_df)
 
 
-def load_weather(data_dir: Path = DATA_DIR, fetch_tail: bool = True) -> pd.DataFrame:
-    """Archive weather (cached pickle) + optionally the recent Open-Meteo measured tail (archive lags ~5 days)."""
+def tail_past_days(cache_end: pd.Timestamp, now: pd.Timestamp) -> int:
+    """Open-Meteo ``past_days`` that closes the gap since the weather cache ends (≥ 7, API limit 92)."""
+    return int(min(92, max(7, (now.normalize() - cache_end.normalize()).days + 2)))
+
+
+def load_weather(data_dir: Path = DATA_DIR, fetch_tail: bool = True, past_days: int | None = 7) -> pd.DataFrame:
+    """Archive weather (cached pickle) + optionally the recent Open-Meteo measured tail (archive lags ~5 days).
+
+    ``past_days=None`` sizes the tail to cover every day since the cache ends (weekly offline runs)."""
     w = pd.read_pickle(data_dir / WEATHER_CACHE)
     if fetch_tail:
         from energy_forecast import weather
 
         cfg = load_config(data_dir)
-        recent = weather.fetch_open_meteo(cfg["latitude"], cfg["longitude"], timezone=TZ, past_days=7)
+        if past_days is None:
+            past_days = tail_past_days(pd.to_datetime(w["timestamp"]).max(), pd.Timestamp.now(tz=TZ).tz_localize(None))
+        recent = weather.fetch_open_meteo(cfg["latitude"], cfg["longitude"], timezone=TZ, past_days=past_days)
         recent["timestamp"] = pd.to_datetime(recent["timestamp"]).dt.tz_localize(None)
         now = pd.Timestamp.now(tz=TZ).tz_localize(None)
         tail = recent[(recent["timestamp"] > w["timestamp"].max()) & (recent["timestamp"] <= now)]

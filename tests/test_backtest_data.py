@@ -41,3 +41,12 @@ def test_parity_with_backtest_regime_label():
     ref, got = brl.load_live_inputs(), load_inputs()
     pd.testing.assert_frame_equal(got.energy, ref["energy"])
     pd.testing.assert_frame_equal(got.ev_df, ref["ev_df"])
+
+
+def test_tail_past_days_closes_the_gap_since_the_weather_cache():
+    from backtest.data import tail_past_days
+
+    now = pd.Timestamp("2026-12-09 08:00")
+    assert tail_past_days(pd.Timestamp("2026-11-29 23:00"), now) == 12  # 10 missing days + margin
+    assert tail_past_days(pd.Timestamp("2026-12-08 23:00"), now) == 7  # never less than the old default
+    assert tail_past_days(pd.Timestamp("2026-01-01"), now) == 92  # Open-Meteo forecast API limit
