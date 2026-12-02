@@ -136,3 +136,40 @@ def test_collect_skips_non_shadow_status(tmp_path):
     assert ish.collect(tmp_path, D0).empty
     _write(tmp_path, D0 + pd.Timedelta(hours=6, minutes=30), _bands(status="live"))
     assert set(ish.collect(tmp_path, D0)["run_hour"]) == {6}
+
+
+def test_collect_single_evening_capture_is_only_the_18h_run(tmp_path):
+    _write(tmp_path, D0 + pd.Timedelta(hours=18, minutes=5), _bands())
+    rows = ish.collect(tmp_path, D0)
+    assert set(rows["run_hour"]) == {18}
+    assert len(rows) == 8 + 1
+
+
+def test_collect_ignores_captures_before_since(tmp_path):
+    _write(tmp_path, D0 - pd.Timedelta(days=5) + pd.Timedelta(hours=6, minutes=10), _bands())
+    _write(tmp_path, D0 - pd.Timedelta(days=1) + pd.Timedelta(hours=6, minutes=10), _bands())
+    assert ish.collect(tmp_path, D0).empty
+
+
+def test_max_week_above_ignores_thin_weeks():
+    # week 1: 3 blocks with one exceedance (thin); week 2: 20 blocks, none above
+    starts = [D0 + pd.Timedelta(hours=3 * i) for i in range(3)] + [
+        D0 + pd.Timedelta(days=7) + pd.Timedelta(hours=3 * i) for i in range(20)
+    ]
+    n = len(starts)
+    rows = pd.DataFrame(
+        {
+            "run_day": [s.normalize() for s in starts],
+            "run_hour": 6,
+            "block_start": starts,
+            "p50": 3.0,
+            "lo_s": 2.0,
+            "hi_s": 4.0,
+            "lo_c": 2.0,
+            "hi_c": [2.5] + [4.0] * (n - 1),  # first block: y=3 > 2.5
+        }
+    )
+    act = pd.concat([_actuals(D0, 9), _actuals(D0 + pd.Timedelta(days=7), 60)])
+    res = ish.score_shadow(rows, act)
+    assert res["above_c"] > 0 and res["max_week_above_c"] == 0.0
+    assert ish.verdict({**_res(), "max_week_above_c": res["max_week_above_c"]}) == "PASS"

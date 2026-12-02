@@ -9,6 +9,7 @@ capture at/after 06 h and the first at/after 18 h are the two runs; captures who
 
     INCONCLUSIVE  if n_days < 14
     PASS          if IS_c <= 0.9 * IS_s and above_c <= 0.15 and below_c <= 0.20 and max_week_above_c <= 0.25
+                  (max over ISO weeks with >= 20 scored blocks; 0.0 if none qualifies)
     FAIL          otherwise
 """
 
@@ -27,6 +28,7 @@ IS_RATIO = 0.9
 MAX_ABOVE = 0.15
 MAX_BELOW = 0.20
 MAX_WEEK_ABOVE = 0.25
+MIN_WEEK_BLOCKS = 20  # weeks with fewer scored blocks are too noisy for the weekly exceedance check
 IS_PENALTY = 10.0
 RUN_HOURS = (6, 18)
 OK_STATUS = ("shadow", "live")
@@ -39,18 +41,11 @@ def _capture_mod():
     return capture
 
 
-def _runs(sidecars: list[dict], now_of) -> list[tuple[pd.Timestamp, int, dict]]:
-    """First capture per (local day, run hour); *now_of* returns the capture's naive local now."""
-    picked: dict[tuple[pd.Timestamp, int], tuple[pd.Timestamp, dict]] = {}
-    for sc in sidecars:
-        now = now_of(sc)
-        if now is None:
-            continue
-        day = now.normalize()
-        for rh in RUN_HOURS:
-            if now.hour >= rh and (day, rh) not in picked:
-                picked[(day, rh)] = (now, sc)
-    return [(d, rh, sc) for (d, rh), (_, sc) in sorted(picked.items())]
+def _run_hour(now: pd.Timestamp) -> int | None:
+    """The run a capture belongs to: 06 for 06:00-17:59, 18 from 18:00; one capture never serves two runs."""
+    if now.hour >= RUN_HOURS[1]:
+        return RUN_HOURS[1]
+    return RUN_HOURS[0] if now.hour >= RUN_HOURS[0] else None
 
 
 def collect(root: Path, since: pd.Timestamp) -> pd.DataFrame:
@@ -60,47 +55,45 @@ def collect(root: Path, since: pd.Timestamp) -> pd.DataFrame:
     """
     capture = _capture_mod()
     since = pd.Timestamp(since)
-    sidecars = capture.list_captures(Path(root), "predict")
-    payloads: dict[str, dict] = {}
+    cutoff = since.tz_localize("UTC") - pd.Timedelta(days=1)  # sidecar ts is UTC; local day shifts by < 1 day
+    sidecars = []
+    for sc in capture.list_captures(Path(root), "predict"):
+        try:
+            ts = pd.Timestamp(sc["ts_utc"])
+            if (ts if ts.tzinfo else ts.tz_localize("UTC")) >= cutoff:
+                sidecars.append(sc)
+        except Exception:
+            continue
 
     def _load(sc):
-        if sc["capture_id"] not in payloads:
-            payloads[sc["capture_id"]] = capture.load_capture(Path(root), "predict", sc["capture_id"])[0]
-        return payloads[sc["capture_id"]]
-
-    def now_of(sc):
-        ts = sc.get("ts_utc")
-        if ts is None:
-            return None
+        """Slim view of a capture: now_local, bands and the hourly p50 series; None when unusable."""
         try:
-            now = pd.Timestamp(_load(sc)["now_local"])
+            payload = capture.load_capture(Path(root), "predict", sc["capture_id"])[0]
+            now = pd.Timestamp(payload["now_local"])
+            bands = payload.get("bands")
+            pub = payload["published_predictions"]
+            p = pd.Series(
+                pub["predicted_kwh"].to_numpy(float), index=pd.to_datetime(pub["timestamp"]).dt.floor("h").to_numpy()
+            )
         except Exception:
             return None
-        return now if now.normalize() >= since.normalize() else None
+        return dict(now=now, bands=bands, p=p)
 
-    rows: list[dict] = []
-    seen_runs: set[tuple[pd.Timestamp, int]] = set()
-    # first capture at/after each run hour among captures with usable bands
-    usable = []
+    picked: dict[tuple[pd.Timestamp, int], dict] = {}
     for sc in sidecars:
-        now = now_of(sc)
-        if now is None:
+        cap = _load(sc)
+        if cap is None or cap["now"].normalize() < since.normalize():
             continue
-        bands = _load(sc).get("bands")
+        bands = cap["bands"]
         if not bands or bands.get("status") not in OK_STATUS or not bands.get("shipped") or not bands.get("calibrated"):
             continue
-        usable.append(sc)
-    for run_day, run_hour, sc in _runs(usable, now_of):
-        if (run_day, run_hour) in seen_runs:
-            continue
-        seen_runs.add((run_day, run_hour))
-        payload = _load(sc)
-        now = pd.Timestamp(payload["now_local"])
-        pub = payload["published_predictions"]
-        p = pd.Series(
-            pub["predicted_kwh"].to_numpy(float), index=pd.to_datetime(pub["timestamp"]).dt.floor("h").to_numpy()
-        )
-        bands = payload["bands"]
+        rh = _run_hour(cap["now"])
+        key = (cap["now"].normalize(), rh)
+        if rh is not None and key not in picked:
+            picked[key] = cap
+    rows: list[dict] = []
+    for (run_day, run_hour), cap in sorted(picked.items()):
+        now, p, bands = cap["now"], cap["p"], cap["bands"]
         s, c = bands["shipped"], bands["calibrated"]
         tomorrow = run_day + pd.Timedelta(days=1)
         for day, tag, is_tomorrow in ((run_day, "today", False), (tomorrow, "tomorrow", True)):
@@ -152,6 +145,13 @@ def _pinball(q: float, y: pd.Series, f: pd.Series) -> float:
     return float(np.maximum(q * d, (q - 1) * d).mean())
 
 
+def _max_week(above: pd.Series, week: pd.Series) -> float:
+    """Highest weekly P90 exceedance over ISO weeks with at least MIN_WEEK_BLOCKS scored blocks (0.0 if none)."""
+    g = above.groupby(week)
+    rate = g.mean()[g.size() >= MIN_WEEK_BLOCKS]
+    return float(rate.max()) if len(rate) else 0.0
+
+
 def _side(y: pd.Series, lo: pd.Series, hi: pd.Series, week: pd.Series) -> dict:
     above = y > hi
     below = y < lo
@@ -165,7 +165,7 @@ def _side(y: pd.Series, lo: pd.Series, hi: pd.Series, week: pd.Series) -> dict:
         pin10=_pinball(0.1, y, lo),
         pin90=_pinball(0.9, y, hi),
         IS=float(score.mean()),
-        max_week_above=float(above.groupby(week).mean().max()),
+        max_week_above=_max_week(above, week),
     )
 
 
