@@ -587,7 +587,7 @@ class EnergyForecast(hass.Hass):
         # Weather-provider outage handling: last good forecast frame and when it was published (tz-aware)
         self._last_good_weather_df: Any = None
         self._last_good_weather_at: Any = None
-        self._weather_outage_warned = False
+        self._weather_outage_mode: str | None = None  # outage mode last logged; WARNING on each change
         self._cached_live_temp: Any = None
         self._cached_recent_actuals: Any = None
         self._cached_sub_sensors: Any = None
@@ -2037,8 +2037,9 @@ class EnergyForecast(hass.Hass):
             _now_aware.tz_localize(None),
         )
         if _weather_mode != "fresh":
-            _level = logging.INFO if getattr(self, "_weather_outage_warned", False) else logging.WARNING
-            self._weather_outage_warned = True
+            # WARNING when an outage starts and when it worsens (cached -> degraded), INFO while it stays the same.
+            _level = logging.INFO if getattr(self, "_weather_outage_mode", None) == _weather_mode else logging.WARNING
+            self._weather_outage_mode = _weather_mode
             if _weather_mode == "cached":
                 _LOGGER.log(
                     _level,
@@ -2540,7 +2541,7 @@ class EnergyForecast(hass.Hass):
         if _weather_mode == "fresh":  # only after a successful publish (an exception above leaves it unset)
             self._last_good_weather_df = _fetched_df
             self._last_good_weather_at = _now_aware
-            self._weather_outage_warned = False
+            self._weather_outage_mode = None
 
         try:
             ha_data.fetch_recent_energy_15m(

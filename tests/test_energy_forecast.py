@@ -6119,11 +6119,11 @@ class TestUpdateSensorsWeatherOutage:
 
         good = self._good_frame()
         stub = self._setup(tmp_path, monkeypatch, good)
-        stub._weather_outage_warned = True
+        stub._weather_outage_mode = "cached"
         EnergyForecast._update_sensors(stub)
         assert stub._last_good_weather_df["timestamp"].max() == good["timestamp"].max()
         assert stub._last_good_weather_at == self._now_aware(self.NOW)
-        assert stub._weather_outage_warned is False
+        assert stub._weather_outage_mode is None
         assert stub._pred_history, "fresh hours are recorded in the accuracy history"
 
     def test_publish_failure_does_not_mark_frame_good(self, tmp_path, monkeypatch):
@@ -6138,3 +6138,19 @@ class TestUpdateSensorsWeatherOutage:
         with pytest.raises(RuntimeError, match="publish failed"):
             EnergyForecast._update_sensors(stub)
         assert getattr(stub, "_last_good_weather_df", None) is None
+
+    def test_outage_warns_again_when_cache_expires(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather())
+        stub._last_good_weather_df = self._good_frame()
+        stub._last_good_weather_at = self._now_aware(self.NOW) - pd.Timedelta(hours=1)
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            EnergyForecast._update_sensors(stub)  # cached -> WARNING
+            stub._last_good_weather_at = self._now_aware(self.NOW) - pd.Timedelta(hours=25)
+            EnergyForecast._update_sensors(stub)  # degraded -> WARNING again (mode changed)
+            EnergyForecast._update_sensors(stub)  # degraded again -> INFO
+        levels = [r.levelno for r in caplog.records if "No usable weather forecast" in r.getMessage()]
+        assert levels == [logging.WARNING, logging.WARNING, logging.INFO]
