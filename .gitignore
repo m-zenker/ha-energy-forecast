@@ -39,3 +39,7 @@ memory/
 scripts/
 .worktrees/
 .superpowers/
+.hygiene-denylist
+
+# Local-only one-off scripts and their outputs; never tracked, may hold personal data (see scripts/README.md)
+scripts/local/

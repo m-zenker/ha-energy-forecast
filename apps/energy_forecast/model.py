@@ -62,6 +62,7 @@ from .const import (
     DEFICIT_STEADY_WINDOW_H,
     HEATING_BUFFER_SMOOTH_H,
     HOLDOUT_FRACTION,
+    KEEP_NAN_LAG_ROWS,
     MIN_CV_ROWS,
     MIN_TRAINING_ROWS,
     SENSOR_BLEND_HOURS,
@@ -201,6 +202,21 @@ def _try_import_lgbm() -> Any | None:
         return lgb
     except ImportError:
         return None
+
+
+_NAN_OK_MARKERS = ("lag_", "rolling_")
+
+
+def _training_dropna_subset(feature_cols: list[str], keep_nan_lags: bool) -> list[str]:
+    """Columns a training row must have non-NaN (#123 item 1).
+
+    Strict (default): every feature plus the target. With *keep_nan_lags*, lag/rolling columns may stay NaN
+    (LightGBM learns a direction for missing values): rows after an energy hole and the first 336 h of history
+    are kept. Also frees the weather ``temp_lag_*`` / ``temp_rolling_3d`` columns, as the 2026-12-02 simulation did.
+    """
+    if not keep_nan_lags:
+        return [*feature_cols, "gross_kwh"]
+    return [c for c in feature_cols if not any(m in c for m in _NAN_OK_MARKERS)] + ["gross_kwh"]
 
 
 def _try_import_sklearn_gbr() -> Any | None:
@@ -745,7 +761,7 @@ class EnergyForecastModel:
             if col in df.columns:
                 df[col] = df[col].fillna(0)
 
-        df = df.dropna(subset=feature_cols + ["gross_kwh"])
+        df = df.dropna(subset=_training_dropna_subset(feature_cols, KEEP_NAN_LAG_ROWS and lgb is not None))
         # gross_kwh == 0 is a real reading (e.g. solar fully covering household
         # load for that hour) and is kept as a training example, not treated as
         # a bad/corrupt row.
