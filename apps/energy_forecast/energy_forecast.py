@@ -47,6 +47,7 @@ from .const import (
     PRESENCE_STATE_HOME,
     REGIME_LOG_PATH,
     UNIT_TO_KWH,
+    WEATHER_CACHE_MAX_H,
     drop_dst_duplicates,
     resolve_feature_groups,
     resolve_timezone,
@@ -165,6 +166,35 @@ _SUB_SENSOR_SUFFIX_LABELS: dict[str, str] = {
     "runs_7d": "{name} starts in past 7d",
 }
 _SUB_SENSOR_RE = re.compile(r"^sub_(?P<slug>.+)_(?P<suffix>" + "|".join(_SUB_SENSOR_SUFFIX_LABELS) + r")$")
+
+
+def _select_forecast_frame(
+    new_df: pd.DataFrame,
+    last_df: pd.DataFrame | None,
+    last_at: pd.Timestamp | None,
+    now_aware: pd.Timestamp,
+    now_local: pd.Timestamp,
+) -> tuple[pd.DataFrame, str]:
+    """Pick the weather frame for this update: ``fresh``, ``cached`` (last good frame) or ``degraded``.
+
+    A frame must cover the current hour through the last hour of tomorrow. During a provider outage the
+    last good frame is reused while it is younger than WEATHER_CACHE_MAX_H (real hours: *now_aware* and
+    *last_at* are tz-aware) and still covers; otherwise the new (empty) frame goes on to median imputation.
+    """
+    import pandas as pd
+
+    start = now_local.floor("h")
+    end = now_local.normalize() + pd.Timedelta(days=1, hours=23)
+    if weather.forecast_covers(new_df, start, end):
+        return new_df, "fresh"
+    if (
+        last_df is not None
+        and last_at is not None
+        and now_aware - last_at < pd.Timedelta(hours=WEATHER_CACHE_MAX_H)
+        and weather.forecast_covers(last_df, start, end)
+    ):
+        return last_df, "cached"
+    return new_df, "degraded"
 
 
 def _humanize_sub_slug(slug: str) -> str:

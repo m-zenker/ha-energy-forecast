@@ -5974,3 +5974,57 @@ def test_accuracy_windows_daily_metrics_change_only_at_midnight():
             assert got["n_days"] == n, (w, h)
             assert got["daily_bias"] == pytest.approx(ref["daily_bias"]), (w, h)
         assert run(end)[w]["daily_bias"] != pytest.approx(ref["daily_bias"])  # rolls over at midnight
+
+
+# ── _select_forecast_frame (weather-outage handling, plan 2026-12-03-empty-weather-hold) ──
+
+
+def _wx(first: str, periods: int) -> pd.DataFrame:
+    ts = pd.date_range(first, periods=periods, freq="1h")
+    return pd.DataFrame({"timestamp": ts, "temp_c": 1.0})
+
+
+class TestSelectForecastFrame:
+    NOW_L = pd.Timestamp("2026-12-02 22:01")
+    NOW_A = NOW_L.tz_localize("Europe/Zurich")
+
+    def _sel(self, new, last, last_at, now_a=None):
+        from energy_forecast.energy_forecast import _select_forecast_frame
+
+        now_a = self.NOW_A if now_a is None else now_a
+        return _select_forecast_frame(new, last, last_at, now_a, now_a.tz_localize(None))
+
+    def test_select_fresh(self):
+        new = _wx("2026-11-29 22:00", 170)
+        frame, mode = self._sel(new, None, None)
+        assert mode == "fresh" and frame is new
+
+    def test_select_cached_within_24h(self):
+        last = _wx("2026-11-29 22:00", 170)
+        frame, mode = self._sel(pd.DataFrame(columns=["timestamp"]), last, self.NOW_A - pd.Timedelta(hours=23))
+        assert mode == "cached" and frame is last
+
+    def test_select_degraded_after_24h(self):
+        new = pd.DataFrame(columns=["timestamp"])
+        last = _wx("2026-11-29 22:00", 170)
+        frame, mode = self._sel(new, last, self.NOW_A - pd.Timedelta(hours=24))
+        assert mode == "degraded" and frame is new
+
+    def test_select_degraded_when_cache_too_short(self):
+        new = pd.DataFrame(columns=["timestamp"])
+        last = _wx("2026-11-29 22:00", 3 * 24 + 15)  # ends 2026-12-03 12:00
+        frame, mode = self._sel(new, last, self.NOW_A - pd.Timedelta(hours=1))
+        assert mode == "degraded" and frame is new
+
+    def test_select_degraded_without_cache(self):
+        new = pd.DataFrame(columns=["timestamp"])
+        frame, mode = self._sel(new, None, None)
+        assert mode == "degraded" and frame is new
+
+    def test_select_age_uses_real_hours_on_dst_day(self):
+        now_a = pd.Timestamp("2026-10-25 20:00").tz_localize("Europe/Zurich")
+        last = _wx("2026-10-22 20:00", 170)
+        last_at = pd.Timestamp("2026-10-24 21:00").tz_localize("Europe/Zurich")  # 23 h on the clock, 24 h real
+        new = pd.DataFrame(columns=["timestamp"])
+        assert self._sel(new, last, last_at, now_a)[1] == "degraded"
+        assert self._sel(new, last, last_at + pd.Timedelta(hours=1), now_a)[1] == "cached"
