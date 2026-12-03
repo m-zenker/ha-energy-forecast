@@ -5,3 +5,10 @@ repos:
       - id: ruff
         args: [--fix]
       - id: ruff-format
+  - repo: local
+    hooks:
+      - id: public-hygiene
+        name: public-hygiene (no credentials, private data or data files in this public repo)
+        language: python
+        entry: python scripts/check_public_hygiene.py
+        pass_filenames: true

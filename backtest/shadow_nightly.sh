@@ -19,7 +19,7 @@ export PYTHONPATH=apps:. PYTHONDONTWRITEBYTECODE=1
   echo "== $(date -Is) shadow run"
   # smb is only in the test env; the arms need the env that matches the HA host
   if [ -n "${SHADOW_PULL:-}" ]; then timeout 600 "$SHADOW_PULL"
-  else timeout 600 "$ENVS/ha-energy-forecast/bin/python" "$DATA/../scripts/pull_captures.py"; fi
+  else timeout 600 "$ENVS/ha-energy-forecast/bin/python" -I "$CODE/scripts/pull_ha_data.py" --only captures --data-dir "$DATA"; fi
   pull=$?
   [ $pull -eq 0 ] || echo "pull failed (exit $pull); continuing with local captures"
   if [ -n "${SHADOW_RUN:-}" ]; then "$SHADOW_RUN" run "$DATA/captures" --out "$OUT" --pull-exit $pull

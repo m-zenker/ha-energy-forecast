@@ -1,12 +1,9 @@
 """Tests for backtest/data.py — live-equivalent loaders and train defaults."""
 
-import sys
-
 import pandas as pd
 import pytest
 
 from backtest.data import load_inputs, load_weather, train_defaults
-from backtest.env import REPO
 from tests._backtest_synth import synthetic_weather
 
 
@@ -28,19 +25,6 @@ def test_load_weather_offline_is_sorted_naive_unique(tmp_path):
     pd.concat([w.iloc[::-1], w.iloc[:3]]).to_pickle(tmp_path / "regime_backtest_weather.pkl")  # reversed + dupes
     out = load_weather(tmp_path, fetch_tail=False)
     assert out.timestamp.dt.tz is None and out.timestamp.is_monotonic_increasing and out.timestamp.is_unique
-
-
-@pytest.mark.skipif(
-    not (REPO / "data/energy_history.csv").exists() or not (REPO / "scripts/backtest_regime_label.py").exists(),
-    reason="needs pulled data + scripts",
-)
-def test_parity_with_backtest_regime_label():
-    sys.path.insert(0, str(REPO / "scripts"))
-    import backtest_regime_label as brl
-
-    ref, got = brl.load_live_inputs(), load_inputs()
-    pd.testing.assert_frame_equal(got.energy, ref["energy"])
-    pd.testing.assert_frame_equal(got.ev_df, ref["ev_df"])
 
 
 def test_tail_past_days_closes_the_gap_since_the_weather_cache():

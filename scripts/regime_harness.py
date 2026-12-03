@@ -22,6 +22,15 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 import yaml
 
+SCRIPT_META = {
+    "lifecycle": "dev",
+    "purpose": "live-equivalent training harness imported by backtest_regime.py and its tests",
+    "reads": "data dir given by the caller",
+    "writes": "scratch dir given by the caller",
+    "creds": [],
+    "live_writes": False,
+}
+
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "apps"))
 if "hassapi" not in sys.modules:  # AppDaemon is only present inside HA; the app only needs a base class
