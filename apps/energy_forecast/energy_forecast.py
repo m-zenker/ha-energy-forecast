@@ -584,6 +584,10 @@ class EnergyForecast(hass.Hass):
 
         # Stage 4: cached inputs for scenario/what-if API
         self._cached_forecast_df: Any = None
+        # Weather-provider outage handling: last good forecast frame and when it was published (tz-aware)
+        self._last_good_weather_df: Any = None
+        self._last_good_weather_at: Any = None
+        self._weather_outage_warned = False
         self._cached_live_temp: Any = None
         self._cached_recent_actuals: Any = None
         self._cached_sub_sensors: Any = None
@@ -2020,6 +2024,37 @@ class EnergyForecast(hass.Hass):
         _weather_source = forecast_df.attrs.get("weather_source")
         forecast_df = drop_dst_duplicates(_strip_tz(forecast_df, self._timezone))
 
+        # ── Weather-provider outage: reuse the last good frame, else median imputation ──
+        # (plan 2026-12-03-empty-weather-hold). getattr defaults keep plain test stubs working.
+        _now_aware = pd.Timestamp.now(tz=self._timezone)
+        _fetched_df = forecast_df
+        _last_at = getattr(self, "_last_good_weather_at", None)
+        forecast_df, _weather_mode = _select_forecast_frame(
+            forecast_df,
+            getattr(self, "_last_good_weather_df", None),
+            _last_at,
+            _now_aware,
+            _now_aware.tz_localize(None),
+        )
+        if _weather_mode != "fresh":
+            _level = logging.INFO if getattr(self, "_weather_outage_warned", False) else logging.WARNING
+            self._weather_outage_warned = True
+            if _weather_mode == "cached":
+                _LOGGER.log(
+                    _level,
+                    "No usable weather forecast (source %s) — reusing the frame fetched at %s",
+                    _weather_source,
+                    _last_at,
+                )
+                _weather_source = "cached"
+            else:
+                _LOGGER.log(
+                    _level,
+                    "No usable weather forecast (source %s) and no recent frame to reuse — weather imputed from "
+                    "training medians; this hour is kept out of the accuracy history",
+                    _weather_source,
+                )
+
         # ── Fetch recent actuals ──────────────────────────────────────────────
         # Uses the lightweight fetch (last 2 days only) to stay well within
         # AppDaemon's 10s callback limit. Full 30-day resync happens in _retrain().
@@ -2304,14 +2339,16 @@ class EnergyForecast(hass.Hass):
                 intervals = _safe_shift_intervals(intervals, _override_delta)
 
         # ── Store predictions for adaptive retrain tracking ───────────────────
-        _old_pred_keys = set(self._pred_history)
-        self._pred_history = _accumulate_pred_history(self._pred_history, predictions, now_ts)
-        try:
-            self._band_history = _accumulate_band_history(
-                self._band_history, intervals, set(self._pred_history) - _old_pred_keys, now_ts
-            )
-        except Exception as exc:  # band history must never break a forecast update
-            _LOGGER.warning("Band history accumulation failed: %s", exc)
+        # Median-weather hours (degraded) stay out: they would inflate live MAE and could trigger an adaptive retrain.
+        if _weather_mode != "degraded":
+            _old_pred_keys = set(self._pred_history)
+            self._pred_history = _accumulate_pred_history(self._pred_history, predictions, now_ts)
+            try:
+                self._band_history = _accumulate_band_history(
+                    self._band_history, intervals, set(self._pred_history) - _old_pred_keys, now_ts
+                )
+            except Exception as exc:  # band history must never break a forecast update
+                _LOGGER.warning("Band history accumulation failed: %s", exc)
 
         # ── Populate rolling actuals history for mae_7d / mae_30d sensors (#41, #117) ─
         # keep-last semantics: fresher actuals overwrite older ones for the same hour.
@@ -2500,6 +2537,10 @@ class EnergyForecast(hass.Hass):
         aggregated["anomaly_std"] = anomaly_std
         aggregated["anomaly_n"] = anomaly_n
         self._publish(aggregated)
+        if _weather_mode == "fresh":  # only after a successful publish (an exception above leaves it unset)
+            self._last_good_weather_df = _fetched_df
+            self._last_good_weather_at = _now_aware
+            self._weather_outage_warned = False
 
         try:
             ha_data.fetch_recent_energy_15m(
