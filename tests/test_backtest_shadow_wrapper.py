@@ -72,3 +72,10 @@ def test_credentials_are_not_logged(tmp_path, monkeypatch):
     monkeypatch.setenv("EM_SMB_PASSWORD", "s3cret-value")
     _, _, data = _call(tmp_path)
     assert "s3cret-value" not in next((data / "backtest/shadow/log").glob("*.log")).read_text()
+
+
+def test_shadow_wrapper_passes_data_dir():
+    """The container runs the train worktree's copy; the pull must write where the runner reads ($DATA)."""
+    text = SCRIPT.read_text()
+    assert '"$CODE/scripts/pull_ha_data.py" --only captures --data-dir "$DATA"' in text
+    assert "pull_captures.py" not in text

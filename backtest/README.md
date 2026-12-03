@@ -45,7 +45,7 @@ rather than silently doing nothing.
 
 ## Replaying live captures
 
-With `capture_inputs: true` on the live app (see the main README), pull `captures/` (the local `scripts/pull_ha_data.py` copies it to `data/captures/`), then:
+With `capture_inputs: true` on the live app (see the main README), pull `captures/` (`scripts/pull_ha_data.py --only captures` copies it to the main checkout's `data/captures/`, also from a worktree), then:
 
 ```bash
 /home/jovyan/my_envs/ha-energy-forecast/bin/python -m backtest.capture_replay data/captures
