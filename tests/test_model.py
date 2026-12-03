@@ -7559,7 +7559,7 @@ class TestKeepNanLagRows:
     HOLE = range(400, 406)  # 6 h energy hole -> NaN lags for the rows that look back into it
 
     @classmethod
-    def _train(cls, tmp_path, monkeypatch, caplog, nan_temp_at: pd.Timestamp | None = None):
+    def _train(cls, tmp_path, monkeypatch, caplog):
         """Train the fixture model with a frozen clock; return (model, forecast_df, recent_actuals, rows)."""
         import logging
         import re
@@ -7581,8 +7581,6 @@ class TestKeepNanLagRows:
                 "direct_radiation_wm2": [100.0] * n,
             }
         )
-        if nan_temp_at is not None:
-            weather.loc[weather["timestamp"] == nan_temp_at, "temp_c"] = np.nan
         m = EnergyForecastModel(tmp_path, timezone="Europe/Zurich")
         caplog.clear()
         with caplog.at_level(logging.INFO, logger="energy_forecast"):
@@ -7614,3 +7612,56 @@ class TestKeepNanLagRows:
         golden = json.loads(self.GOLDEN_PATH.read_text())
         assert rows == golden["rows"]
         np.testing.assert_allclose(p50, golden["p50"], rtol=0, atol=1e-9)
+
+    def test_dropna_subset_off_is_unchanged(self):
+        from energy_forecast.model import _training_dropna_subset
+
+        cols = ["temp_c", "lag_1h", "rolling_std_24h"]
+        assert _training_dropna_subset(cols, False) == ["temp_c", "lag_1h", "rolling_std_24h", "gross_kwh"]
+
+    def test_dropna_subset_on_excludes_lag_and_rolling(self):
+        from energy_forecast.model import _training_dropna_subset
+
+        cols = ["temp_c", "lag_1h", "rolling_std_24h", "temp_lag_24h", "temp_rolling_3d", "sub_x_lag_24h"]
+        assert _training_dropna_subset(cols, True) == ["temp_c", "gross_kwh"]
+
+    def test_flag_on_keeps_hole_rows(self, tmp_path, monkeypatch, caplog):
+        import json
+
+        import energy_forecast.model as mm
+
+        monkeypatch.setattr(mm, "KEEP_NAN_LAG_ROWS", True)
+        m, forecast, recent, rows = self._train(tmp_path, monkeypatch, caplog)
+        assert rows > json.loads(self.GOLDEN_PATH.read_text())["rows"]
+        assert not any(np.isnan(v) for v in m._feature_medians.values())
+        p50 = m.predict(forecast, live_temp=10.0, recent_actuals=recent)["predicted_kwh"].to_numpy()
+        assert np.isfinite(p50).all()
+        iv = m.predict_intervals(forecast, live_temp=10.0, recent_actuals=recent)
+        assert np.isfinite(iv.select_dtypes("number").to_numpy()).all()
+
+    def test_flag_on_still_drops_non_lag_nan(self, tmp_path, monkeypatch, caplog):
+        import energy_forecast.model as mm
+
+        monkeypatch.setattr(mm, "KEEP_NAN_LAG_ROWS", True)
+        *_, rows = self._train(tmp_path / "a", monkeypatch, caplog)
+        orig = mm._engineer_features
+
+        def nan_temp(*args, **kwargs):  # weather NaN is filled upstream; inject after feature engineering
+            out = orig(*args, **kwargs)
+            out.loc[out["timestamp"] == pd.Timestamp("2024-01-20 12:00"), "temp_c"] = np.nan
+            return out
+
+        monkeypatch.setattr(mm, "_engineer_features", nan_temp)
+        *_, rows_nan = self._train(tmp_path / "b", monkeypatch, caplog)
+        assert rows_nan == rows - 1
+
+    def test_flag_on_gbr_fallback_trains(self, tmp_path, monkeypatch, caplog):
+        import json
+
+        import energy_forecast.model as mm
+
+        monkeypatch.setattr(mm, "KEEP_NAN_LAG_ROWS", True)
+        monkeypatch.setattr(mm, "_try_import_lgbm", lambda: None)
+        m, *_, rows = self._train(tmp_path, monkeypatch, caplog)
+        assert m.engine == "sklearn GBR"
+        assert rows == json.loads(self.GOLDEN_PATH.read_text())["rows"]
