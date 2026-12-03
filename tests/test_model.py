@@ -7546,3 +7546,71 @@ class TestDropFeatures:
         _, forecast = _make_trained_model(tmp_path / "other")
         m.predict(forecast, live_temp=None)
         assert m._latest_thermal_pressure_net == pytest.approx(1.23)
+
+
+# ── #123 item 1: KEEP_NAN_LAG_ROWS ────────────────────────────────────────────
+
+
+class TestKeepNanLagRows:
+    """Training rows whose only NaN are lag/rolling features (plan 2026-12-02-123-keep-nan-lag-rows)."""
+
+    GOLDEN_PATH = Path(__file__).parent / "fixtures" / "keeplag_golden.json"
+    NOW = pd.Timestamp("2024-01-26 00:00")
+    HOLE = range(400, 406)  # 6 h energy hole -> NaN lags for the rows that look back into it
+
+    @classmethod
+    def _train(cls, tmp_path, monkeypatch, caplog, nan_temp_at: pd.Timestamp | None = None):
+        """Train the fixture model with a frozen clock; return (model, forecast_df, recent_actuals, rows)."""
+        import logging
+        import re
+
+        monkeypatch.setattr(pd.Timestamp, "now", staticmethod(lambda tz=None: pd.Timestamp(cls.NOW, tz=tz)))
+        rng = np.random.default_rng(0)
+        n = 600
+        ts = pd.date_range("2024-01-01", periods=n, freq="1h")
+        energy = pd.DataFrame({"timestamp": ts, "gross_kwh": rng.uniform(0.5, 5.0, size=n)})
+        energy = energy.drop(index=cls.HOLE).reset_index(drop=True)
+        weather = pd.DataFrame(
+            {
+                "timestamp": ts,
+                "temp_c": rng.uniform(-5, 25, size=n),
+                "precipitation_mm": [0.0] * n,
+                "sunshine_min": [30.0] * n,
+                "wind_kmh": [10.0] * n,
+                "cloud_cover_pct": [50.0] * n,
+                "direct_radiation_wm2": [100.0] * n,
+            }
+        )
+        if nan_temp_at is not None:
+            weather.loc[weather["timestamp"] == nan_temp_at, "temp_c"] = np.nan
+        m = EnergyForecastModel(tmp_path, timezone="Europe/Zurich")
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            m.train(energy, weather, outdoor_df=None, weight_halflife_days=0)
+        msgs = [r.getMessage() for r in caplog.records if "Model trained" in r.getMessage()]
+        rows = int(re.search(r"rows=(\d+)", msgs[-1]).group(1))
+        future_ts = pd.date_range(cls.NOW, periods=48, freq="1h")
+        forecast = pd.DataFrame(
+            {
+                "timestamp": future_ts,
+                "temp_c": [10.0] * 48,
+                "precipitation_mm": [0.0] * 48,
+                "sunshine_min": [30.0] * 48,
+                "wind_kmh": [10.0] * 48,
+                "cloud_cover_pct": [50.0] * 48,
+                "direct_radiation_wm2": [100.0] * 48,
+            }
+        )
+        return m, forecast, energy.tail(168), rows
+
+    def test_flag_off_matches_golden(self, tmp_path, monkeypatch, caplog):
+        import json
+
+        m, forecast, recent, rows = self._train(tmp_path, monkeypatch, caplog)
+        p50 = m.predict(forecast, live_temp=10.0, recent_actuals=recent)["predicted_kwh"].to_numpy()
+        if os.environ.get("REGEN_KEEPLAG_GOLDEN") == "1":
+            self.GOLDEN_PATH.write_text(json.dumps({"rows": rows, "p50": p50.tolist()}, indent=1) + "\n")
+            pytest.skip("regenerated keeplag golden fixture")
+        golden = json.loads(self.GOLDEN_PATH.read_text())
+        assert rows == golden["rows"]
+        np.testing.assert_allclose(p50, golden["p50"], rtol=0, atol=1e-9)
