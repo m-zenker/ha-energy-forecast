@@ -57,6 +57,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `scripts/check_public_hygiene.py` — the credential-default rule now also catches credential defaults in JSON-escaped form (inside notebooks), which it missed before; such a default had stayed in `notebooks/forecast_performance.ipynb` (removed by the 2026-12-03 history rewrite).
 - `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/weather.py` — weather-provider outages. When neither SRG nor Open-Meteo returns a forecast that reaches the end of tomorrow, the hourly update now reuses the last good weather forecast (for up to 24 h, as long as it still covers tomorrow) and logs one WARNING per outage. Before, it predicted with weather filled in from training medians: during the 2026-12-02 network outage that gave 9.5 kWh for the next day instead of about 34. Without a usable earlier frame (for example right after a restart) the median path runs as before, but those hours are no longer recorded in the accuracy history, so they cannot inflate the MAE sensors or trigger an adaptive retrain. No new config keys or sensors.
 
 ---

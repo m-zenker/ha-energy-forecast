@@ -25,6 +25,7 @@ _spec.loader.exec_module(hyg)
         ("credential_default", "pw = os.environ.get('EM_SMB_PASSWORD', 'x')"),
         ("credential_default", 'SMB_USER = os.getenv("SMB_USER", "someone")'),
         ("credential_default", 'key = os.getenv("SRG_API_KEY", "abc")'),
+        ("credential_default", '"SMB_USER = os.getenv(\\"SMB_USER\\", \\"someone\\")\\n",'),  # notebook JSON
         ("token", "TOKEN = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9abc'"),
         ("private_ip", "host: 192.168.4.17"),
         ("private_ip", "url = 'http://10.0.0.5:8123'"),
