@@ -173,6 +173,27 @@ def register(data_dir: Path = DATA_DIR) -> None:
             "weekly_gapfix": wf.WfArm("weekly_gapfix", every_days=7, live_frame=True),
         }
     )
+    wf.ARMS.update({a.name: a for a in cadence_arms()})
+
+
+CADENCES = (2, 3, 4, 7)
+
+
+def cadence_arms() -> list[wf.WfArm]:
+    """``cad{N}p{K}``: retrain every N days, first periodic retrain K days after the initial one (K < N)."""
+    return [wf.WfArm(f"cad{n}p{k}", every_days=n) for n in CADENCES for k in range(n)]
+
+
+def phased_retrain_days(phase: int):
+    """``walkforward.retrain_days`` with a phase: the initial retrain (day before *start*), then every N days from
+    day ``start - 1 + phase``."""
+
+    def _days(start: pd.Timestamp, end: pd.Timestamp, every_days: int) -> list[pd.Timestamp]:
+        first = pd.Timestamp(start).normalize() - pd.Timedelta(days=1)
+        days = pd.date_range(first, pd.Timestamp(end).normalize(), freq="D")
+        return [d for i, d in enumerate(days) if i == 0 or (i >= phase and (i - phase) % every_days == 0)]
+
+    return _days
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -184,6 +205,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arms != ["weekly_gapfix"]:
             raise SystemExit("weekly_gapfix patches _engineer_features process-wide: run it alone")
         install_time_based_lookbacks()
+    cad = [a for a in argv if a.startswith("cad") and "p" in a]
+    if cad:
+        if len(cad) != 1:
+            raise SystemExit("cadence arms patch walkforward.retrain_days process-wide: run one per process")
+        wf.retrain_days = phased_retrain_days(int(cad[0].split("p")[1]))
     rc = wf.main(argv)
     if DROP_LOG:
         before, after = zip(*DROP_LOG, strict=True)
