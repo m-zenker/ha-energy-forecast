@@ -39,3 +39,4 @@ memory/
 scripts/
 .worktrees/
 .superpowers/
+.hygiene-denylist
