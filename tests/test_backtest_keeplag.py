@@ -6,7 +6,7 @@ import pandas as pd
 
 from backtest.capture_frame import CaptureFrame
 from backtest.experiments.hygiene_131_123 import relaxed_dropna
-from backtest.walkforward import ARMS, WfArm, run_arm
+from backtest.walkforward import ARMS, WfArm, run_arm, single_thread_lgbm
 from tests.test_backtest_capture_frame import _payload
 
 DAY = pd.Timestamp("2026-03-02")
@@ -24,9 +24,10 @@ def test_keeplag_arm_matches_simulated_rule(tmp_path):
     frame = _frame_with_hole()
     for d in ("live", "sim", "base"):
         (tmp_path / d).mkdir()
-    live = run_arm(ARMS["keeplag"], frame, DAY, DAY, tmp_path / "live")
-    sim = run_arm(WfArm("keeplag", patch=lambda: relaxed_dropna("lag")), frame, DAY, DAY, tmp_path / "sim")
-    base = run_arm(ARMS["base"], frame, DAY, DAY, tmp_path / "base")
+    with single_thread_lgbm(1):  # as walkforward.main: multi-threaded LightGBM is not bit-reproducible
+        live = run_arm(ARMS["keeplag"], frame, DAY, DAY, tmp_path / "live")
+        sim = run_arm(WfArm("keeplag", patch=lambda: relaxed_dropna("lag")), frame, DAY, DAY, tmp_path / "sim")
+        base = run_arm(ARMS["base"], frame, DAY, DAY, tmp_path / "base")
     np.testing.assert_array_equal(live["p50"].to_numpy(), sim["p50"].to_numpy())
     assert not np.allclose(live["p50"].to_numpy(), base["p50"].to_numpy())
 
