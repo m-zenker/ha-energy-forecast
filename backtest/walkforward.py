@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pandas as pd
 
@@ -33,6 +34,7 @@ from .arms import feature_drop
 from .capture_frame import SERVE_PAST, CaptureFrame, predict, train
 
 # isort: split
+from energy_forecast import model as ef_model
 from energy_forecast.const import FEATURE_GROUPS  # needs the env import above (apps/ on sys.path)
 
 ORIGIN_HOURS = (18, 24, 30, 36)  # hours after the retrain day's midnight
@@ -65,8 +67,17 @@ ARMS: dict[str, WfArm] = {
         WfArm("rescale", energy_transform=lambda kw: regime_arms.rescale_target(kw, pd.Timestamp("2026-10-01"))[0]),
         WfArm("weekly", every_days=7),
         WfArm("weekly_gap", every_days=7, live_frame=True),
+        # #123 item 1 through the live constant (C-2026-12-02-HEF-3); s1 = the EM rule's seed noise arm
+        WfArm("keeplag", patch=lambda: _keeplag_on()),
+        WfArm("s1", patch=lambda: env.lgbm_seed(1)),
+        WfArm("keeplag_s1", patch=lambda: _compose(_keeplag_on, lambda: env.lgbm_seed(1))()),
     )
 }
+
+
+def _keeplag_on() -> contextlib.AbstractContextManager:
+    """KEEP_NAN_LAG_ROWS on, patched where train() reads it (the name bound in energy_forecast.model)."""
+    return mock.patch.object(ef_model, "KEEP_NAN_LAG_ROWS", True)
 
 
 @contextlib.contextmanager
