@@ -30,6 +30,11 @@ from statistics import NormalDist
 import numpy as np
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scripts/ helpers; works under `python -I`
+import _share  # noqa: E402
+
+DEFAULT_DATA = _share.default_data_dir()  # the main checkout's data/, also from a worktree
+
 SCRIPT_META = {
     "lifecycle": "score",
     "purpose": "energy-insights shadow: weather-adjusted consumption signature and weekly digest",
@@ -1039,7 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-effect", type=float, default=5.0, help="minimum |weather-adjusted delta| in %%")
     args = ap.parse_args(argv)
 
-    data_dir = args.data_dir or Path(__file__).resolve().parents[1] / "data"
+    data_dir = args.data_dir or DEFAULT_DATA
     if args.fetch_ha_stats:
         print(f"HA statistics written to {fetch_kermi_stats(data_dir)}")
     daily = _load(data_dir, args.fetch_tail, args.hdd_base)

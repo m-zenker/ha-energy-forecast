@@ -208,3 +208,44 @@ def test_missing_credentials_exit_2(pull, tmp_path, monkeypatch, capsys):
 def test_connection_failure_exit_3(pull, tmp_path):
     pull.smb_cls.side_effect = OSError("unreachable")
     assert pull.main(["--data-dir", str(tmp_path)]) == 3
+
+
+def test_capture_with_partial_ref_refetched(pull, tmp_path):
+    fake = SizedFakeSMBConnection()
+    base = f"{FR}/captures/retrain"
+    fake.files[f"{base}/c1.pkl.gz"] = b"pkl"
+    fake.files[f"{base}/c1.ref/a.pkl"] = b"aaa"
+    fake.files[f"{base}/c1.ref/b.pkl"] = b"bbbb"
+    fake.files[f"{base}/c1.json"] = b"{}"
+    _capture(fake, "predict", "p1")
+    local = tmp_path / "captures/retrain"
+    (local / "c1.ref").mkdir(parents=True)
+    (local / "c1.ref/a.pkl").write_bytes(b"aaa")  # b.pkl missing: copy was interrupted
+    (local / "c1.json").write_bytes(b"{}")
+    (local / "c1.pkl.gz").write_bytes(b"pkl")
+    assert pull.run(fake, tmp_path, "captures") == 0
+    assert (local / "c1.ref/b.pkl").read_bytes() == b"bbbb"
+
+
+def test_capture_with_empty_pre_not_refetched(pull, tmp_path):
+    fake = SizedFakeSMBConnection()
+    _capture(fake, "retrain", "c1")
+    fake.empty_dirs.add(f"{FR}/captures/retrain/c1.pre")  # fresh install: .pre exists but is empty
+    _capture(fake, "predict", "p1")
+    assert pull.run(fake, tmp_path, "captures") == 0
+    fake.retrieved.clear()
+    assert pull.run(fake, tmp_path, "captures") == 0
+    assert not [p for p in fake.retrieved if p.endswith(".pkl.gz")]
+
+
+def test_corrupt_pred_history_keeps_local(pull, tmp_path, capsys):
+    good = json.dumps(_ph({"2026-11-01T00:00:00": 2.0}, {}, {})).encode()
+    (tmp_path / "pred_history.json").write_bytes(good)
+    fake = SizedFakeSMBConnection()
+    fake.files[f"{FR}/pred_history.json"] = b'{"pred": {"2026-11'
+    fake.files[f"{FR}/regime_log.jsonl"] = b"{}\n"
+    assert pull.run(fake, tmp_path, "fixed") == 0
+    assert (tmp_path / "pred_history.json").read_bytes() == good
+    assert list(tmp_path.glob("pred_history.json.remote-*"))
+    assert "WARNING: remote pred_history.json" in capsys.readouterr().out
+    assert (tmp_path / "regime_log.jsonl").exists()

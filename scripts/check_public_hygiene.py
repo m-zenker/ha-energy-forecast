@@ -12,6 +12,7 @@ read when present, so CI runs the generic rules only.
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -36,7 +37,8 @@ RULES: dict[str, re.Pattern] = {
 FORBIDDEN_PATH = re.compile(
     r"^data/"
     r"|^apps/apps\.yaml$"
-    r"|^(?:scripts|backtest)/.*\.(?:gz|csv|json|jsonl|txt|db|sqlite|parquet|log)$"
+    r"|^scripts/local/"
+    r"|^(?:scripts|backtest)/(?!.*\.(?:py|sh|md)$).+"
     r"|^(?!tests/fixtures/).*\.pkl(?:\.gz)?$"
 )
 # These files must spell out the patterns they test.
@@ -44,12 +46,30 @@ EXEMPT_CONTENT = {"scripts/check_public_hygiene.py", "tests/test_public_hygiene.
 DENYLIST = ".hygiene-denylist"
 
 
+def _main_worktree(root: Path) -> Path | None:
+    try:
+        common = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return Path(common).parent
+
+
 def load_denylist(root: Path) -> list[str]:
-    path = Path(root) / DENYLIST
-    if not path.is_file():
-        return []
-    lines = (line.strip() for line in path.read_text().splitlines())
-    return [line for line in lines if line and not line.startswith("#")]
+    """Literals from `<root>/.hygiene-denylist` and from the main checkout's copy: the file is gitignored, so a new
+    worktree has none of its own."""
+    out: list[str] = []
+    for base in dict.fromkeys(p for p in (Path(root), _main_worktree(Path(root))) if p is not None):
+        path = base / DENYLIST
+        if path.is_file():
+            lines = (line.strip() for line in path.read_text().splitlines())
+            out += [line for line in lines if line and not line.startswith("#") and line not in out]
+    return out
 
 
 def check_file(path: str, text: str, denylist: list[str]) -> list[str]:

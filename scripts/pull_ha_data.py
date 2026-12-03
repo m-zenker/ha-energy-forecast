@@ -121,11 +121,18 @@ def pull_fixed(conn, data: Path, warnings: list[str]) -> None:
         elif name == "regime_log.jsonl":
             reason = f"{len(blob)} bytes < local {len(old)}" if len(blob) < len(old) else None
             _store_checked(name, local, blob, reason, warnings)
+        elif name == "pred_history.json":
+            try:
+                live = json.loads(blob)
+            except ValueError as exc:
+                _store_checked(name, local, blob, f"not valid JSON: {exc}", warnings)
+                continue
+            _share.write_atomic(local, blob)
+            print(f"  downloaded {name} ({len(blob):,} bytes)")
+            _archive_pred(data, live)
         else:
             _share.write_atomic(local, blob)
             print(f"  downloaded {name} ({len(blob):,} bytes)")
-            if name == "pred_history.json":
-                _archive_pred(data, json.loads(blob))
 
 
 def _archive_pred(data: Path, live: dict) -> None:
@@ -165,6 +172,20 @@ def pull_models(conn, data: Path) -> None:
         print(f"  downloaded models/{name} ({len(blob):,} bytes)")
 
 
+def _capture_complete(local: Path, cid: str, listing: dict[str, list[tuple[str, int]]]) -> bool:
+    """Complete = sidecar and payload present, and every remote file of the .ref/.pre folders present locally with
+    the remote size. A copy interrupted mid-folder, or taken while HA was still filling the folder, is fetched
+    again."""
+    if not (local / f"{cid}.json").exists() or not (local / f"{cid}.pkl.gz").exists():
+        return False
+    for d, files in listing.items():
+        if not (local / d).is_dir():
+            return False
+        if any(not (local / d / f).is_file() or (local / d / f).stat().st_size != size for f, size in files):
+            return False
+    return True
+
+
 def pull_captures(conn, data: Path) -> bool:
     """Incrementally copy live input captures. False when a folder cannot be listed or a capture was skipped."""
     ok = True
@@ -183,15 +204,19 @@ def pull_captures(conn, data: Path) -> bool:
             cid = sidecar[: -len(".json")]
             # .ref = post-retrain reference, .pre = pre-train model snapshot (since alpha-38)
             subdirs = [f"{cid}{ext}" for ext in (".ref", ".pre") if f"{cid}{ext}" in names]
-            if (local / sidecar).exists() and all((local / d).exists() for d in subdirs):
+            listing = {
+                d: [(f, size) for f, size, is_dir in _share.list_entries(conn, f"{remote}/{d}") or [] if not is_dir]
+                for d in subdirs
+            }
+            if _capture_complete(local, cid, listing):
                 continue
             try:
                 _share.write_atomic(local / f"{cid}.pkl.gz", _share.retrieve(conn, f"{remote}/{cid}.pkl.gz"))
-                for d in subdirs:
-                    for f, _s, is_dir in _share.list_entries(conn, f"{remote}/{d}") or []:
-                        if not is_dir:
-                            _share.write_atomic(local / d / f, _share.retrieve(conn, f"{remote}/{d}/{f}"))
-                _share.write_atomic(local / sidecar, _share.retrieve(conn, f"{remote}/{sidecar}"))  # last: complete
+                for d, files in listing.items():
+                    (local / d).mkdir(parents=True, exist_ok=True)  # also when empty, so it counts as complete
+                    for f, _size in files:
+                        _share.write_atomic(local / d / f, _share.retrieve(conn, f"{remote}/{d}/{f}"))
+                _share.write_atomic(local / f"{cid}.json", _share.retrieve(conn, f"{remote}/{cid}.json"))  # last
                 new += 1
             except Exception as exc:  # noqa: BLE001 - one broken capture must not stop the rest
                 print(f"  SKIP captures/{kind}/{cid}: {exc}")

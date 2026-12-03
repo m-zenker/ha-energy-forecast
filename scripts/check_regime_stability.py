@@ -20,6 +20,11 @@ from pathlib import Path
 
 import pandas as pd
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scripts/ helpers; works under `python -I`
+import _share  # noqa: E402
+
+DEFAULT_DATA = _share.default_data_dir()  # the main checkout's data/, also from a worktree
+
 SCRIPT_META = {
     "lifecycle": "check",
     "purpose": "#110 post-deploy regime-label stability check",
@@ -131,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--deploy", required=True, help="ISO local time of the deploy")
     ap.add_argument("--rebaseline", required=True, help="ISO local time the A+B re-baseline started")
-    ap.add_argument("--data-dir", default="data")
+    ap.add_argument("--data-dir", default=str(DEFAULT_DATA))
     ap.add_argument("--threshold", type=float, default=2.0)
     args = ap.parse_args(argv)
 

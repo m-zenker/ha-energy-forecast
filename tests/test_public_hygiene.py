@@ -99,3 +99,31 @@ def test_tracked_tree_clean():
         assert hyg.main([f for f in files if (ROOT / f).is_file()]) == 0
     finally:
         os.chdir(cwd)
+
+
+def test_denylist_read_from_main_worktree(tmp_path):
+    main = tmp_path / "main"
+    main.mkdir()
+    run = lambda *a: subprocess.run(["git", *a], cwd=main, check=True, capture_output=True)  # noqa: E731
+    run("init", "-q")
+    run("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "i")
+    run("worktree", "add", "-q", str(main / "wt"), "-b", "wt")
+    (main / ".hygiene-denylist").write_text("main-only-literal\n")
+    (main / "wt" / ".hygiene-denylist").write_text("wt-literal\n")
+    assert sorted(hyg.load_denylist(main / "wt")) == ["main-only-literal", "wt-literal"]
+
+
+@pytest.mark.parametrize(
+    "path,bad",
+    [
+        ("scripts/local/one_off.py", True),
+        ("scripts/x.npz", True),
+        ("backtest/plot.png", True),
+        ("scripts/README.md", False),
+        ("backtest/README.md", False),
+        ("backtest/shadow_nightly.sh", False),
+        ("backtest/experiments/cycle_energy.py", False),
+    ],
+)
+def test_code_dirs_allow_only_code(path, bad):
+    assert bool(hyg.FORBIDDEN_PATH.search(path)) is bad

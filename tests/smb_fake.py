@@ -75,6 +75,7 @@ class SizedFakeSMBConnection(FakeSMBConnection):
         super().__init__()
         self.retrieved: list[str] = []
         self.closed = False
+        self.empty_dirs: set[str] = set()  # full paths of directories that exist but hold no files
 
     def connect(self, *a, **k):
         return True
@@ -83,10 +84,17 @@ class SizedFakeSMBConnection(FakeSMBConnection):
         self.closed = True
 
     def listPath(self, service, path):
-        prefix = path.rstrip("/") + "/"
+        path = path.rstrip("/")
+        prefix = path + "/"
+        if path in self.empty_dirs:
+            return [_Entry(".", True), _Entry("..", True)]
         if not any(k.startswith(prefix) for k in self.files):
             raise OSError(f"no such path {path}")
         entries = super().listPath(service, path)
+        known = {e.filename for e in entries}
+        for d in self.empty_dirs:
+            if d.startswith(prefix) and "/" not in d[len(prefix) :] and d[len(prefix) :] not in known:
+                entries.append(_Entry(d[len(prefix) :], True))
         for e in entries:
             e.file_size = len(self.files.get(f"{path.rstrip('/')}/{e.filename}", b""))
         return entries
