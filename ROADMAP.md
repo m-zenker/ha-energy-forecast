@@ -274,6 +274,12 @@ Training subtracts a DHW override delta for every non-cancelled entry in `overri
 
 **Constraints.** Forecast-changing → own deploy window. A new optional `physics:` key extends the config schema: check against the v1.0 gate (schema unchanged for 4 weeks after v0.12.0; earliest v1.0 2026-12-20) before shipping. Measure on captures first, like #122.
 
+### #132 — Weather-Provider Outage: Reuse the Last Good Forecast Frame
+
+**Source:** 2026-12-02 network outage. Predict capture `20261202T210124052155Z`: SRG and Open-Meteo both failed and the frame had 0 rows, so the model ran on training-median weather and computed tomorrow = 9.47 kWh against 33.81 an hour earlier. **Fix implemented 2026-12-03** on `fix/weather-outage-cached-frame` (plan `docs/superpowers/plans/2026-12-03-empty-weather-hold.md`, reviewed): the last good frame is reused for up to 24 h while it covers tomorrow. Otherwise the median path runs as before, kept out of the accuracy history. Rides the train; post-deploy check is trigger-gated on the next real outage.
+
+---
+
 ### #83 — Add `predicted_day_total` Feature (Temperature Regression)
 
 **Priority:** Low (lowered 2026-11-13).
