@@ -27,8 +27,9 @@ SCRIPT_META = {
 
 RULES: dict[str, re.Pattern] = {
     "credential_default": re.compile(
-        r"(?:getenv|environ\.get)\(\s*['\"][A-Z0-9_]*(?:USER|PASS|TOKEN|KEY|SECRET)[A-Z0-9_]*['\"]"
-        r"\s*,\s*['\"][^'\"]+['\"]"
+        # \\? also catches the JSON-escaped form inside notebooks: getenv(\"SMB_USER\", \"x\")
+        r"(?:getenv|environ\.get)\(\s*\\?['\"][A-Z0-9_]*(?:USER|PASS|TOKEN|KEY|SECRET)[A-Z0-9_]*\\?['\"]"
+        r"\s*,\s*\\?['\"][^'\"\\]+\\?['\"]"
     ),
     "token": re.compile(r"eyJ[A-Za-z0-9_-]{20,}"),
     "private_ip": re.compile(r"\b(?:192\.168|10\.\d{1,3})\.\d{1,3}\.\d{1,3}\b"),
