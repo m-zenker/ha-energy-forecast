@@ -20,6 +20,15 @@ from pathlib import Path
 
 import pandas as pd
 
+SCRIPT_META = {
+    "lifecycle": "check",
+    "purpose": "#110 post-deploy regime-label stability check",
+    "reads": "--data-dir regime_log.jsonl + pred_history.json",
+    "writes": "nothing",
+    "creds": [],
+    "live_writes": False,
+}
+
 MIN_PAIRS = 50
 MAE_TOL = 1.10
 WINDOW_DAYS = 14

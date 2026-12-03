@@ -19,6 +19,15 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import regime_harness as rh  # noqa: E402  (also puts apps/ on sys.path and stubs hassapi)
 
+SCRIPT_META = {
+    "lifecycle": "score",
+    "purpose": "#110 regime-label backtest (gate reproduction + arms)",
+    "reads": "--data-dir (default data/)",
+    "writes": "--root scratch dir, --out JSON (default under data/)",
+    "creds": [],
+    "live_writes": False,
+}
+
 REPO = rh.REPO
 GATE_MIN_AGREEMENT = 0.90
 GATE_MAX_PRED_DIFF = 0.03

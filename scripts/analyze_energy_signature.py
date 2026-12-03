@@ -30,6 +30,16 @@ from statistics import NormalDist
 import numpy as np
 import pandas as pd
 
+SCRIPT_META = {
+    "lifecycle": "score",
+    "purpose": "energy-insights shadow: weather-adjusted consumption signature and weekly digest",
+    "reads": "--data-dir CSVs; HA websocket statistics (--fetch-ha-stats); Open-Meteo (--fetch-tail)",
+    "writes": "<data-dir>/kermi_hourly_stats.csv",
+    "creds": ["EM_HA_TOKEN (only --fetch-ha-stats)"],
+    "live_writes": False,
+    "cadence": "weekly (/pm A.9)",
+}
+
 COMPONENTS = ("heating", "dhw", "appliances")
 KWH_COLS = ("total_kwh", "heating_kwh", "dhw_kwh", "appliances_kwh", "rest_kwh")
 MIN_REF_DAYS = 10  # fewer reference days → no signature
