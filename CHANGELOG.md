@@ -55,6 +55,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `backtest/README.md` — how to run and score the new arms. The #120 shadow now counts only days after 2026-11-25.
 - **DHW override correction trimmed to the override hour (#122).** When a DHW override (legionella or comfort boost) is committed via `set_dhw_schedule`, the published forecast now adds only that cycle's energy at the committed hour. The modelled knock-on effects later in the day (a second reheat about a day later, and negative "skipped reheat" hours) are no longer applied: on live data they made the forecast worse and produced hours forecast at exactly 0.0 kWh. Measured on 47 live updates with a pending override: 3 h-block error −0.021 kWh, hourly −0.024 kWh, exact-zero hours 45 → 0. Training is unchanged.
 
+### Fixed
+
+- `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/weather.py` — weather-provider outages. When neither SRG nor Open-Meteo returns a forecast that reaches the end of tomorrow, the hourly update now reuses the last good weather forecast (for up to 24 h, as long as it still covers tomorrow) and logs one WARNING per outage. Before, it predicted with weather filled in from training medians: during the 2026-12-02 network outage that gave 9.5 kWh for the next day instead of about 34. Without a usable earlier frame (for example right after a restart) the median path runs as before, but those hours are no longer recorded in the accuracy history, so they cannot inflate the MAE sensors or trigger an adaptive retrain. No new config keys or sensors.
+
 ---
 
 ## [0.12.0] - 2026-11-22

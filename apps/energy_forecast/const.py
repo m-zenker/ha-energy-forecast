@@ -181,3 +181,7 @@ INTERVAL_CAL_Q_WARN = 5.0
 # Keep training rows whose only NaN are lag/rolling features (#123 item 1; LightGBM only — the sklearn GBR fallback
 # rejects NaN). Off until the out-of-sample confirmation C-2026-12-02-HEF-3 passes; flipping it changes forecasts.
 KEEP_NAN_LAG_ROWS = False
+
+# Weather-provider outage (SRG and Open-Meteo both fail): reuse the last good forecast frame for at most this
+# many hours, as long as it still covers tomorrow; otherwise weather is imputed from training medians.
+WEATHER_CACHE_MAX_H = 24

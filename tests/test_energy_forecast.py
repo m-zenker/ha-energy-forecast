@@ -5974,3 +5974,183 @@ def test_accuracy_windows_daily_metrics_change_only_at_midnight():
             assert got["n_days"] == n, (w, h)
             assert got["daily_bias"] == pytest.approx(ref["daily_bias"]), (w, h)
         assert run(end)[w]["daily_bias"] != pytest.approx(ref["daily_bias"])  # rolls over at midnight
+
+
+# ── _select_forecast_frame (weather-outage handling, plan 2026-12-03-empty-weather-hold) ──
+
+
+def _wx(first: str, periods: int) -> pd.DataFrame:
+    ts = pd.date_range(first, periods=periods, freq="1h")
+    return pd.DataFrame({"timestamp": ts, "temp_c": 1.0})
+
+
+class TestSelectForecastFrame:
+    NOW_L = pd.Timestamp("2026-12-02 22:01")
+    NOW_A = NOW_L.tz_localize("Europe/Zurich")
+
+    def _sel(self, new, last, last_at, now_a=None):
+        from energy_forecast.energy_forecast import _select_forecast_frame
+
+        now_a = self.NOW_A if now_a is None else now_a
+        return _select_forecast_frame(new, last, last_at, now_a, now_a.tz_localize(None))
+
+    def test_select_fresh(self):
+        new = _wx("2026-11-29 22:00", 170)
+        frame, mode = self._sel(new, None, None)
+        assert mode == "fresh" and frame is new
+
+    def test_select_cached_within_24h(self):
+        last = _wx("2026-11-29 22:00", 170)
+        frame, mode = self._sel(pd.DataFrame(columns=["timestamp"]), last, self.NOW_A - pd.Timedelta(hours=23))
+        assert mode == "cached" and frame is last
+
+    def test_select_degraded_after_24h(self):
+        new = pd.DataFrame(columns=["timestamp"])
+        last = _wx("2026-11-29 22:00", 170)
+        frame, mode = self._sel(new, last, self.NOW_A - pd.Timedelta(hours=24))
+        assert mode == "degraded" and frame is new
+
+    def test_select_degraded_when_cache_too_short(self):
+        new = pd.DataFrame(columns=["timestamp"])
+        last = _wx("2026-11-29 22:00", 3 * 24 + 15)  # ends 2026-12-03 12:00
+        frame, mode = self._sel(new, last, self.NOW_A - pd.Timedelta(hours=1))
+        assert mode == "degraded" and frame is new
+
+    def test_select_degraded_without_cache(self):
+        new = pd.DataFrame(columns=["timestamp"])
+        frame, mode = self._sel(new, None, None)
+        assert mode == "degraded" and frame is new
+
+    def test_select_age_uses_real_hours_on_dst_day(self):
+        now_a = pd.Timestamp("2026-10-25 20:00").tz_localize("Europe/Zurich")
+        last = _wx("2026-10-22 20:00", 170)
+        last_at = pd.Timestamp("2026-10-24 21:00").tz_localize("Europe/Zurich")  # 23 h on the clock, 24 h real
+        new = pd.DataFrame(columns=["timestamp"])
+        assert self._sel(new, last, last_at, now_a)[1] == "degraded"
+        assert self._sel(new, last, last_at + pd.Timedelta(hours=1), now_a)[1] == "cached"
+
+
+class TestUpdateSensorsWeatherOutage:
+    """_update_sensors during a weather-provider outage (plan 2026-12-03-empty-weather-hold)."""
+
+    NOW = pd.Timestamp("2026-12-02 22:01")
+
+    @staticmethod
+    def _good_frame(first: str = "2026-11-29 22:00", periods: int = 170) -> pd.DataFrame:
+        n = periods
+        return pd.DataFrame(
+            {
+                "timestamp": pd.date_range(first, periods=n, freq="1h"),
+                "temp_c": [10.0] * n,
+                "precipitation_mm": [0.0] * n,
+                "sunshine_min": [30.0] * n,
+                "wind_kmh": [10.0] * n,
+                "cloud_cover_pct": [50.0] * n,
+                "direct_radiation_wm2": [100.0] * n,
+            }
+        )
+
+    def _setup(self, tmp_path, monkeypatch, fetched, now=None):
+        import energy_forecast.weather as weather_mod
+
+        now = self.NOW if now is None else now
+        monkeypatch.setattr(pd.Timestamp, "now", staticmethod(lambda tz=None: pd.Timestamp(now, tz=tz)))
+        TestUpdateSensorsExcludedRanges()._patch_update_sensors_deps(monkeypatch, _make_energy_df(24), tmp_path)
+        monkeypatch.setattr(weather_mod, "fetch_forecast", lambda *a, **kw: fetched.copy())
+        return _FakeUpdateSensors(tmp_path / "energy_history.csv")
+
+    @staticmethod
+    def _now_aware(now):
+        return pd.Timestamp(now, tz="Europe/Zurich")
+
+    def test_outage_reuses_last_good_frame(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        good = self._good_frame()
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather())
+        stub._last_good_weather_df = good
+        stub._last_good_weather_at = self._now_aware(self.NOW) - pd.Timedelta(hours=1)
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            EnergyForecast._update_sensors(stub)
+        assert stub._cached_forecast_df["timestamp"].max() == good["timestamp"].max()
+        assert stub.set_state_calls, "forecast publish must still happen"
+        assert any("reusing the frame fetched at" in r.getMessage() for r in caplog.records)
+
+    def test_outage_reuse_crosses_midnight(self, tmp_path, monkeypatch):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        now = pd.Timestamp("2026-12-03 00:01")
+        good = self._good_frame("2026-11-29 20:00", 4 * 24 + 100)  # fetched 12-02 20:00, ends well past 12-04 23:00
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather(), now=now)
+        stub._last_good_weather_df = good
+        stub._last_good_weather_at = self._now_aware(pd.Timestamp("2026-12-02 20:00"))
+        EnergyForecast._update_sensors(stub)
+        assert stub._cached_forecast_df["timestamp"].max() == good["timestamp"].max()
+
+    def test_outage_without_cache_is_degraded_and_skips_history(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather())
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            EnergyForecast._update_sensors(stub)
+        assert stub.set_state_calls, "forecast publish must still happen"
+        assert stub._pred_history == {} and stub._band_history == {}
+        assert any("kept out of the accuracy history" in r.getMessage() for r in caplog.records)
+
+    def test_outage_warning_once_then_info(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather())
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            EnergyForecast._update_sensors(stub)
+            EnergyForecast._update_sensors(stub)
+        outage = [r for r in caplog.records if "No usable weather forecast" in r.getMessage()]
+        assert len(outage) == 2
+        assert [r.levelno for r in outage] == [logging.WARNING, logging.INFO]
+
+    def test_fresh_frame_sets_last_good_after_publish(self, tmp_path, monkeypatch):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        good = self._good_frame()
+        stub = self._setup(tmp_path, monkeypatch, good)
+        stub._weather_outage_mode = "cached"
+        EnergyForecast._update_sensors(stub)
+        assert stub._last_good_weather_df["timestamp"].max() == good["timestamp"].max()
+        assert stub._last_good_weather_at == self._now_aware(self.NOW)
+        assert stub._weather_outage_mode is None
+        assert stub._pred_history, "fresh hours are recorded in the accuracy history"
+
+    def test_publish_failure_does_not_mark_frame_good(self, tmp_path, monkeypatch):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        stub = self._setup(tmp_path, monkeypatch, self._good_frame())
+
+        def boom(data):
+            raise RuntimeError("publish failed")
+
+        stub._publish = boom
+        with pytest.raises(RuntimeError, match="publish failed"):
+            EnergyForecast._update_sensors(stub)
+        assert getattr(stub, "_last_good_weather_df", None) is None
+
+    def test_outage_warns_again_when_cache_expires(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather())
+        stub._last_good_weather_df = self._good_frame()
+        stub._last_good_weather_at = self._now_aware(self.NOW) - pd.Timedelta(hours=1)
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            EnergyForecast._update_sensors(stub)  # cached -> WARNING
+            stub._last_good_weather_at = self._now_aware(self.NOW) - pd.Timedelta(hours=25)
+            EnergyForecast._update_sensors(stub)  # degraded -> WARNING again (mode changed)
+            EnergyForecast._update_sensors(stub)  # degraded again -> INFO
+        levels = [r.levelno for r in caplog.records if "No usable weather forecast" in r.getMessage()]
+        assert levels == [logging.WARNING, logging.WARNING, logging.INFO]
