@@ -159,11 +159,17 @@ def install_time_based_lookbacks() -> None:
 
 
 def register(data_dir: Path = DATA_DIR) -> None:
-    delta = discharge_repair(data_dir)
+    cache: dict[str, pd.Series] = {}
+
+    def delta() -> pd.Series:  # lazy: only the repair131 arm needs the statistics file
+        if "d" not in cache:
+            cache["d"] = discharge_repair(data_dir)
+        return cache["d"]
+
     wf.ARMS.update(
         {
             "base_log": wf.WfArm("base_log", patch=strict_dropna_log),
-            "repair131": wf.WfArm("repair131", energy_transform=lambda kw: apply_repair(kw["energy_df"], delta)),
+            "repair131": wf.WfArm("repair131", energy_transform=lambda kw: apply_repair(kw["energy_df"], delta())),
             "keeplag": wf.WfArm("keeplag", patch=lambda: relaxed_dropna("lag")),
             "keepall": wf.WfArm("keepall", patch=lambda: relaxed_dropna("all")),
             "keeplag_head": wf.WfArm("keeplag_head", patch=lambda: split_dropna("head")),
@@ -198,7 +204,12 @@ def phased_retrain_days(phase: int):
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    register()
+    data_dir = DATA_DIR
+    if "--data-dir" in argv:  # ours, not walkforward's: lets the train worktree read the main tree's data/
+        i = argv.index("--data-dir")
+        data_dir = Path(argv[i + 1])
+        del argv[i : i + 2]
+    register(data_dir)
     if "weekly_gapfix" in argv:
         arms = argv[argv.index("--arms") + 1 :] if "--arms" in argv else []
         arms = arms[: next((i for i, a in enumerate(arms) if a.startswith("--")), len(arms))]

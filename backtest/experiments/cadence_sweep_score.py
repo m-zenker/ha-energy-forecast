@@ -13,6 +13,7 @@ import pandas as pd
 
 from .. import wf_score as ws
 from ..capture_frame import CaptureFrame
+from ..env import DATA_DIR
 from .hygiene_131_123 import CADENCES, discharge_repair, repaired_actuals
 from .hygiene_131_123_score import FIRST_DAY, hygiene_guards
 
@@ -23,11 +24,12 @@ def main(argv=None) -> int:
     ap.add_argument("--capture-id")
     ap.add_argument("--ref-out", type=Path, required=True, help="dir holding wf_base_*.pkl and wf_s1_*.pkl")
     ap.add_argument("--out", type=Path, required=True, help="dir holding wf_cad*_*.pkl")
+    ap.add_argument("--data-dir", type=Path, default=DATA_DIR, help="dir with correction_stats_131.csv + caches")
     ap.add_argument("--first-day", default=str(FIRST_DAY.date()))
     args = ap.parse_args(argv)
 
     frame = CaptureFrame.from_capture(args.captures_dir, args.capture_id)
-    actuals = repaired_actuals(frame.actuals(), discharge_repair())
+    actuals = repaired_actuals(frame.actuals(), discharge_repair(args.data_dir))
     w = frame.weather
     daily_temp = w["temp_c"].groupby(pd.to_datetime(w["timestamp"]).dt.normalize()).mean()
     paths = [*args.ref_out.glob("wf_base_1*.pkl"), *args.ref_out.glob("wf_s1_*.pkl"), *args.out.glob("wf_cad*.pkl")]

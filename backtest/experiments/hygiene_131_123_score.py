@@ -13,6 +13,7 @@ import pandas as pd
 
 from .. import wf_score as ws
 from ..capture_frame import CaptureFrame
+from ..env import DATA_DIR
 from .hygiene_131_123 import discharge_repair, repaired_actuals
 
 FIRST_DAY = pd.Timestamp("2026-10-08")
@@ -63,11 +64,12 @@ def main(argv=None) -> int:
     ap.add_argument("--capture-id")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--noise", default="jit", help="noise arm for em_verdict and the guards (owner rule: s1)")
+    ap.add_argument("--data-dir", type=Path, default=DATA_DIR, help="dir with correction_stats_131.csv + caches")
     ap.add_argument("--first-day", default=str(FIRST_DAY.date()), help="first scored target day")
     args = ap.parse_args(argv)
 
     frame = CaptureFrame.from_capture(args.captures_dir, args.capture_id)
-    delta = discharge_repair()
+    delta = discharge_repair(args.data_dir)
     actuals = repaired_actuals(frame.actuals(), delta)
     print(
         f"repair: {len(delta)} h, {delta.sum():.1f} kWh; in capture target: "
