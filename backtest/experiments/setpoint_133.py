@@ -13,12 +13,19 @@ Every arm forecasts with the served model (``capture_replay.reference_dir_for``)
 from __future__ import annotations
 
 import contextlib
+import json
+import shutil
+import tempfile
 from collections.abc import Iterator
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import pandas as pd
 from energy_forecast import model as model_mod
+
+from backtest import capture_replay as cr
+from backtest.walkforward import _DROP_TP
 
 PROFILE_DAYS = 7
 PROFILE_MIN_VALUES = 5
@@ -141,6 +148,57 @@ def project_indoor_temps_profile(
     return result
 
 
+def _training_frame(root: Path, retrain_id: str) -> tuple[pd.DataFrame, list[str]]:
+    """Engineered training frame (the frame ``train()`` builds before its final dropna) and the trained
+    ``feature_cols`` of retrain capture *retrain_id*; the replayed model is written to a scratch dir and deleted."""
+    seen: list[pd.DataFrame] = []
+    real = model_mod._engineer_features
+
+    def spy(*args, **kwargs):
+        df = real(*args, **kwargs)
+        seen.append(df)
+        return df
+
+    tmp = Path(tempfile.mkdtemp(prefix="sp133_caps_"))
+    try:
+        with mock.patch.object(model_mod, "_engineer_features", spy):
+            cr.replay_train(Path(root), retrain_id, tmp)
+        import joblib
+
+        cols = list(joblib.load(tmp / "meta.pkl")["feature_cols"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if not seen:
+        raise RuntimeError(f"train() built no feature frame for retrain {retrain_id}")
+    return max(seen, key=len), cols
+
+
+def training_caps(root: Path, retrain_id: str, q: float = TPCAP_Q) -> dict[str, dict]:
+    """``{feature: {"q", "max", "share_pos"}}`` for each thermal-pressure column the model was trained with."""
+    frame, cols = _training_frame(root, retrain_id)
+    out: dict[str, dict] = {}
+    for c in (c for c in _DROP_TP if c in cols and c in frame):
+        v = frame[c].dropna().astype(float)
+        out[c] = {"q": float(np.quantile(v, q)), "max": float(v.max()), "share_pos": float((v > 0).mean())}
+    return out
+
+
+def caps_for(root: Path, sidecar: dict, cache_dir: Path) -> dict[str, float]:
+    """Cap values for the model that served *sidecar*, cached as ``caps_<retrain_id>.json`` in *cache_dir*."""
+    ref = cr.reference_dir_for(Path(root), sidecar)
+    if ref is None:
+        raise LookupError(f"no reference model for capture {sidecar.get('capture_id')}")
+    rid = Path(ref).name.removesuffix(".ref")
+    path = Path(cache_dir) / f"caps_{rid}.json"
+    if path.exists():
+        caps = json.loads(path.read_text())
+    else:
+        caps = training_caps(root, rid)
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(caps, indent=1, sort_keys=True))
+    return {k: v["q"] for k, v in caps.items()}
+
+
 @contextlib.contextmanager
 def arm_patch(name: str, caps: dict[str, float] | None = None) -> Iterator[None]:
     """Predict-time patch for arm *name*. ``physics.py`` imports ``_project_indoor_temps`` from ``model`` at call
@@ -149,6 +207,21 @@ def arm_patch(name: str, caps: dict[str, float] | None = None) -> Iterator[None]
         yield
     elif name == "spprofile":
         with mock.patch.object(model_mod, "_project_indoor_temps", project_indoor_temps_profile):
+            yield
+    elif name == "tpcap":
+        if caps is None:
+            raise ValueError("tpcap needs caps")
+        real = model_mod.EnergyForecastModel._prepare_prediction_X
+
+        def clipped(self, **kwargs):
+            fh, X = real(self, **kwargs)
+            X = X.copy()
+            for col, cap in caps.items():
+                if col in X:
+                    X[col] = X[col].clip(upper=cap)
+            return fh, X
+
+        with mock.patch.object(model_mod.EnergyForecastModel, "_prepare_prediction_X", clipped):
             yield
     elif name == "noss":
         with mock.patch.object(model_mod, "DEFICIT_STEADY_MIN_ROWS", NOSS_MIN_ROWS):

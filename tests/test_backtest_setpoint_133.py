@@ -132,3 +132,57 @@ def test_noss_patch_zeroes_steady_deficit():
     with sp.arm_patch("noss"):
         patched = _call(model_mod._project_indoor_temps, climate, fut)["climate.wohnzimmer"].set_index("timestamp")
     assert patched.loc[h24, "deficit"] == pytest.approx(0.0, abs=1e-4)  # only d0·exp(-24/2) ≈ 9e-6 remains
+
+
+# ── tpcap (Task 2) ────────────────────────────────────────────────────────────
+
+
+def _fake_prepare(self, **kwargs):
+    fh = pd.date_range(NOW, periods=2, freq="h")
+    return fh, pd.DataFrame({"thermal_pressure_max": [1.5, 0.2], "temp_c": [30.0, 30.0]})
+
+
+def test_tpcap_clips_only_thermal_columns(monkeypatch):
+    from energy_forecast.model import EnergyForecastModel
+
+    monkeypatch.setattr(EnergyForecastModel, "_prepare_prediction_X", _fake_prepare)
+    with sp.arm_patch("tpcap", caps={"thermal_pressure_max": 0.72}):
+        _, X = EnergyForecastModel._prepare_prediction_X(None)
+    assert X["thermal_pressure_max"].tolist() == [0.72, 0.2]
+    assert X["temp_c"].tolist() == [30.0, 30.0]
+
+
+def test_tpcap_skips_columns_absent_from_model(monkeypatch):
+    from energy_forecast.model import EnergyForecastModel
+
+    monkeypatch.setattr(EnergyForecastModel, "_prepare_prediction_X", _fake_prepare)
+    with sp.arm_patch("tpcap", caps={"thermal_pressure_cop": 0.1}):
+        _, X = EnergyForecastModel._prepare_prediction_X(None)
+    assert X["thermal_pressure_max"].tolist() == [1.5, 0.2]
+
+
+def test_training_caps_quantile(monkeypatch):
+    frame = pd.DataFrame({"thermal_pressure": [0.0] * 98 + [0.5, 1.0], "temp_c": np.arange(100.0)})
+    monkeypatch.setattr(sp, "_training_frame", lambda root, rid: (frame, ["thermal_pressure", "temp_c"]))
+    caps = sp.training_caps("root", "rid")
+    assert set(caps) == {"thermal_pressure"}
+    assert caps["thermal_pressure"]["q"] == pytest.approx(np.quantile(frame["thermal_pressure"], 0.99))
+    assert caps["thermal_pressure"]["max"] == 1.0
+    assert caps["thermal_pressure"]["share_pos"] == pytest.approx(0.02)
+
+
+def test_caps_for_uses_cache(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    calls = []
+
+    def fake_caps(root, rid, q=sp.TPCAP_Q):
+        calls.append(rid)
+        return {"thermal_pressure": {"q": 0.4, "max": 1.0, "share_pos": 0.1}}
+
+    monkeypatch.setattr(sp, "training_caps", fake_caps)
+    monkeypatch.setattr(sp.cr, "reference_dir_for", lambda root, sc: Path("/x/retrain/20261203T203743Z.ref"))
+    a = sp.caps_for("root", {"capture_id": "p1"}, tmp_path)
+    b = sp.caps_for("root", {"capture_id": "p2"}, tmp_path)
+    assert a == b == {"thermal_pressure": 0.4}
+    assert calls == ["20261203T203743Z"]
