@@ -14,6 +14,8 @@
 - `_project_indoor_temps` (`apps/energy_forecast/model.py:2835`) holds the 03:00-local comfort setpoint for all 48 h. It fades the deficit only to the 24 h steady deficit at that setpoint (wohnzimmer 1.0 K, esszimmer 0.5 K).
 - Today at 02:30Z vs 05:30Z against target actuals, 11-25..12-03: MAE 2.4 vs 3.7 kWh, with the post-jump error positive on every day.
 
+OWNER-APPROVED docs/superpowers/plans/2026-12-04-133-morning-setpoint-replay.md 2026-12-04 (execution: native)
+
 **Base branch:** `dev`. Branch: `feat/133-setpoint-replay`. Backtest-only (no `apps/` change), tag `NONE`.
 
 ## Global Constraints
