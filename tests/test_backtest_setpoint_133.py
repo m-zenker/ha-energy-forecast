@@ -186,3 +186,64 @@ def test_caps_for_uses_cache(monkeypatch, tmp_path):
     b = sp.caps_for("root", {"capture_id": "p2"}, tmp_path)
     assert a == b == {"thermal_pressure": 0.4}
     assert calls == ["20261203T203743Z"]
+
+
+# ── runner (Task 3) ───────────────────────────────────────────────────────────
+
+SHADOW_COLS = {"arm", "ts", "p50", "lo", "hi", "origin", "cutoff", "lead", "logged_at", "blind", "code", "app_code"}
+
+
+@pytest.fixture(scope="module")
+def synth_captures(tmp_path_factory):
+    from tests.test_backtest_capture_replay import _make_captures
+
+    return _make_captures(tmp_path_factory.mktemp("sp133caps"), with_physics=True, pre_state="before")
+
+
+def test_patch_reaches_physics_path():
+    with sp.arm_patch("spprofile"):
+        from energy_forecast.model import _project_indoor_temps as resolved  # what physics.py imports at call time
+
+        assert resolved is sp.project_indoor_temps_profile
+    from energy_forecast.model import _project_indoor_temps as after
+
+    assert after is not sp.project_indoor_temps_profile
+
+
+def test_base_rows_match_live_on_fixture_capture(synth_captures, tmp_path):
+    from energy_forecast import capture
+
+    status = sp.run(synth_captures, tmp_path / "out", arms=("base", "spprofile"))
+    (sc,) = capture.list_captures(synth_captures, "predict")
+    payload, _ = capture.load_capture(synth_captures, "predict", sc["capture_id"])
+    rows = pd.read_pickle(tmp_path / "out" / f"rows_{sc['capture_id']}.pkl")
+    base = rows[rows["arm"] == "base"]
+    assert base["p50"].to_numpy() == pytest.approx(payload["model_predictions"]["predicted_kwh"].to_numpy(), abs=1e-6)
+    assert (SHADOW_COLS | {"parity", "sp_step"}) <= set(rows)
+    assert rows["parity"].eq("PASS").all()
+    assert set(rows["arm"]) == {"base", "spprofile"}
+    assert status["processed"] == 1 and status["parity_fail"] == 0 and status["skipped_no_ref"] == 0
+
+
+def test_sp_step_flag():
+    origin = pd.Timestamp("2026-12-04 04:00")
+
+    def room(step_at, size=2.0):
+        ts = pd.date_range(origin - pd.Timedelta(hours=10), origin - pd.Timedelta(hours=1), freq="h")
+        spt = np.where(ts >= step_at, 19.0 + size, 19.0)
+        return pd.DataFrame({"timestamp": ts, "current_temp": 19.0, "setpoint": spt})
+
+    assert sp.sp_step_flag({"r": room(origin - pd.Timedelta(hours=1))}, origin) is True
+    assert sp.sp_step_flag({"r": room(origin - pd.Timedelta(hours=5))}, origin) is False
+    assert sp.sp_step_flag({"r": room(origin - pd.Timedelta(hours=1), size=0.3)}, origin) is False
+    assert sp.sp_step_flag({}, origin) is False
+
+
+def test_runner_is_incremental(synth_captures, tmp_path):
+    out = tmp_path / "out"
+    sp.run(synth_captures, out, arms=("base",))
+    files = sorted(out.glob("rows_*.pkl"))
+    mtimes = [f.stat().st_mtime_ns for f in files]
+    status = sp.run(synth_captures, out, arms=("base",))
+    assert [f.stat().st_mtime_ns for f in sorted(out.glob("rows_*.pkl"))] == mtimes
+    assert status["processed"] == 0 and status["skipped_existing"] == 1

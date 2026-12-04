@@ -25,6 +25,7 @@ import pandas as pd
 from energy_forecast import model as model_mod
 
 from backtest import capture_replay as cr
+from backtest import shadow as sh
 from backtest.walkforward import _DROP_TP
 
 PROFILE_DAYS = 7
@@ -228,3 +229,109 @@ def arm_patch(name: str, caps: dict[str, float] | None = None) -> Iterator[None]
             yield
     else:
         raise ValueError(f"unknown arm {name!r}")
+
+
+# ── runner ────────────────────────────────────────────────────────────────────
+
+STEP_MIN_K = 0.5
+STEP_MAX_AGE = pd.Timedelta(hours=2)
+
+
+def sp_step_flag(climate_recent: dict | None, origin: pd.Timestamp) -> bool:
+    """True when any room's latest valid row is ≥ origin − 2 h and its setpoint is ≥ 0.5 K above the row before."""
+    for cdf in (climate_recent or {}).values():
+        if cdf is None or cdf.empty:
+            continue
+        d = cdf.dropna(subset=["setpoint"]).copy()
+        d["timestamp"] = pd.to_datetime(d["timestamp"])
+        d = d.sort_values("timestamp")
+        if len(d) < 2 or d["timestamp"].iloc[-1] < origin - STEP_MAX_AGE:
+            continue
+        if float(d["setpoint"].iloc[-1]) - float(d["setpoint"].iloc[-2]) >= STEP_MIN_K:
+            return True
+    return False
+
+
+def _in_window(sc: dict, since: pd.Timestamp | None, until: pd.Timestamp | None) -> bool:
+    local = sh._naive_local(sc["ts_utc"])
+    if since is not None and local < since:
+        return False
+    return not (until is not None and local >= until + pd.Timedelta(days=1))
+
+
+def run(
+    root: Path,
+    out: Path,
+    arms: tuple[str, ...] = ARM_NAMES,
+    since: pd.Timestamp | None = None,
+    until: pd.Timestamp | None = None,
+) -> dict:
+    """Write ``rows_<capture_id>.pkl`` (shadow row format + ``parity``, ``sp_step``) for every predict capture in
+    [since, until] (local dates); existing files are skipped. Returns the counts."""
+    from energy_forecast import capture
+
+    root, out = Path(root), Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    code, app = sh.code_hash(), sh.app_hash()
+    status = dict(processed=0, skipped_existing=0, skipped_no_ref=0, skipped_retrain=0, parity_fail=0)
+    for sc in capture.list_captures(root, "predict"):
+        if not _in_window(sc, since, until):
+            continue
+        path = out / f"rows_{sc['capture_id']}.pkl"
+        if path.exists():
+            status["skipped_existing"] += 1
+            continue
+        if sc.get("retrain_in_progress"):
+            status["skipped_retrain"] += 1
+            continue
+        ref = cr.reference_dir_for(root, sc)
+        if ref is None:
+            status["skipped_no_ref"] += 1
+            continue
+        payload, _ = capture.load_capture(root, "predict", sc["capture_id"])
+        init = cr._model_init_for(root, sc.get("last_trained"))
+        origin = sh._naive_local(payload["now_local"]).floor("h")
+        live = payload["model_predictions"]["predicted_kwh"].to_numpy(dtype=float)
+        parts, parity = [], "n/a"
+        for name in arms:
+            caps = caps_for(root, sc, out / "caps") if name == "tpcap" else None
+            with arm_patch(name, caps=caps):
+                rows = sh._forecast(Path(ref), payload, init)
+            if name == "base":
+                ok = len(rows) == len(live) and abs(rows["p50"].to_numpy() - live).max() <= sh.PARITY_TOL_KWH
+                parity = "PASS" if ok else "FAIL"
+            rows.insert(0, "arm", name)
+            parts.append(rows)
+        df = pd.concat(parts, ignore_index=True)
+        df["origin"], df["cutoff"] = origin, sh._naive_local(Path(ref).name.removesuffix(".ref")[:15] + "Z").floor("h")
+        df["lead"] = ((df["ts"] - origin) / pd.Timedelta(hours=1)).astype(int)
+        df["logged_at"], df["blind"] = pd.Timestamp.now(), False  # replay of the past: never blind
+        df["code"], df["app_code"] = code, app
+        df["parity"] = parity
+        df["sp_step"] = sp_step_flag(payload["predict_kwargs"].get("climate_recent"), origin)
+        sh._write(df, path)
+        status["processed"] += 1
+        status["parity_fail"] += parity == "FAIL"
+    return status
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    p = argparse.ArgumentParser(prog="python -m backtest.experiments.setpoint_133", description=__doc__.splitlines()[0])
+    p.add_argument("captures", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--since", type=pd.Timestamp)
+    p.add_argument("--until", type=pd.Timestamp)
+    p.add_argument("--arms", default=",".join(ARM_NAMES))
+    a = p.parse_args(argv)
+    arms = tuple(x.strip() for x in a.arms.split(",") if x.strip())
+    if "base" not in arms:
+        p.error("--arms must include base (parity)")
+    st = run(a.captures, a.out, arms, a.since, a.until)
+    print(", ".join(f"{k} {v}" for k, v in st.items()))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
