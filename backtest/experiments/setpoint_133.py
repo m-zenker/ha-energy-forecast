@@ -163,7 +163,7 @@ def _training_frame(root: Path, retrain_id: str) -> tuple[pd.DataFrame, list[str
     tmp = Path(tempfile.mkdtemp(prefix="sp133_caps_"))
     try:
         with mock.patch.object(model_mod, "_engineer_features", spy):
-            cr.replay_train(Path(root), retrain_id, tmp)
+            cr.replay_train(Path(root), retrain_id, tmp, allow_unseeded=True)  # only the feature frame is used
         import joblib
 
         cols = list(joblib.load(tmp / "meta.pkl")["feature_cols"])
@@ -273,7 +273,7 @@ def run(
     root, out = Path(root), Path(out)
     out.mkdir(parents=True, exist_ok=True)
     code, app = sh.code_hash(), sh.app_hash()
-    status = dict(processed=0, skipped_existing=0, skipped_no_ref=0, skipped_retrain=0, parity_fail=0)
+    status = dict(processed=0, skipped_existing=0, skipped_no_ref=0, skipped_retrain=0, parity_fail=0, errors=0)
     for sc in capture.list_captures(root, "predict"):
         if not _in_window(sc, since, until):
             continue
@@ -293,15 +293,20 @@ def run(
         origin = sh._naive_local(payload["now_local"]).floor("h")
         live = payload["model_predictions"]["predicted_kwh"].to_numpy(dtype=float)
         parts, parity = [], "n/a"
-        for name in arms:
-            caps = caps_for(root, sc, out / "caps") if name == "tpcap" else None
-            with arm_patch(name, caps=caps):
-                rows = sh._forecast(Path(ref), payload, init)
-            if name == "base":
-                ok = len(rows) == len(live) and abs(rows["p50"].to_numpy() - live).max() <= sh.PARITY_TOL_KWH
-                parity = "PASS" if ok else "FAIL"
-            rows.insert(0, "arm", name)
-            parts.append(rows)
+        try:
+            for name in arms:
+                caps = caps_for(root, sc, out / "caps") if name == "tpcap" else None
+                with arm_patch(name, caps=caps):
+                    rows = sh._forecast(Path(ref), payload, init)
+                if name == "base":
+                    ok = len(rows) == len(live) and abs(rows["p50"].to_numpy() - live).max() <= sh.PARITY_TOL_KWH
+                    parity = "PASS" if ok else "FAIL"
+                rows.insert(0, "arm", name)
+                parts.append(rows)
+        except Exception as exc:  # one broken capture must not stop the run; counted and printed
+            status["errors"] += 1
+            print(f"ERROR {sc['capture_id']}: {type(exc).__name__}: {exc}")
+            continue
         df = pd.concat(parts, ignore_index=True)
         df["origin"], df["cutoff"] = origin, sh._naive_local(Path(ref).name.removesuffix(".ref")[:15] + "Z").floor("h")
         df["lead"] = ((df["ts"] - origin) / pd.Timedelta(hours=1)).astype(int)

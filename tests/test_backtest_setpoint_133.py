@@ -247,3 +247,25 @@ def test_runner_is_incremental(synth_captures, tmp_path):
     status = sp.run(synth_captures, out, arms=("base",))
     assert [f.stat().st_mtime_ns for f in sorted(out.glob("rows_*.pkl"))] == mtimes
     assert status["processed"] == 0 and status["skipped_existing"] == 1
+
+
+def test_training_frame_allows_unseeded(monkeypatch):
+    seen = {}
+
+    def fake_replay(root, rid, scratch, **kw):
+        seen.update(kw)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(sp.cr, "replay_train", fake_replay)
+    with pytest.raises(RuntimeError, match="stop here"):
+        sp._training_frame("root", "rid")
+    assert seen.get("allow_unseeded") is True
+
+
+def test_one_failing_capture_does_not_stop_the_run(synth_captures, tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("caps failed")
+
+    monkeypatch.setattr(sp, "caps_for", boom)
+    status = sp.run(synth_captures, tmp_path / "out", arms=("base", "tpcap"))
+    assert status["errors"] == 1 and status["processed"] == 0
