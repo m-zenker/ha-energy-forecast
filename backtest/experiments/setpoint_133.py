@@ -1,0 +1,157 @@
+"""#133 replay: morning room-setpoint step vs the 48 h thermal-pressure projection (backtest only).
+
+Plan ``docs/superpowers/plans/2026-12-04-133-morning-setpoint-replay.md``. Arms (frozen, do not tune):
+
+- ``base``      — live code, no patch (must reproduce the published forecast).
+- ``spprofile`` — (A) on-hour setpoint from the room's 7-day hour-of-day profile, steady deficit per setpoint level.
+- ``tpcap``     — (B) thermal-pressure columns of the prediction X clipped at the served model's training q99.
+- ``noss``      — diagnostic: steady deficit forced to 0 (``DEFICIT_STEADY_MIN_ROWS`` → 10**9).
+
+Every arm forecasts with the served model (``capture_replay.reference_dir_for``); only predict-time code changes.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Iterator
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+from energy_forecast import model as model_mod
+
+PROFILE_DAYS = 7
+PROFILE_MIN_VALUES = 5
+TPCAP_Q = 0.99
+NOSS_MIN_ROWS = 10**9
+ARM_NAMES = ("base", "spprofile", "tpcap", "noss")
+
+
+def setpoint_profile(
+    cdf: pd.DataFrame, now: pd.Timestamp, days: int = PROFILE_DAYS, min_values: int = PROFILE_MIN_VALUES
+) -> dict[int, float]:
+    """Median valid setpoint per local hour-of-day over ``[now − days·24 h, now)``; sparse hours omitted."""
+    d = cdf.dropna(subset=["setpoint"])
+    ts = pd.to_datetime(d["timestamp"])
+    d = d[(ts >= now - pd.Timedelta(days=days)) & (ts < now)]
+    if d.empty:
+        return {}
+    hours = pd.to_datetime(d["timestamp"]).dt.hour
+    g = d["setpoint"].astype(float).groupby(hours.to_numpy())
+    counts, medians = g.size(), g.median()
+    return {int(h): float(medians[h]) for h in counts.index if counts[h] >= min_values}
+
+
+def _steady_deficit(window: pd.DataFrame, setpoint: float, min_rows: int) -> float:
+    same = window[(window["setpoint"] - setpoint).abs() < 0.05]
+    if len(same) < min_rows:
+        return 0.0
+    return float(np.median(np.maximum(0.0, same["setpoint"] - same["current_temp"])))
+
+
+def project_indoor_temps_profile(
+    climate_recent: dict[str, pd.DataFrame],
+    future_timestamps: pd.DatetimeIndex,
+    outdoor_temp_series: pd.Series,
+    tau_hours: float | None = None,
+    heating_active_series: pd.Series | None = None,
+    setpoint_on: float | None = None,
+    setpoint_off: float | None = None,
+) -> dict[str, pd.DataFrame]:
+    """``model._project_indoor_temps`` (copied from commit a70bf47) with arm A's setpoint profile.
+
+    Differences, only when heating is on at hour 0 and the room observation is fresh: on-hours from
+    ``SENSOR_FULL_TRUST_HOURS`` on use the room's hour-of-day profile (live setpoint where the profile has no value),
+    and the floor deficit is ``d_ss(setpoint[i]) + (d0 − d_ss(live setpoint))·decay[i]``. Constants are read from the
+    ``model`` module at call time so the live module's values (and any patch of them) apply to both arms.
+    """
+    m = model_mod
+    tau = tau_hours if (tau_hours and tau_hours > 0) else m.DEFAULT_TAU
+    now = future_timestamps[0]
+    stale_threshold = pd.Timedelta(hours=2)
+    result: dict[str, pd.DataFrame] = {}
+
+    for eid, cdf in climate_recent.items():
+        if cdf.empty:
+            continue
+        cdf = cdf.copy()
+        cdf["timestamp"] = pd.to_datetime(cdf["timestamp"])
+        cdf = cdf.dropna(subset=["current_temp", "setpoint"]).sort_values("timestamp")
+        if cdf.empty:
+            nan_col = np.full(len(future_timestamps), np.nan)
+            result[eid] = pd.DataFrame(
+                {"timestamp": future_timestamps, "current_temp": nan_col, "setpoint": nan_col, "deficit": nan_col}
+            )
+            continue
+        latest = cdf.iloc[-1]
+        room_setpoint = float(latest["setpoint"])
+        age = now - latest["timestamp"]
+        fresh = age <= stale_threshold
+        window = cdf[cdf["timestamp"] > latest["timestamp"] - pd.Timedelta(hours=m.DEFICIT_STEADY_WINDOW_H)]
+        if fresh:
+            t_in_start = float(latest["current_temp"])
+            steady_deficit = _steady_deficit(window, room_setpoint, m.DEFICIT_STEADY_MIN_ROWS)
+        else:
+            t_in_start = room_setpoint
+            steady_deficit = 0.0
+
+        t_out_arr = outdoor_temp_series.reindex(future_timestamps, method="nearest").values.astype(float)
+        n = len(future_timestamps)
+        if heating_active_series is not None and setpoint_on is not None and setpoint_off is not None:
+            on_arr = heating_active_series.reindex(future_timestamps, method="nearest").fillna(0).values.astype(bool)
+            on_setpoint = room_setpoint if on_arr[0] else setpoint_on
+            setpoint_arr = np.where(on_arr, on_setpoint, setpoint_off).astype(float)
+        else:
+            on_arr = np.ones(n, dtype=bool)
+            setpoint_arr = np.full(n, room_setpoint)
+
+        if on_arr[0]:
+            initial_deficit = max(0.0, room_setpoint - t_in_start)
+            decay = np.exp(-np.arange(n, dtype=float) / m.DEFICIT_RECOVERY_TAU_H)
+            ss_arr = np.full(n, steady_deficit)
+            if fresh:  # arm A: profile setpoint and per-level steady deficit
+                prof = setpoint_profile(cdf, now)
+                hours = pd.DatetimeIndex(future_timestamps).hour
+                levels: dict[float, float] = {room_setpoint: steady_deficit}
+                for i in range(m.SENSOR_FULL_TRUST_HOURS, n):
+                    if on_arr[i]:
+                        setpoint_arr[i] = prof.get(int(hours[i]), room_setpoint)
+                        lvl = float(setpoint_arr[i])
+                        if lvl not in levels:
+                            levels[lvl] = _steady_deficit(window, lvl, m.DEFICIT_STEADY_MIN_ROWS)
+                        ss_arr[i] = levels[lvl]
+            floor_deficit = ss_arr + (initial_deficit - steady_deficit) * decay
+        else:
+            floor_deficit = np.zeros(n)
+        t_in_arr = np.empty(n)
+        t_in_arr[0] = t_in_start
+        for i in range(1, n):
+            free = t_in_arr[i - 1] + (t_out_arr[i - 1] - t_in_arr[i - 1]) / tau
+            t_in_arr[i] = max(free, setpoint_arr[i] - floor_deficit[i]) if on_arr[i] else free
+
+        live_deficit_arr = np.maximum(0.0, room_setpoint - t_in_arr)
+        hyst_deficit_arr = np.maximum(0.0, setpoint_arr - t_in_arr)
+        hours_ahead = np.arange(n, dtype=float)
+        blend_span = max(m.SENSOR_BLEND_HOURS - m.SENSOR_FULL_TRUST_HOURS, 1)
+        alpha = np.clip((hours_ahead - m.SENSOR_FULL_TRUST_HOURS) / blend_span, 0.0, 1.0)
+        deficit_arr = live_deficit_arr * (1.0 - alpha) + hyst_deficit_arr * alpha
+        result[eid] = pd.DataFrame(
+            {"timestamp": future_timestamps, "current_temp": t_in_arr, "setpoint": setpoint_arr, "deficit": deficit_arr}
+        )
+    return result
+
+
+@contextlib.contextmanager
+def arm_patch(name: str, caps: dict[str, float] | None = None) -> Iterator[None]:
+    """Predict-time patch for arm *name*. ``physics.py`` imports ``_project_indoor_temps`` from ``model`` at call
+    time, so patching the ``model`` attribute covers both callers."""
+    if name == "base":
+        yield
+    elif name == "spprofile":
+        with mock.patch.object(model_mod, "_project_indoor_temps", project_indoor_temps_profile):
+            yield
+    elif name == "noss":
+        with mock.patch.object(model_mod, "DEFICIT_STEADY_MIN_ROWS", NOSS_MIN_ROWS):
+            yield
+    else:
+        raise ValueError(f"unknown arm {name!r}")
