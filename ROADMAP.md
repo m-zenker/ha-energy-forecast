@@ -286,7 +286,7 @@ Training subtracts a DHW override delta for every non-cancelled entry in `overri
 
 ### #133 — Morning Setpoint Step Inflates the Whole 48 h Forecast (added 2026-12-04)
 
-**Priority:** High (it feeds EM's dawn plan every day). **Status:** replay plan written 2026-12-04, `docs/superpowers/plans/2026-12-04-133-morning-setpoint-replay.md` (backtest only, awaiting owner approval).
+**Priority:** High (it feeds EM's dawn plan every day). **Status:** R1 replay 2026-12-04 (`docs/analysis/2026-12-04-133-setpoint-replay.md`): **no candidate eligible** — A `spprofile` halves the jump but fails the cold-day gate, B `tpcap` does not remove it; the diagnostic `noss` (deficit fades to 0) passes the EM rule (score 7.83 vs base 9.94 kWh, cold bias +18.2 → +10.9 %) and halves the jump — owner decision pending.
 
 **Source:** the PM digest of 2026-12-04 (alpha-6 dawn check) and the owner-requested investigation (`memory/project_forecast_jumps_snapshot_broadcast.md`, section "2026-12-04 recurrence"). Every morning the Netatmo schedule raises the setpoints at 03:00 local: wohnzimmer 19 → 21, esszimmer and badezimmer 19 → 20. The first update after that (03:01Z) adds +1.0..+8.7 kWh to `today` and +1.4..+7.7 to `tomorrow` (11-27..12-04). The jump reverses only when the setpoint drops back; on days the comfort setpoint stays, it stays all day.
 

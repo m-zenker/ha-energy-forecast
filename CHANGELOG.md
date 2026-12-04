@@ -10,6 +10,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `backtest/experiments/setpoint_133.py`, `backtest/experiments/setpoint_133_score.py` — #133 replay of the morning room-setpoint jump (offline tooling only, no app change).
+  - The runner re-runs every hourly predict capture against the model that served it, unchanged (`base`, must reproduce live) and under three forecast-time variants: `spprofile` (room setpoint from its 7-day hour-of-day pattern), `tpcap` (thermal-pressure features capped at the model's training 99th percentile) and `noss` (diagnostic: the deficit fades to 0). Rows use the shadow row format plus a code-version stamp, so re-running after a code change reprocesses instead of mixing versions.
+  - The scorer prints the hour-to-hour jump at morning setpoint steps against all other hours, the EM decision rule per variant, and the decision under the frozen #133 rule.
+  - First reading (`docs/analysis/2026-12-04-133-setpoint-replay.md`): no candidate eligible; the diagnostic `noss` passes the EM rule and halves the jump.
 - `scripts/pull_ha_data.py`, `scripts/_share.py` — the data pull is now version-controlled and safe to re-run (operator tooling, nothing to deploy).
   - **It never lets a worse copy win.** A remote `energy_history.csv` with fewer than 90 % of the local rows, or a shorter time span, does not replace the local copy. Nor does a smaller `regime_log.jsonl`. The remote file is saved beside the local one as `.remote-<timestamp>` and a WARNING is printed; after a normal pull the previous `energy_history.csv` is kept as `.prev`.
   - **It keeps forecast history beyond HA's 30 days.** Each pull merges `pred_history.json` into `data/pred_history_archive_<basis>.json`. Inside the live 30-day window the live values win, so evicted EV hours also leave the archive. A change of the actuals basis starts a new file.
