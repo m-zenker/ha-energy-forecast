@@ -13,6 +13,7 @@ Every arm forecasts with the served model (``capture_replay.reference_dir_for``)
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import shutil
 import tempfile
@@ -33,6 +34,11 @@ PROFILE_MIN_VALUES = 5
 TPCAP_Q = 0.99
 NOSS_MIN_ROWS = 10**9
 ARM_NAMES = ("base", "spprofile", "tpcap", "noss")
+
+
+def exp_code() -> str:
+    """Hash of this file: stamped on every row and cache file so rows from different arm code never mix."""
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
 
 
 def setpoint_profile(
@@ -190,7 +196,7 @@ def caps_for(root: Path, sidecar: dict, cache_dir: Path) -> dict[str, float]:
     if ref is None:
         raise LookupError(f"no reference model for capture {sidecar.get('capture_id')}")
     rid = Path(ref).name.removesuffix(".ref")
-    path = Path(cache_dir) / f"caps_{rid}.json"
+    path = Path(cache_dir) / f"caps_{rid}_{exp_code()}.json"
     if path.exists():
         caps = json.loads(path.read_text())
     else:
@@ -272,15 +278,17 @@ def run(
 
     root, out = Path(root), Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    code, app = sh.code_hash(), sh.app_hash()
+    code, app, exp = sh.code_hash(), sh.app_hash(), exp_code()
     status = dict(processed=0, skipped_existing=0, skipped_no_ref=0, skipped_retrain=0, parity_fail=0, errors=0)
     for sc in capture.list_captures(root, "predict"):
         if not _in_window(sc, since, until):
             continue
         path = out / f"rows_{sc['capture_id']}.pkl"
         if path.exists():
-            status["skipped_existing"] += 1
-            continue
+            old = pd.read_pickle(path)
+            if "exp_code" in old and (old["exp_code"] == exp).all():
+                status["skipped_existing"] += 1
+                continue
         if sc.get("retrain_in_progress"):
             status["skipped_retrain"] += 1
             continue
@@ -311,7 +319,7 @@ def run(
         df["origin"], df["cutoff"] = origin, sh._naive_local(Path(ref).name.removesuffix(".ref")[:15] + "Z").floor("h")
         df["lead"] = ((df["ts"] - origin) / pd.Timedelta(hours=1)).astype(int)
         df["logged_at"], df["blind"] = pd.Timestamp.now(), False  # replay of the past: never blind
-        df["code"], df["app_code"] = code, app
+        df["code"], df["app_code"], df["exp_code"] = code, app, exp
         df["parity"] = parity
         df["sp_step"] = sp_step_flag(payload["predict_kwargs"].get("climate_recent"), origin)
         sh._write(df, path)

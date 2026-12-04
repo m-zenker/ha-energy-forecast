@@ -50,7 +50,9 @@ def jump_pairs(rows: pd.DataFrame) -> pd.DataFrame:
             def total(s, lo, hi):
                 return float(s[(s.index >= lo) & (s.index < hi)].sum())
 
-            d_tom = abs(total(cur, tom, tom + pd.Timedelta(days=1)) - total(prev, tom, tom + pd.Timedelta(days=1)))
+            nxt = tom + pd.Timedelta(days=1)
+            both = cur.index.intersection(prev.index)  # a 00:00 origin's predecessor ends one hour earlier
+            d_tom = abs(total(cur[both], tom, nxt) - total(prev[both], tom, nxt))
             common = cur.index[(cur.index >= o) & (cur.index < tom)].intersection(prev.index)
             d_rest = abs(float(cur[common].sum() - prev[common].sum()))
             out.append(
@@ -64,6 +66,22 @@ def jump_pairs(rows: pd.DataFrame) -> pd.DataFrame:
                 )
             )
     return pd.DataFrame(out)
+
+
+def window_rows(rows: pd.DataFrame, since: pd.Timestamp, until: pd.Timestamp) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(rows for the jump metric: origins on since−1 d … until, all their hours; rows for the EM rule: ts ≤ until)."""
+    day = rows["origin"].dt.normalize()
+    jump_rows = rows[(day >= since - pd.Timedelta(days=1)) & (day <= until)]
+    em_rows = rows[rows["ts"].dt.normalize() <= until]
+    return jump_rows, em_rows
+
+
+def check_exp_code(rows: pd.DataFrame) -> None:
+    """Refuse rows written by different versions of the arm code (shadow rows carry no ``exp_code``)."""
+    if "exp_code" in rows:
+        codes = rows["exp_code"].dropna().unique()
+        if len(codes) > 1:
+            raise ValueError(f"rows come from different exp_code: {', '.join(map(str, codes))} — re-run the replay")
 
 
 def jump_summary(pairs: pd.DataFrame) -> pd.DataFrame:
@@ -158,12 +176,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     weather = frame.weather
     daily_temp = weather["temp_c"].groupby(pd.to_datetime(weather["timestamp"]).dt.normalize()).mean()
     rows = es.merge_rows([load(o) for o in a.out])
-    rows = rows[rows["ts"].dt.normalize() <= a.until]
+    check_exp_code(rows)
     if "sp_step" in rows:
         rows["sp_step"] = rows["sp_step"].fillna(False).astype(bool)
     n_origins = rows["origin"].nunique()
     n_fail = rows.loc[rows.get("parity", pd.Series(dtype=str)) == "FAIL", "origin"].nunique() if "parity" in rows else 0
-    pairs = jump_pairs(rows[rows["origin"].dt.normalize() >= a.since - pd.Timedelta(days=1)])
+    jump_rows, rows = window_rows(rows, a.since, a.until)
+    pairs = jump_pairs(jump_rows)
     jump = jump_summary(pairs)
     binding = {"tpcap": binding_share(rows, "tpcap")} if "tpcap" in set(rows["arm"]) else {}
     arms = [x for x in rows["arm"].unique() if x not in ("base", a.noise)]

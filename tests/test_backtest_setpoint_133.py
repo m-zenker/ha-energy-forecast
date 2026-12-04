@@ -269,3 +269,30 @@ def test_one_failing_capture_does_not_stop_the_run(synth_captures, tmp_path, mon
     monkeypatch.setattr(sp, "caps_for", boom)
     status = sp.run(synth_captures, tmp_path / "out", arms=("base", "tpcap"))
     assert status["errors"] == 1 and status["processed"] == 0
+
+
+def test_runner_reprocesses_when_arm_code_changes(synth_captures, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    sp.run(synth_captures, out, arms=("base",))
+    (f,) = out.glob("rows_*.pkl")
+    assert pd.read_pickle(f)["exp_code"].iloc[0] == sp.exp_code()
+    monkeypatch.setattr(sp, "exp_code", lambda: "changed")
+    status = sp.run(synth_captures, out, arms=("base",))
+    assert status["processed"] == 1 and status["skipped_existing"] == 0
+    assert pd.read_pickle(f)["exp_code"].iloc[0] == "changed"
+
+
+def test_caps_cache_is_keyed_by_arm_code(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    calls = []
+    monkeypatch.setattr(
+        sp,
+        "training_caps",
+        lambda r, rid, q=sp.TPCAP_Q: calls.append(rid) or {"thermal_pressure": {"q": 0.4, "max": 1, "share_pos": 0}},
+    )
+    monkeypatch.setattr(sp.cr, "reference_dir_for", lambda root, sc: Path("/x/retrain/R1.ref"))
+    sp.caps_for("root", {}, tmp_path)
+    monkeypatch.setattr(sp, "exp_code", lambda: "changed")
+    sp.caps_for("root", {}, tmp_path)
+    assert calls == ["R1", "R1"]
