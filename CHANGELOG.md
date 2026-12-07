@@ -8,6 +8,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-07
+
+Patch release on top of 0.12.0. Three changes reach the live forecast: the DHW override correction now applies only at the override hour (#122), P10/P90 bands move with a pending override, and a weather-provider outage reuses the last good weather forecast instead of training medians. The app also makes fewer HA history calls (#130). Calibrated bands (#121) and `KEEP_NAN_LAG_ROWS` (#123) ship switched **off**. Most entries below are offline backtest and operator tooling that does not touch the running app.
+
+### Upgrading from 0.12.0
+
+- **Replace the whole `apps/energy_forecast/` folder**: `interval_calibration.py` is new and is imported at startup.
+- No new config keys, services, sensors or Python packages. Model, caches and `pred_history.json` keep working; `pred_history.json` gains a `"bands"` key on the next write.
+
 ### Added
 
 - `backtest/experiments/setpoint_133.py`, `backtest/experiments/setpoint_133_score.py` — #133 replay of the morning room-setpoint jump (offline tooling only, no app change).
