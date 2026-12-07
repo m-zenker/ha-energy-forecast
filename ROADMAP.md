@@ -4,7 +4,7 @@ Current: **dev v0.12.1-alpha-7** (2026-12-04, deployed, 1926 tests; #133 setpoin
 
 ---
 
-## Next Steps (as of 2026-12-02)
+## Next Steps (as of 2026-12-04)
 
 Start here. Everything below this section is detail and history.
 
