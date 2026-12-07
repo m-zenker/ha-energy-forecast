@@ -8,6 +8,7 @@ Covers:
 
 from __future__ import annotations
 
+import logging
 import math
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ from energy_forecast.energy_forecast import (
     _ev_mae_excluded_hours,
     _ev_sensor_kwh_by_hour,
     _fit_band_calibration,
+    _log_band_status,
     _subtract_sub_sensors,
     _tomorrow_local_date,
 )
@@ -398,6 +400,24 @@ class TestCalibratedBands:
 
     def test_fit_too_little_history_warms_up(self):
         assert _fit_band_calibration({}, {}, {}, self.TODAY, on_target_basis=True) == (None, None)
+
+    @staticmethod
+    def _info_lines(caplog):
+        return [r for r in caplog.records if r.levelno == logging.INFO and "Interval calibration:" in r.getMessage()]
+
+    def test_band_status_logged_once_until_status_or_days_change(self, caplog):
+        b = {"status": "warming_up", "n_days": None, "q_up_pool": None, "q_dn_pool": None}
+        with caplog.at_level(logging.DEBUG, logger="energy_forecast"):
+            key = _log_band_status(b, None)
+            key = _log_band_status(b, key)  # unchanged -> DEBUG only
+            assert len(self._info_lines(caplog)) == 1
+            cal = {"status": "calibrated", "n_days": 7, "q_up_pool": 1.1, "q_dn_pool": 0.9}
+            key = _log_band_status(cal, key)  # status change -> INFO
+            key = _log_band_status({**cal, "q_up_pool": 1.2}, key)  # q drift alone -> DEBUG
+            assert len(self._info_lines(caplog)) == 2
+            _log_band_status({**cal, "n_days": 8}, key)  # new day of history -> INFO
+            assert len(self._info_lines(caplog)) == 3
+        assert sum("Interval calibration:" in r.getMessage() for r in caplog.records) == 5
 
     def test_band_order_holds_everywhere(self):
         """Every calibrated band contains the published point, even where the shipped lo exceeds it."""
@@ -5065,6 +5085,7 @@ class _FakeUpdateSensors:
         self._band_history = {}
         self._actuals_history = {}
         self._actuals_on_target_basis = True
+        self._last_band_log_key = None
         self._actuals_migration_warned = frozenset()
         self._baseline_included_sensors = []
         self._ml_model = _FakeMLModelForUpdateSensors()
