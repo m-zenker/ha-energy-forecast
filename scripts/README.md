@@ -100,7 +100,7 @@ reads and writes the same files as one from the main tree.
 | `check_regime_stability.py` | check | no | #110 post-deploy regime-label stability. |
 | `check_ha_status.py` | check | no | Add-on state, forecast freshness and setup status into `logs/ha_status.md`. |
 | `check_ha_logs.py` | check | no | New AppDaemon log errors and warnings into `logs/ha_errors.md`. |
-| `deploy.py` | ops | yes | Upload the app, append its `apps.yaml` entry, restart AppDaemon (no backup yet). |
+| `deploy.py` | ops | yes | Upload the app, append its `apps.yaml` entry, restart AppDaemon (no backup yet), then wait (max 180 s) for AppDaemon to report started and scan the post-restart log (`--no-wait` skips). |
 | `check_public_hygiene.py` | dev | no | Public-repo leak guard (pre-commit hook and CI test). |
 | `regime_harness.py` | dev | no | Live-equivalent training harness for `backtest_regime.py`. |
 | `_share.py` | lib | no | Samba read helpers, atomic writes, data-directory resolution. |
