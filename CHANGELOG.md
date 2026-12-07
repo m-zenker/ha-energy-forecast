@@ -8,6 +8,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
+
+### Fixed
+
+- `scripts/deploy.py` — the deploy now waits for AppDaemon to come back after the restart instead of exiting right away with "ready in ~2 minutes". It reads the add-on log every 10 s until AppDaemon logs `App initialization complete` after the restart (at most 180 s), then lists ERROR/CRITICAL lines from after the restart (the add-on is shared, so lines may come from ha-energy-manager apps). Prints `AppDaemon started` or `NOT READY after 180s` (exit 0 either way; a slow start is inconclusive), exits 1 on a CRITICAL line. `--no-wait` keeps the old behaviour (restart and exit).
+
 ## [0.12.1] - 2026-12-07
 
 Patch release on top of 0.12.0. Three changes reach the live forecast: the DHW override correction now applies only at the override hour (#122), P10/P90 bands move with a pending override, and a weather-provider outage reuses the last good weather forecast instead of training medians. The app also makes fewer HA history calls (#130). Calibrated bands (#121) and `KEEP_NAN_LAG_ROWS` (#123) ship switched **off**. Most entries below are offline backtest and operator tooling that does not touch the running app.

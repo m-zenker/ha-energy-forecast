@@ -574,6 +574,7 @@ class EnergyForecast(hass.Hass):
         self._band_history: dict[Any, tuple[float, float]] = {}
         self._actuals_history: dict[Any, float] = {}  # key: pd.Timestamp (floored 1h), rolling 30d actuals
         self._actuals_on_target_basis: bool = True  # False until legacy gross actuals are migrated (#117)
+        self._last_band_log_key: tuple | None = None  # dedupe: (status, n_days) last logged at INFO
         self._actuals_migration_warned: frozenset = frozenset()  # dedupe: missing-prefix set already warned about
         self._last_adaptive_retrain: datetime = datetime.min
 
@@ -2484,13 +2485,7 @@ class EnergyForecast(hass.Hass):
             band_status=band_status,
         )
         _bands = aggregated["bands"]
-        _LOGGER.info(
-            "Interval calibration: status=%s n_days=%s q_up_pool=%s q_dn_pool=%s",
-            _bands["status"],
-            _bands["n_days"],
-            _bands["q_up_pool"],
-            _bands["q_dn_pool"],
-        )
+        self._last_band_log_key = _log_band_status(_bands, self._last_band_log_key)
         if any(q is not None and q > INTERVAL_CAL_Q_WARN for q in (_bands["q_up_pool"], _bands["q_dn_pool"])):
             _LOGGER.warning(
                 "Interval calibration factor above %s: q_up_pool=%s q_dn_pool=%s",
@@ -3954,6 +3949,21 @@ def _fit_band_calibration(
     except Exception as exc:  # calibration must never break a forecast update
         _LOGGER.warning("Interval calibration fit failed: %s", exc)
         return None, "error"
+
+
+def _log_band_status(bands: dict, last_key: tuple | None) -> tuple:
+    """Log the calibration status at INFO only when (status, n_days) changed, else DEBUG; returns the new key."""
+    key = (bands["status"], bands["n_days"])
+    level = logging.INFO if key != last_key else logging.DEBUG
+    _LOGGER.log(
+        level,
+        "Interval calibration: status=%s n_days=%s q_up_pool=%s q_dn_pool=%s",
+        bands["status"],
+        bands["n_days"],
+        bands["q_up_pool"],
+        bands["q_dn_pool"],
+    )
+    return key
 
 
 _BAND_KEYS = (
