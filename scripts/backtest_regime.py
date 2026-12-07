@@ -17,7 +17,19 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _share  # noqa: E402  (scripts/ is on sys.path above)
 import regime_harness as rh  # noqa: E402  (also puts apps/ on sys.path and stubs hassapi)
+
+DEFAULT_DATA = _share.default_data_dir()  # the main checkout's data/, also from a worktree
+
+SCRIPT_META = {
+    "lifecycle": "score",
+    "purpose": "#110 regime-label backtest (gate reproduction + arms)",
+    "reads": "--data-dir (default data/)",
+    "writes": "--root scratch dir, --out JSON (default under data/)",
+    "creds": [],
+    "live_writes": False,
+}
 
 REPO = rh.REPO
 GATE_MIN_AGREEMENT = 0.90
@@ -441,13 +453,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("gate", help="reproduce the live clusterer/model before any backtest counts")
-    g.add_argument("--data-dir", type=Path, default=REPO / "data")
+    g.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
     g.add_argument("--root", type=Path, required=True, help="scratch directory (not shared across runs)")
-    g.add_argument("--out", type=Path, default=REPO / "data" / "backtest_regime_gate.json")
+    g.add_argument("--out", type=Path, default=DEFAULT_DATA / "backtest_regime_gate.json")
     b = sub.add_parser("backtest", help="H / T / N (+ jitter control) backtest and decision")
-    b.add_argument("--data-dir", type=Path, default=REPO / "data")
+    b.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
     b.add_argument("--root", type=Path, required=True, help="scratch directory (resumable: per-cell cache)")
-    b.add_argument("--out", type=Path, default=REPO / "data" / "backtest_regime_results.json")
+    b.add_argument("--out", type=Path, default=DEFAULT_DATA / "backtest_regime_results.json")
     b.add_argument("--arms", nargs="+", choices=sorted(ARM_SPECS), help="default: H T N J")
     b.add_argument("--folds", nargs="+", choices=sorted(FOLDS), help="default: all")
     args = ap.parse_args(argv)

@@ -24,14 +24,17 @@ from energy_forecast.energy_forecast import (
     _blend_today_totals,
     _build_regime_log_record,
     _build_shap_narrative,
+    _calibrated_bands,
     _compute_anomaly,
     _compute_live_mae,
     _ev_mae_excluded_hours,
     _ev_sensor_kwh_by_hour,
+    _fit_band_calibration,
     _subtract_sub_sensors,
     _tomorrow_local_date,
 )
 from energy_forecast.heating_season import default_thresholds
+from energy_forecast.interval_calibration import BlockCalibration
 from energy_forecast.model import EnergyForecastModel
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -292,6 +295,136 @@ class TestIntervalBlend:
         assert abs(blocks_high["00_03"] - 6.0) < 1e-6
 
 
+# ── _calibrated_bands (#121) ──────────────────────────────────────────────────
+
+
+def _hand_cal() -> BlockCalibration:
+    """All slot factors 0.5 except q_up[18] = 1.0; pools 0.5."""
+    q_up = {h: 0.5 for h in range(0, 24, 3)}
+    q_up[18] = 1.0
+    q_dn = {h: 0.5 for h in range(0, 24, 3)}
+    return BlockCalibration(q_up=q_up, q_dn=q_dn, q_up_pool=0.5, q_dn_pool=0.5, n_days=14, n_blocks=112)
+
+
+class TestCalibratedBands:
+    """48 h of p50 = 1, lo = 0.5, hi = 2.0 per hour (block: p50 3, lo 1.5, hi 6)."""
+
+    TODAY = pd.Timestamp("2026-03-12 00:00")
+
+    def _run(self, now: pd.Timestamp, actuals: pd.DataFrame | None = None) -> dict:
+        ts = pd.date_range(self.TODAY, periods=48, freq="1h").values.astype("datetime64[ns]")
+        today_np = np.datetime64(self.TODAY, "ns")
+        return _calibrated_bands(
+            ts,
+            np.full(48, 1.0),
+            ts,
+            np.full(48, 0.5),
+            np.full(48, 2.0),
+            actuals,
+            today_np,
+            today_np + np.timedelta64(1, "D"),
+            np.datetime64(now, "ns"),
+            _hand_cal(),
+        )
+
+    def test_returns_exactly_the_shipped_band_keys(self):
+        bands = self._run(self.TODAY)
+        assert set(bands) == {
+            "next_3h_low",
+            "next_3h_high",
+            "today_low",
+            "today_high",
+            "tomorrow_low",
+            "tomorrow_high",
+            "blocks_today_low",
+            "blocks_today_high",
+            "blocks_tomorrow_low",
+            "blocks_tomorrow_high",
+        }
+        assert list(bands["blocks_tomorrow_low"]) == [f"{h:02d}_{h + 3:02d}" for h in range(0, 24, 3)]
+
+    def test_tomorrow_block_values(self):
+        bands = self._run(self.TODAY)
+        assert bands["blocks_tomorrow_low"]["00_03"] == pytest.approx(3 - 0.5 * 1.5)
+        assert bands["blocks_tomorrow_high"]["00_03"] == pytest.approx(3 + 0.5 * 3)
+        assert bands["blocks_tomorrow_high"]["18_21"] == pytest.approx(3 + 1.0 * 3)
+        assert bands["blocks_tomorrow_low"]["18_21"] == pytest.approx(2.25)
+
+    def test_tomorrow_total_is_rss(self):
+        bands = self._run(self.TODAY)
+        assert bands["tomorrow_high"] == pytest.approx(24 + math.sqrt(7 * 1.5**2 + 3.0**2), abs=1e-3)
+        assert bands["tomorrow_low"] == pytest.approx(24 - math.sqrt(8 * 0.75**2), abs=1e-3)
+
+    def test_next_3h_uses_pooled_factors(self):
+        bands = self._run(self.TODAY + pd.Timedelta(hours=10))
+        assert bands["next_3h_low"] == pytest.approx(3 - 0.5 * 1.5)
+        assert bands["next_3h_high"] == pytest.approx(3 + 0.5 * 3)
+
+    def test_partial_today_block(self):
+        now = self.TODAY + pd.Timedelta(hours=10)
+        actuals = pd.DataFrame({"timestamp": [self.TODAY + pd.Timedelta(hours=9)], "gross_kwh": [4.0]})
+        bands = self._run(now, actuals)
+        # 09:00 actual 4.0 + calibrated future part (p50 2, lo 1, hi 4) with q = 0.5
+        assert bands["blocks_today_low"]["09_12"] == pytest.approx(4.0 + (2 - 0.5 * 1.0))
+        assert bands["blocks_today_high"]["09_12"] == pytest.approx(4.0 + (2 + 0.5 * 2.0))
+        # A fully future today block is calibrated as a tomorrow block.
+        assert bands["blocks_today_low"]["12_15"] == pytest.approx(2.25)
+        assert bands["blocks_today_high"]["18_21"] == pytest.approx(6.0)
+        # today: elapsed actuals (only 4.0 present) + rss of the future parts (10:00-24:00)
+        dn = math.sqrt(0.5**2 + 4 * 0.75**2)
+        up = math.sqrt(1.0**2 + 3 * 1.5**2 + 3.0**2)
+        assert bands["today_low"] == pytest.approx(4.0 + 14 - dn, abs=1e-3)
+        assert bands["today_high"] == pytest.approx(4.0 + 14 + up, abs=1e-3)
+
+    def test_elapsed_block_equals_actuals(self):
+        now = self.TODAY + pd.Timedelta(hours=6)
+        actuals = _make_actuals(self.TODAY, 6, kwh=2.0)
+        bands = self._run(now, actuals)
+        assert bands["blocks_today_low"]["00_03"] == pytest.approx(6.0)
+        assert bands["blocks_today_high"]["00_03"] == pytest.approx(6.0)
+
+    def test_values_rounded_to_3dp(self):
+        bands = self._run(self.TODAY)
+        assert bands["tomorrow_high"] == round(bands["tomorrow_high"], 3)
+
+    def test_fit_skipped_while_basis_pending(self):
+        with patch("energy_forecast.energy_forecast.fit_block_calibration") as fit:
+            assert _fit_band_calibration({}, {}, {}, self.TODAY, on_target_basis=False) == (None, "basis_pending")
+        fit.assert_not_called()
+
+    def test_fit_error_is_swallowed(self):
+        with patch("energy_forecast.energy_forecast.fit_block_calibration", side_effect=ValueError("boom")):
+            assert _fit_band_calibration({}, {}, {}, self.TODAY, on_target_basis=True) == (None, "error")
+
+    def test_fit_too_little_history_warms_up(self):
+        assert _fit_band_calibration({}, {}, {}, self.TODAY, on_target_basis=True) == (None, None)
+
+    def test_band_order_holds_everywhere(self):
+        """Every calibrated band contains the published point, even where the shipped lo exceeds it."""
+        today = pd.Timestamp.now().normalize()
+        now = today + pd.Timedelta(hours=13)
+        rng = np.random.default_rng(7)
+        ts = pd.date_range(today, periods=48, freq="1h")
+        p50 = rng.uniform(0.2, 3.0, 48)
+        preds = pd.DataFrame({"timestamp": ts, "predicted_kwh": p50})
+        ivs = pd.DataFrame(
+            {
+                "timestamp": ts,
+                # shipped lo may sit above p50 and hi below it (quantile crossing)
+                "low_kwh": p50 * rng.uniform(0.3, 1.2, 48),
+                "high_kwh": p50 * rng.uniform(0.9, 2.5, 48),
+            }
+        )
+        actuals = pd.DataFrame({"timestamp": ts[:13], "gross_kwh": rng.uniform(0.2, 3.0, 13)})
+        result = TestAggregate()._run(today, now, preds, actuals=actuals, intervals=ivs, band_cal=_hand_cal())
+        cal = result["bands"]["calibrated"]
+        for key in ("next_3h", "today", "tomorrow"):
+            assert cal[f"{key}_low"] <= result[key] <= cal[f"{key}_high"], key
+        for day in ("today", "tomorrow"):
+            for slot, point in result[f"blocks_{day}"].items():
+                assert cal[f"blocks_{day}_low"][slot] <= point <= cal[f"blocks_{day}_high"][slot], (day, slot)
+
+
 # ── _aggregate ────────────────────────────────────────────────────────────────
 
 
@@ -310,13 +443,19 @@ def _pred_df(start: pd.Timestamp, n: int = 48, kwh: float = 1.0) -> pd.DataFrame
 class TestAggregate:
     """_aggregate wires predictions + actuals into the sensor value dict."""
 
-    def _run(self, today, now, predictions, actuals=None, intervals=None):
+    def _run(self, today, now, predictions, actuals=None, intervals=None, band_cal=None, band_status=None):
         from energy_forecast.energy_forecast import EnergyForecast
 
         with patch("pandas.Timestamp.now") as mock_now:
             mock_now.return_value = now
             return EnergyForecast._aggregate(
-                _fake_self_for_aggregate(), predictions, actuals, live_temp=None, intervals=intervals
+                _fake_self_for_aggregate(),
+                predictions,
+                actuals,
+                live_temp=None,
+                intervals=intervals,
+                band_cal=band_cal,
+                band_status=band_status,
             )
 
     def test_next_1h_sums_only_one_future_hour(self):
@@ -459,6 +598,118 @@ class TestAggregate:
         assert result["blocks_today_high"]["06_09"] == pytest.approx(7.0)
         assert result["blocks_today_low"]["00_03"] == pytest.approx(9.0)
         assert result["blocks_today_high"]["21_24"] == pytest.approx(6.0)
+
+    # ── Calibrated bands / status (#121) ──────────────────────────────────────
+
+    _BAND_KEYS = (
+        "next_3h_low",
+        "next_3h_high",
+        "today_low",
+        "today_high",
+        "tomorrow_low",
+        "tomorrow_high",
+        "blocks_today_low",
+        "blocks_today_high",
+        "blocks_tomorrow_low",
+        "blocks_tomorrow_high",
+    )
+
+    def _band_inputs(self):
+        today = pd.Timestamp.now().normalize()
+        ts = pd.date_range(today, periods=48, freq="1h")
+        preds = _pred_df(today, n=48, kwh=1.0)
+        ivs = pd.DataFrame({"timestamp": ts, "low_kwh": np.full(48, 0.5), "high_kwh": np.full(48, 2.0)})
+        return today, preds, ivs
+
+    def _top_level(self, result):
+        return {k: result[k] for k in self._BAND_KEYS}
+
+    def test_status_unavailable_without_intervals(self):
+        today, preds, _ = self._band_inputs()
+        result = self._run(today, today, preds, intervals=None, band_cal=_hand_cal())
+        assert result["bands"] == {
+            "status": "unavailable",
+            "shipped": None,
+            "calibrated": None,
+            "n_days": None,
+            "q_up_pool": None,
+            "q_dn_pool": None,
+        }
+        assert not any(k in result for k in self._BAND_KEYS)
+
+    def test_status_warming_up_without_cal(self):
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs)
+        bands = result["bands"]
+        assert bands["status"] == "warming_up"
+        assert bands["calibrated"] is None
+        assert bands["n_days"] is None
+        assert self._top_level(result) == bands["shipped"]
+
+    def test_status_basis_pending(self):
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs, band_status="basis_pending")
+        assert result["bands"]["status"] == "basis_pending"
+        assert result["bands"]["calibrated"] is None
+        assert self._top_level(result) == result["bands"]["shipped"]
+
+    def test_shadow_publishes_shipped(self):
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs, band_cal=_hand_cal())
+        bands = result["bands"]
+        assert bands["status"] == "shadow"
+        assert bands["n_days"] == 14
+        assert bands["q_up_pool"] == 0.5
+        assert bands["q_dn_pool"] == 0.5
+        assert set(bands["shipped"]) == set(bands["calibrated"]) == set(self._BAND_KEYS)
+        assert self._top_level(result) == bands["shipped"]
+        assert bands["shipped"] != bands["calibrated"]
+        assert result["tomorrow_high"] == pytest.approx(48.0)  # shipped: 24 × 2.0
+
+    def test_live_publishes_calibrated(self, monkeypatch):
+        import energy_forecast.energy_forecast as ef_mod
+
+        monkeypatch.setattr(ef_mod, "INTERVAL_CALIBRATION_LIVE", True)
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs, band_cal=_hand_cal())
+        bands = result["bands"]
+        assert bands["status"] == "live"
+        assert self._top_level(result) == bands["calibrated"]
+        assert result["tomorrow_high"] == pytest.approx(24 + math.sqrt(7 * 1.5**2 + 3.0**2), abs=1e-3)
+
+    def test_live_flag_without_cal_keeps_shipped(self, monkeypatch):
+        import energy_forecast.energy_forecast as ef_mod
+
+        monkeypatch.setattr(ef_mod, "INTERVAL_CALIBRATION_LIVE", True)
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs)
+        assert result["bands"]["status"] == "warming_up"
+        assert self._top_level(result) == result["bands"]["shipped"]
+
+    def test_status_error_publishes_shipped(self, monkeypatch, caplog):
+        import logging
+
+        import energy_forecast.energy_forecast as ef_mod
+
+        def _boom(*args, **kwargs):
+            raise ValueError("boom")
+
+        monkeypatch.setattr(ef_mod, "_calibrated_bands", _boom)
+        monkeypatch.setattr(ef_mod, "INTERVAL_CALIBRATION_LIVE", True)
+        today, preds, ivs = self._band_inputs()
+        with caplog.at_level(logging.WARNING, logger=ef_mod._LOGGER.name):
+            result = self._run(today, today, preds, intervals=ivs, band_cal=_hand_cal())
+        bands = result["bands"]
+        assert bands["status"] == "error"
+        assert bands["calibrated"] is None
+        assert self._top_level(result) == bands["shipped"]
+        assert "boom" in caplog.text
+
+    def test_status_error_from_fit(self):
+        today, preds, ivs = self._band_inputs()
+        result = self._run(today, today, preds, intervals=ivs, band_status="error")
+        assert result["bands"]["status"] == "error"
+        assert self._top_level(result) == result["bands"]["shipped"]
 
 
 # ── M4 — EV blending consistency ─────────────────────────────────────────────
@@ -804,6 +1055,7 @@ class _FakeSelf:
     def __init__(self):
         self._ml_model = MagicMock()
         self._ml_model.model = None  # prevents _update_sensors execution
+        self._band_history = {}
         self._lock = MagicMock()
         self._lock.acquire.return_value = False  # always "busy" → immediate return
         self._timezone = "Europe/Zurich"
@@ -2815,6 +3067,85 @@ class TestFetchCorrectionDfs:
 # ── Prediction history persistence ────────────────────────────────────────────
 
 
+class TestAccumulateBandHistory:
+    """#121: served P10/P90 stored per hour next to pred_history."""
+
+    NOW = pd.Timestamp("2024-01-10 12:30")
+
+    @staticmethod
+    def _iv(ts_list, lo=1.0, hi=3.0):
+        return pd.DataFrame({"timestamp": ts_list, "low_kwh": [lo] * len(ts_list), "high_kwh": [hi] * len(ts_list)})
+
+    def test_band_history_stores_only_new_pred_hours(self):
+        from energy_forecast.energy_forecast import _accumulate_band_history
+
+        t1 = pd.Timestamp("2024-01-10 20:00")
+        t2 = pd.Timestamp("2024-01-10 21:00")
+        result = _accumulate_band_history({}, self._iv([t1, t2], 1.5, 2.5), {t1}, self.NOW)
+        assert result == {t1: (1.5, 2.5)}
+
+    def test_band_history_keep_first(self):
+        from energy_forecast.energy_forecast import _accumulate_band_history
+
+        t1 = pd.Timestamp("2024-01-10 20:00")
+        result = _accumulate_band_history({t1: (0.1, 0.2)}, self._iv([t1], 1.5, 2.5), set(), self.NOW)
+        assert result == {t1: (0.1, 0.2)}
+
+    def test_band_history_none_intervals(self):
+        from energy_forecast.energy_forecast import _accumulate_band_history
+
+        t1 = pd.Timestamp("2024-01-10 20:00")
+        assert _accumulate_band_history({t1: (1.0, 2.0)}, None, {t1}, self.NOW) == {t1: (1.0, 2.0)}
+
+    def test_band_history_prunes_30d(self):
+        from energy_forecast.energy_forecast import _accumulate_band_history
+
+        cutoff = self.NOW.floor("1h") - pd.Timedelta(days=30)
+        old = cutoff - pd.Timedelta(hours=1)
+        result = _accumulate_band_history({old: (1.0, 2.0), cutoff: (1.0, 2.0)}, None, set(), self.NOW)
+        assert old not in result
+        assert cutoff in result
+
+
+class TestShiftIntervals:
+    def test_safe_shift_keeps_unshifted_on_error(self, monkeypatch):
+        import energy_forecast.energy_forecast as ef
+
+        def boom(*a, **k):
+            raise ValueError("cannot reindex on an axis with duplicate labels")
+
+        monkeypatch.setattr(ef, "_shift_intervals", boom)
+        iv = self._iv()
+        assert ef._safe_shift_intervals(iv, pd.Series(dtype=float)) is iv
+
+    @staticmethod
+    def _iv():
+        ts = pd.date_range("2024-01-10 00:00", periods=4, freq="1h")
+        return pd.DataFrame({"timestamp": ts, "low_kwh": [1.0] * 4, "high_kwh": [2.0] * 4})
+
+    def test_shift_applied_and_floored(self):
+        from energy_forecast.energy_forecast import _shift_intervals
+
+        iv = self._iv()
+        t1, t2 = iv["timestamp"][1], iv["timestamp"][2]
+        out = _shift_intervals(iv, pd.Series({t1: 1.0, t2: -5.0}))
+        assert out["high_kwh"][1] == pytest.approx(3.0)
+        assert out["low_kwh"][2] == 0.0
+        assert out["high_kwh"][2] == 0.0
+        assert out["low_kwh"][0] == 1.0 and out["high_kwh"][3] == 2.0
+        assert iv["high_kwh"][1] == 2.0  # input not mutated
+
+    def test_tz_aware_delta_index_still_matches(self):
+        from energy_forecast.energy_forecast import _shift_intervals
+
+        iv = self._iv()
+        t1 = iv["timestamp"][1]
+        delta = pd.Series({t1.tz_localize("Europe/Zurich"): 1.0})
+        out = _shift_intervals(iv, delta)
+        assert out["high_kwh"][1] == pytest.approx(3.0)
+        assert out["low_kwh"][1] == pytest.approx(2.0)
+
+
 class TestPredHistoryPersistence:
     """Tests for _load_pred_history and _save_pred_history methods."""
 
@@ -2830,6 +3161,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app.log = MagicMock()
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
 
         # Prepare test data
@@ -2872,6 +3204,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app.log = MagicMock()
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
 
         # Create data with one old entry (35 days ago) and one recent (5 days ago)
@@ -2915,6 +3248,7 @@ class TestPredHistoryPersistence:
 
         # Pre-populate in-memory dict
         app._pred_history = {ts_key: 1.0}
+        app._band_history = {}
         app._actuals_history = {}
 
         # Write file with different value for the same key
@@ -2943,6 +3277,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app.log = MagicMock()
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
 
         # File doesn't exist
@@ -2968,6 +3303,7 @@ class TestPredHistoryPersistence:
         app = MagicMock(spec=EnergyForecast)
         app._timezone = "Europe/Zurich"
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
 
         # Write invalid JSON
@@ -2995,6 +3331,7 @@ class TestPredHistoryPersistence:
 
         now = pd.Timestamp.now().normalize()
         app._pred_history = {now - pd.Timedelta(days=1): 1.5}
+        app._band_history = {}
         app._actuals_history = {now - pd.Timedelta(days=2): 2.0}
         app._actuals_on_target_basis = True
 
@@ -3026,6 +3363,7 @@ class TestPredHistoryPersistence:
         app = MagicMock(spec=EnergyForecast)
         app._timezone = "Europe/Zurich"
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
         app._actuals_on_target_basis = True
 
@@ -3048,6 +3386,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app.log = MagicMock()
         app._pred_history = {}
+        app._band_history = {}
         app._actuals_history = {}
         return app, mock_path
 
@@ -3092,6 +3431,50 @@ class TestPredHistoryPersistence:
         app._actuals_on_target_basis = True
         EnergyForecast._load_pred_history(app)
         assert app._actuals_on_target_basis is True
+
+    def test_save_load_roundtrip_bands(self, tmp_path, monkeypatch):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        monkeypatch.setattr("energy_forecast.energy_forecast.PRED_HISTORY_PATH", tmp_path / "pred_history.json")
+        app = MagicMock(spec=EnergyForecast)
+        app._timezone = "Europe/Zurich"
+        app._pred_history = {}
+        app._actuals_history = {}
+        app._actuals_on_target_basis = True
+        now = pd.Timestamp.now().normalize()
+        bands = {now - pd.Timedelta(days=1): (0.5, 1.5), now - pd.Timedelta(days=2): (0.0, 2.25)}
+        app._band_history = dict(bands)
+        EnergyForecast._save_pred_history(app)
+
+        app2 = MagicMock(spec=EnergyForecast)
+        app2._timezone = "Europe/Zurich"
+        app2._pred_history = {}
+        app2._actuals_history = {}
+        app2._band_history = {}
+        EnergyForecast._load_pred_history(app2)
+        assert app2._band_history == bands
+        assert all(isinstance(v, tuple) for v in app2._band_history.values())
+
+    def test_load_without_bands_key(self, tmp_path, monkeypatch, caplog):
+        import json
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        path = tmp_path / "pred_history.json"
+        monkeypatch.setattr("energy_forecast.energy_forecast.PRED_HISTORY_PATH", path)
+        now = pd.Timestamp.now().normalize()
+        path.write_text(json.dumps({"pred": {(now - pd.Timedelta(days=1)).isoformat(): 1.0}, "actuals": {}}))
+        app = MagicMock(spec=EnergyForecast)
+        app._timezone = "Europe/Zurich"
+        app._pred_history = {}
+        app._actuals_history = {}
+        app._band_history = {}
+        with caplog.at_level(logging.WARNING):
+            EnergyForecast._load_pred_history(app)
+        assert app._band_history == {}
+        assert len(app._pred_history) == 1
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 class TestUpdateCheckStatePersistence:
@@ -3524,6 +3907,72 @@ class TestShapFeatureLabelCoverage:
 
         for feat in ("physics_kwh", "heating_buffer_temp"):  # physics_kwh: legacy trained models
             assert feat in _SHAP_FEATURE_LABELS
+
+
+class TestShapSubSensorLabels:
+    """Dynamic per-sub-sensor columns resolve by pattern instead of showing the raw column name."""
+
+    PREFIX = "sub_em_kermi_bridge_kermi_electricity_heating"
+
+    def test_reported_feature_resolves(self):
+        from energy_forecast.energy_forecast import _shap_label
+
+        assert _shap_label(f"{self.PREFIX}_lag_168h") == "last week's kermi electricity heating consumption"
+
+    def test_all_suffixes_resolve(self):
+        from energy_forecast.energy_forecast import _shap_label
+
+        assert _shap_label("sub_dishwasher_lag_24h") == "yesterday's dishwasher consumption"
+        assert _shap_label("sub_dishwasher_lag_168h") == "last week's dishwasher consumption"
+        assert _shap_label("sub_dishwasher_active_24h") == "dishwasher active in past 24h"
+        assert _shap_label("sub_dishwasher_runs_7d") == "dishwasher starts in past 7d"
+
+    def test_suffix_like_token_in_slug_parses_final_suffix(self):
+        from energy_forecast.energy_forecast import _shap_label
+
+        assert _shap_label("sub_heat_runs_7d_lag_24h") == "yesterday's heat runs 7d consumption"
+
+    def test_non_matching_names_fall_back_to_raw(self):
+        from energy_forecast.energy_forecast import _shap_label
+
+        for raw in ("sub_foo", "lag_999h", "sub__lag_24h", "unknown_feature"):
+            assert _shap_label(raw) == raw
+
+    def test_static_label_wins(self):
+        from energy_forecast.energy_forecast import _shap_label
+
+        assert _shap_label("lag_24h_tgated") == "yesterday's same-hour consumption"
+
+    def test_prefix_only_slug_keeps_name(self):
+        from energy_forecast.energy_forecast import _shap_label
+
+        assert _shap_label("sub_em_lag_24h") == "yesterday's em consumption"
+
+    def test_every_generated_sub_sensor_column_has_label(self):
+        """Fails when model.py adds a sub-sensor column suffix without a label."""
+        import pandas as pd
+        from energy_forecast.energy_forecast import _shap_label
+        from energy_forecast.model import _add_sub_sensor_lags_training
+
+        ts = pd.date_range("2024-01-01", periods=400, freq="1h")
+        energy = pd.DataFrame({"timestamp": ts, "gross_kwh": 1.0})
+        sub_df = pd.DataFrame({"timestamp": ts, "kwh": [0.0, 1.0] * 200})
+        out = _add_sub_sensor_lags_training(energy, {self.PREFIX: sub_df})
+        added = [c for c in out.columns if c not in energy.columns]
+        assert len(added) == 4
+        for col in added:
+            assert _shap_label(col) != col, f"{col} has no narrative label"
+
+    def test_narrative_uses_labels_and_keeps_numbers(self):
+        from energy_forecast.energy_forecast import _build_shap_narrative
+
+        feats = {f"{self.PREFIX}_lag_168h": 0.5, "hour": -0.25}
+        text = _build_shap_narrative(feats)
+        assert text == (
+            "Mainly driven by: last week's kermi electricity heating consumption (+0.50 kWh); hour of day (-0.25 kWh)."
+        )
+        assert "sub_" not in text
+        assert list(feats) == [f"{self.PREFIX}_lag_168h", "hour"]  # input keys stay raw
 
 
 # ── Relative MAE (#54) ───────────────────────────────────────────────────────────
@@ -4613,6 +5062,7 @@ class _FakeUpdateSensors:
         self._anomaly_sigma_threshold = 3.0
         self._mqtt_discovery = False
         self._pred_history = {}
+        self._band_history = {}
         self._actuals_history = {}
         self._actuals_on_target_basis = True
         self._actuals_migration_warned = frozenset()
@@ -5524,3 +5974,183 @@ def test_accuracy_windows_daily_metrics_change_only_at_midnight():
             assert got["n_days"] == n, (w, h)
             assert got["daily_bias"] == pytest.approx(ref["daily_bias"]), (w, h)
         assert run(end)[w]["daily_bias"] != pytest.approx(ref["daily_bias"])  # rolls over at midnight
+
+
+# ── _select_forecast_frame (weather-outage handling, plan 2026-12-03-empty-weather-hold) ──
+
+
+def _wx(first: str, periods: int) -> pd.DataFrame:
+    ts = pd.date_range(first, periods=periods, freq="1h")
+    return pd.DataFrame({"timestamp": ts, "temp_c": 1.0})
+
+
+class TestSelectForecastFrame:
+    NOW_L = pd.Timestamp("2026-12-02 22:01")
+    NOW_A = NOW_L.tz_localize("Europe/Zurich")
+
+    def _sel(self, new, last, last_at, now_a=None):
+        from energy_forecast.energy_forecast import _select_forecast_frame
+
+        now_a = self.NOW_A if now_a is None else now_a
+        return _select_forecast_frame(new, last, last_at, now_a, now_a.tz_localize(None))
+
+    def test_select_fresh(self):
+        new = _wx("2026-11-29 22:00", 170)
+        frame, mode = self._sel(new, None, None)
+        assert mode == "fresh" and frame is new
+
+    def test_select_cached_within_24h(self):
+        last = _wx("2026-11-29 22:00", 170)
+        frame, mode = self._sel(pd.DataFrame(columns=["timestamp"]), last, self.NOW_A - pd.Timedelta(hours=23))
+        assert mode == "cached" and frame is last
+
+    def test_select_degraded_after_24h(self):
+        new = pd.DataFrame(columns=["timestamp"])
+        last = _wx("2026-11-29 22:00", 170)
+        frame, mode = self._sel(new, last, self.NOW_A - pd.Timedelta(hours=24))
+        assert mode == "degraded" and frame is new
+
+    def test_select_degraded_when_cache_too_short(self):
+        new = pd.DataFrame(columns=["timestamp"])
+        last = _wx("2026-11-29 22:00", 3 * 24 + 15)  # ends 2026-12-03 12:00
+        frame, mode = self._sel(new, last, self.NOW_A - pd.Timedelta(hours=1))
+        assert mode == "degraded" and frame is new
+
+    def test_select_degraded_without_cache(self):
+        new = pd.DataFrame(columns=["timestamp"])
+        frame, mode = self._sel(new, None, None)
+        assert mode == "degraded" and frame is new
+
+    def test_select_age_uses_real_hours_on_dst_day(self):
+        now_a = pd.Timestamp("2026-10-25 20:00").tz_localize("Europe/Zurich")
+        last = _wx("2026-10-22 20:00", 170)
+        last_at = pd.Timestamp("2026-10-24 21:00").tz_localize("Europe/Zurich")  # 23 h on the clock, 24 h real
+        new = pd.DataFrame(columns=["timestamp"])
+        assert self._sel(new, last, last_at, now_a)[1] == "degraded"
+        assert self._sel(new, last, last_at + pd.Timedelta(hours=1), now_a)[1] == "cached"
+
+
+class TestUpdateSensorsWeatherOutage:
+    """_update_sensors during a weather-provider outage (plan 2026-12-03-empty-weather-hold)."""
+
+    NOW = pd.Timestamp("2026-12-02 22:01")
+
+    @staticmethod
+    def _good_frame(first: str = "2026-11-29 22:00", periods: int = 170) -> pd.DataFrame:
+        n = periods
+        return pd.DataFrame(
+            {
+                "timestamp": pd.date_range(first, periods=n, freq="1h"),
+                "temp_c": [10.0] * n,
+                "precipitation_mm": [0.0] * n,
+                "sunshine_min": [30.0] * n,
+                "wind_kmh": [10.0] * n,
+                "cloud_cover_pct": [50.0] * n,
+                "direct_radiation_wm2": [100.0] * n,
+            }
+        )
+
+    def _setup(self, tmp_path, monkeypatch, fetched, now=None):
+        import energy_forecast.weather as weather_mod
+
+        now = self.NOW if now is None else now
+        monkeypatch.setattr(pd.Timestamp, "now", staticmethod(lambda tz=None: pd.Timestamp(now, tz=tz)))
+        TestUpdateSensorsExcludedRanges()._patch_update_sensors_deps(monkeypatch, _make_energy_df(24), tmp_path)
+        monkeypatch.setattr(weather_mod, "fetch_forecast", lambda *a, **kw: fetched.copy())
+        return _FakeUpdateSensors(tmp_path / "energy_history.csv")
+
+    @staticmethod
+    def _now_aware(now):
+        return pd.Timestamp(now, tz="Europe/Zurich")
+
+    def test_outage_reuses_last_good_frame(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        good = self._good_frame()
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather())
+        stub._last_good_weather_df = good
+        stub._last_good_weather_at = self._now_aware(self.NOW) - pd.Timedelta(hours=1)
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            EnergyForecast._update_sensors(stub)
+        assert stub._cached_forecast_df["timestamp"].max() == good["timestamp"].max()
+        assert stub.set_state_calls, "forecast publish must still happen"
+        assert any("reusing the frame fetched at" in r.getMessage() for r in caplog.records)
+
+    def test_outage_reuse_crosses_midnight(self, tmp_path, monkeypatch):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        now = pd.Timestamp("2026-12-03 00:01")
+        good = self._good_frame("2026-11-29 20:00", 4 * 24 + 100)  # fetched 12-02 20:00, ends well past 12-04 23:00
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather(), now=now)
+        stub._last_good_weather_df = good
+        stub._last_good_weather_at = self._now_aware(pd.Timestamp("2026-12-02 20:00"))
+        EnergyForecast._update_sensors(stub)
+        assert stub._cached_forecast_df["timestamp"].max() == good["timestamp"].max()
+
+    def test_outage_without_cache_is_degraded_and_skips_history(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather())
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            EnergyForecast._update_sensors(stub)
+        assert stub.set_state_calls, "forecast publish must still happen"
+        assert stub._pred_history == {} and stub._band_history == {}
+        assert any("kept out of the accuracy history" in r.getMessage() for r in caplog.records)
+
+    def test_outage_warning_once_then_info(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather())
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            EnergyForecast._update_sensors(stub)
+            EnergyForecast._update_sensors(stub)
+        outage = [r for r in caplog.records if "No usable weather forecast" in r.getMessage()]
+        assert len(outage) == 2
+        assert [r.levelno for r in outage] == [logging.WARNING, logging.INFO]
+
+    def test_fresh_frame_sets_last_good_after_publish(self, tmp_path, monkeypatch):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        good = self._good_frame()
+        stub = self._setup(tmp_path, monkeypatch, good)
+        stub._weather_outage_mode = "cached"
+        EnergyForecast._update_sensors(stub)
+        assert stub._last_good_weather_df["timestamp"].max() == good["timestamp"].max()
+        assert stub._last_good_weather_at == self._now_aware(self.NOW)
+        assert stub._weather_outage_mode is None
+        assert stub._pred_history, "fresh hours are recorded in the accuracy history"
+
+    def test_publish_failure_does_not_mark_frame_good(self, tmp_path, monkeypatch):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        stub = self._setup(tmp_path, monkeypatch, self._good_frame())
+
+        def boom(data):
+            raise RuntimeError("publish failed")
+
+        stub._publish = boom
+        with pytest.raises(RuntimeError, match="publish failed"):
+            EnergyForecast._update_sensors(stub)
+        assert getattr(stub, "_last_good_weather_df", None) is None
+
+    def test_outage_warns_again_when_cache_expires(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        stub = self._setup(tmp_path, monkeypatch, _empty_weather())
+        stub._last_good_weather_df = self._good_frame()
+        stub._last_good_weather_at = self._now_aware(self.NOW) - pd.Timedelta(hours=1)
+        with caplog.at_level(logging.INFO, logger="energy_forecast"):
+            EnergyForecast._update_sensors(stub)  # cached -> WARNING
+            stub._last_good_weather_at = self._now_aware(self.NOW) - pd.Timedelta(hours=25)
+            EnergyForecast._update_sensors(stub)  # degraded -> WARNING again (mode changed)
+            EnergyForecast._update_sensors(stub)  # degraded again -> INFO
+        levels = [r.levelno for r in caplog.records if "No usable weather forecast" in r.getMessage()]
+        assert levels == [logging.WARNING, logging.WARNING, logging.INFO]

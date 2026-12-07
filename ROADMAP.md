@@ -1,10 +1,10 @@
 # Forecast Accuracy Roadmap
 
-Current: **dev v0.12.0-alpha-43** (2026-11-17, deployed, 1475 tests) · **main v0.12.0** (2026-11-22).
+Current: **dev v0.12.1-alpha-6** (2026-12-03, deployed, 1893 tests; #132 weather-outage cached frame, #123 `KEEP_NAN_LAG_ROWS` off, scripts tracking + hygiene guard) · previous v0.12.1-alpha-5 (2026-12-02; #121 phase 1 band calibration in shadow, #126 cycle-energy backtest, energy-signature scripts) · **main v0.12.0** (2026-11-22).
 
 ---
 
-## Next Steps (as of 2026-11-19)
+## Next Steps (as of 2026-12-02)
 
 Start here. Everything below this section is detail and history.
 
@@ -21,18 +21,22 @@ Start here. Everything below this section is detail and history.
 | 5 | Audit batch, track B: #113 Phase 2 reconstruction and physics past tail (closed 2026-11-16: Phase 2 removed) → #120 `drop_feature_groups` flag (default off) | one session per phase | **done**, shipped alpha-41 (2026-11-15): #113 (a55c46b) and #120 flag + shadow tooling; the #120 shadow itself is step 9 | can run beside track A |
 | 6 | Audit batch, track C: #116 retrain age read in the wrong time zone | one session | **done**, shipped alpha-41 (2026-11-15); live retrain-age check PASS | independent |
 | 7 | Ship the rest of the batch (#113, #116, #118, #120; alpha-41, shipped 2026-11-15 evening, 3afc50c). #117 and #114 are already live since alpha-40, so the `"actuals_basis": "target"` marker and the `mae_*` step date from the alpha-40 migration (2026-11-14), not from this ship: use that time as the #118 gate anchor. Confirm the marker and the one-time migration log line if the dawn check is still open | `/pm evening` | **done** — alpha-41 2026-11-15 (3afc50c); marker present, migration confirmed by code path (the log line had left the 100-line log buffer) | steps 4–6 |
-| 8 | Read the cold-day gate on live data: `python -m backtest.live_gate data --since "<anchor>"` | owner / PM | — | step 7 and ≥ 14 cold days on the new actuals |
-| 9 | #120 shadow: walk-forward `base jit droptp droptp_nb`, then decide the flip | owner | — | step 5 and ≥ 14 capture days after 2026-11-12 (earliest 2026-11-27) |
+| 8 | Read the cold-day gate on live data: `python -m backtest.live_gate data --since "<anchor>"` | owner / PM | **FAIL 2026-12-02: 14 cold days, pooled cold-day bias +5.11 kWh/day = +21.9 %** (limit −12 … +6 %, naive −14.5 %; fresh pull 12-02 13:52, scored 11-16..12-01, 13 of 14 cold days over-forecast, worst 12-01 +11.7 kWh). All 16 days: live worse than naive on hourly MAE (0.540 vs 0.512) and 3 h blocks (0.931 vs 0.875), daily abs 4.64 vs 4.65. Physics-removal anchor (11-17 19:00): +22.9 % on 13 cold days. The bias is growing. Fix path = step 9. Earlier: **read 2026-12-01: INCONCLUSIVE, 13 of 14 cold days** (anchor 2026-11-14 20:51, alpha-40 startup retrain; scored 11-16..11-30). Pooled cold-day bias **+4.60 kWh/day = +19.9 %** (limit −12 … +6 %), naive −16.4 %; 11 of 13 cold days over-forecast. All 15 days: hourly MAE 0.524 vs naive 0.509 (live worse), 3 h 0.895 vs 0.898, daily abs 4.17 vs 4.82. From the alpha-43 physics-removal deploy (2026-11-17 19:00): 12 cold days, +20.9 %. Weather cache `data/regime_backtest_weather.pkl` extended with archive data to 11-29 (backup `.bak-2026-12-01`); without it 11-21..11-23 were unclassified. **Re-read on 2026-12-02 or later**: the 14th cold day (12-01) completes then, and a FAIL is near-certain at this margin | step 7 and ≥ 14 cold days on the new actuals |
+| 9 | Shadow decision on the **EM decision rule** (owner 2026-12-01, replaces the separate #120 and cold-bias-candidate verdicts): `python -m backtest.em_score data/captures --out data/backtest/shadow --out data/backtest/shadow_combo`. All arms on one yardstick: day-window (09–18 h) and night-window (18–09 h) \|error\| and 3 h MAE of the 06 h and 18 h runs, non-inferior at max(3 %, 0.2 kWh, `s1` noise), ≥ 1 better beyond `s1` noise; guardrails #118 bias, block P90 exceedance ≤ 15 %, swing ≤ base. Best `score` among PASS arms is the change to plan; a #120 flip and a cold-bias fix are both forecast-changing and get separate windows. Per-day relative bias against daily mean temperature (owner 2026-11-29) stays as a report. Rule in `backtest/README.md` "EM decision rule" | owner | rule implemented 2026-12-01 (`feat/em-window-decision-rule`). First look, 4 days (11-26..29), all INCONCLUSIVE. Score (kWh, lower is better): base 8.28; rescale 6.73 (fails P90, gate, swing), dnb_clrecent 7.07, clrecent 7.15, droptp_nb 7.39, shapecl 8.04, shapecl_clrecent 8.32. Combination arms (`backtest/experiments/combo_arms.py`, `data/backtest/shadow_combo`): `droptp_nb` stacks with the regime arms on bias (dnb_clrecent +0.7 % vs clrecent +3.5 %, droptp_nb +16.6 %, base +16.7 %); shapecl + clrecent overlap and are worse than either alone. Every regime arm, alone or combined, fails day-window non-inferiority: the cold over-forecast is at night, but the regime fixes lower the whole day profile. Amended 2026-12-01 (owner): the non-inferiority margin also covers `s1`'s distance from base, because the seed alone moved the day window by 0.2–0.5 kWh | step 5 and ≥ 14 capture days after 2026-11-25 (earliest 2026-12-10; moved from 11-27 by owner 2026-11-25) |
 | 10 | **Closed 2026-11-16** (continues offline only; a PASS re-enters as an ML feature). #105: merge `train/next` into `feat/ua-eff-daily`, build the harness items listed in the criteria draft, run the verdict once | plan to be written | criteria approved and frozen 2026-11-14 | steps 4, 5, 8 (gate PASS) and the minimum data: ≥ 14 cold days in ≥ 4 weeks, ≥ 8 low-edge days, ≥ 3 days ≤ 5 °C |
 | 11 | #124 verify override history against the tank before training replay | shipped alpha-42 2026-11-16 (own window, without the #120 flip or #105); deployed; first retrain ran 2026-11-17 18:19 (alpha-43 startup retrain, override_history 34 of 52 replayed; `memory/project_physics_removal_deploy_note.md`) | live check 2026-11-16: 48 → 34 replayed | none |
-| 12 | #121, #122, #123 | — | as capacity allows | #122 needs ≥ 5 overrides in the captures |
+| 12 | #121 (rescoped 2026-12-02: block/daily band calibration, phase 1 shadow deployed v0.12.1-alpha-5 2026-12-02, awaiting verdict 2026-12-28; plan `docs/superpowers/plans/2026-12-02-121-block-band-calibration.md`), #122, #123, #131 (battery-discharge cache repair, added 2026-12-02; parked 2026-12-03), #133 (morning-setpoint jump, added 2026-12-04; replay plan written) | — | as capacity allows | #122 deployed v0.12.1-alpha-1 2026-11-23; live check PASS 2026-11-28 (`memory/project_122_override_trim_measurement_2026_11_23.md`) |
+| 13 | Energy insights shadow period (`scripts/analyze_energy_signature.py`, stage 0 closed and stage-1 verdict 2026-12-02: 175/176 right, owner rules applied, 32.9 % of days). Weekly run by PM (policy A.9: `pull_ha_data.py`, then `--fetch-tail --fetch-ha-stats --digest 7`); owner checks the digest against reality | PM weekly / owner | from 2026-12-02, every weekly sweep until the app ships | none |
+| 14 | Energy insights app MVP spec (`apps/energy_insights/`, one sensor, all verdict-approved families; vision `docs/superpowers/specs/2026-12-01-energy-insights-vision.md`). Later: #4 heating need per degree-day and year-over-year comparisons revisit in **autumn 2027** (need a second winter; heating meter since 2026-03-18, battery break 2026-07-26) | owner + plan | **not before 2026-12-20** (after v1.0; new sensors must not restart the v1.0 clock); #4/YoY revisit 2027-10 | step 13 shadow period; v1.0 |
 
 **Rules that apply to all of it.**
 - Judge changes on 3 h-block MAE and daily bias; hourly MAE is secondary (Design Decisions).
 - One forecast-changing step per deploy window. Steps 4–6 do not change the published forecast at default config; the #120 flip (step 9) and #105 (step 10) do, and each gets its own window.
 - Phase 2 (`use_physics_residual`) was removed on 2026-11-16 together with the physics space-heating model (physics heating removal); there is no activation path left.
 
-**Open decision, not scheduled:** physics release strategy (v0.12.0 opt-in on `main`, or more cherry-picks). `dev` is over 110 commits ahead of `main` and this batch adds six branches.
+**Resolved 2026-11-22:** physics release strategy. The physics heating model was removed, so no Rule 3 opt-in release was needed; `dev` shipped to `main` as v0.12.0 via `release/v0.12.0` and `main` was merged back into `dev` (dev now on the 0.12.1 alpha line).
+
+**v1.0 gate clock started 2026-11-22**; earliest v1.0.0 = 2026-12-20 (tag date + 28 days).
 
 **Parked or closed, so not on this list:** #111 (parked), #112 and #115 (closed), #96 cooling mode (parked 2026-11-09), #103 (closed 2026-11-16, physics heating removal), #104 and #106 (parked 2026-11-16), #105 (closed 2026-11-16; branch `feat/ua-eff-daily` and its worktree parked 2026-11-17, continues offline only, unpark if its PASS is to re-enter as an ML feature), HACS items #46/#16/#18.
 
@@ -40,7 +44,7 @@ Start here. Everything below this section is detail and history.
 
 ## Current Status
 
-**dev:** v0.12.0-alpha-43 (2026-11-17): physics heating removal (physics model, UA_eff, physics sensors, model_phase gone); alpha-42 (2026-11-16): #124 tank-verified override replay, daily-bias sensors on complete calendar days; alpha-41 (2026-11-15): #116 retrain-age time zone, #113 Phase 2 reconstruction (dormant), #120 `drop_feature_groups` flag (off), #118 live cold-day gate tooling; alpha-40 (2026-11-14): #117 appliance-free actuals, #114 block/daily accuracy sensors, #119 backtest capture frame; alpha-39 (2026-11-13): `get_scenario` accepts dict schedule values + returns `delta_kwh_hi` (upper-quartile appliance profile, `fix/scenario-hi-profile-program`); alpha-38 (2026-11-11): pre-train snapshot for capture replay (`fix/capture-pre-train-seed`); alpha-37 (2026-11-08): backtest kit, cop-scale analysis, live input capture; alpha-36 (2026-11-07): `set_dhw_schedule` keeps the scenario cache; alpha-35 (2026-11-05): #110 soft OOF regime labels; alpha-34 (2026-11-04, deploy 16:11Z, startup retrain 16:14Z): DHW override past-tail fix + today-block P10/P90 blend, on top of alpha-33 (2026-11-03): #110 Part A regime stability log, and alpha-32 (2026-10-27, A+B: #101 reset-aware increments + #102 EV sensor trust), alpha-31 (2026-10-25, DST ambiguous-floor fix) and alpha-30/29 (DST duplicate hour, #109 heating-buffer smoothing). **main:** v0.11.18 released 2026-10-26 (DST ambiguous-floor fix only; v0.11.17 DST duplicate hour 2026-10-22). Rule-3 curated releases off main; dev carries the unreleased physics-ML / UA_eff / DHW-override / heating-season / cold-onset work.
+**dev:** v0.12.1-alpha-6 (2026-12-03): #132 weather-outage cached frame, #123 `KEEP_NAN_LAG_ROWS` (off), scripts tracking + public-hygiene guard; v0.12.1-alpha-5 (2026-12-02): #121 phase 1 block/day band calibration (shadow, `INTERVAL_CALIBRATION_LIVE = False`), #126 cycle-energy simulation (backtest only), energy-signature analysis scripts; v0.12.1-alpha-4 (2026-12-01): EM window decision rule for shadow arms, em_score CLI, combo arm replay (backtest/ only); v0.12.1-alpha-3 (2026-11-30): #130/#94 dead-code cleanup; v0.12.1-alpha-2 (2026-11-26): cold-bias candidate arms + shadow runner (backtest/ only); v0.12.1-alpha-1 (2026-11-23): #122 override-hour trim, SHAP sub-sensor labels, #88 backtest patch hook; v0.12.0-alpha-44 (2026-11-19): `set_dhw_schedule` accepts a `clear` list (`fix/dhw-clear-kwarg`); alpha-43 (2026-11-17): physics heating removal (physics model, UA_eff, physics sensors, model_phase gone); alpha-42 (2026-11-16): #124 tank-verified override replay, daily-bias sensors on complete calendar days; alpha-41 (2026-11-15): #116 retrain-age time zone, #113 Phase 2 reconstruction (dormant), #120 `drop_feature_groups` flag (off), #118 live cold-day gate tooling; alpha-40 (2026-11-14): #117 appliance-free actuals, #114 block/daily accuracy sensors, #119 backtest capture frame; alpha-39 (2026-11-13): `get_scenario` accepts dict schedule values + returns `delta_kwh_hi` (upper-quartile appliance profile, `fix/scenario-hi-profile-program`); alpha-38 (2026-11-11): pre-train snapshot for capture replay (`fix/capture-pre-train-seed`); alpha-37 (2026-11-08): backtest kit, cop-scale analysis, live input capture; alpha-36 (2026-11-07): `set_dhw_schedule` keeps the scenario cache; alpha-35 (2026-11-05): #110 soft OOF regime labels; alpha-34 (2026-11-04, deploy 16:11Z, startup retrain 16:14Z): DHW override past-tail fix + today-block P10/P90 blend, on top of alpha-33 (2026-11-03): #110 Part A regime stability log, and alpha-32 (2026-10-27, A+B: #101 reset-aware increments + #102 EV sensor trust), alpha-31 (2026-10-25, DST ambiguous-floor fix) and alpha-30/29 (DST duplicate hour, #109 heating-buffer smoothing). **main:** v0.12.0 released 2026-11-22 (merge 11264b2); before that v0.11.18 released 2026-10-26 (DST ambiguous-floor fix only; v0.11.17 DST duplicate hour 2026-10-22). Rule-3 curated releases off main; dev carries the unreleased physics-ML / UA_eff / DHW-override / heating-season / cold-onset work.
 
 **Cold-onset over-forecast (2026-10-15): C verdict PASSED 2026-10-27 (pooled); A+B re-baseline FAILED the bias criterion 2026-11-03 — see the re-baseline paragraph below.** `mae_7d` jumped 0.196 → 0.477 after heating onset on 2026-10-08. Root cause: the 48 h indoor projection had no heating term and compared every room to one shared setpoint. **C Task 1** (alpha-26, 2026-10-16): thermostat floor + per-room setpoint; replay 2026-10-08..14 MAE 24–47 h 0.485 → 0.255. **D Task 1** (alpha-25, 2026-10-16): `heating_power_request` valve demand cached in `climate_*.csv`; the ≥ 14 valve-closed-night data gate was met 2026-10-21.
 - **C check 2026-10-21: NOT MET.** 10-17 −2.2 (pass), 10-18 +6.2 and 10-19 +4.7 kWh/day (fail); pooled ≈ +3.5 vs +5.9 before C; point-in-band 87.5 % (< 90 %). Night hours (22–03 h) over-forecast ≈ 0.3–0.5 kWh/h.
@@ -74,6 +78,7 @@ Start here. Everything below this section is detail and history.
 | Primary goal | **Forecast accuracy** + visibility/dashboards |
 | Primary accuracy metric | **3 h-block MAE and daily bias**; hourly MAE is secondary (2026-11-13; hourly MAE rewards under-forecasting, and `ha-energy-manager` consumes 3 h blocks) |
 | Point forecast | **Median-like** (current log-space fit), decided 2026-11-13. Known cost: summed hourly values under-count energy by about 5–7 % (winter replay bias −2.4 kWh/day) |
+| Arm decision rule | **EM decision rule** (2026-12-01): judge model changes on the windows ha-energy-manager acts on, day 09–18 h and night 18–09 h \|error\| plus 3 h MAE of the 06 h and 18 h runs, against base and the `s1` seed noise floor; daily bias and block P90 are guardrails. EM reads only 3 h blocks, and a correct daily total with opposite day/night errors misleads both its surplus and its drain decisions (`wf_score.em_verdict`) |
 | Cold-day bias gate | Pooled cold-day bias within **−12 % to +6 % of mean daily consumption over ≥ 14 cold days**, on appliance-free actuals; fewer days = inconclusive (2026-11-13, replaces [−3, +1] kWh/day; #118) |
 | Solar PV | Live since 2026-07-16 (SolarEdge) — target correction active (v0.8.0, live-path fix 2026-07-16); solar forecast feature out of scope |
 | Home battery | Live since 2026-07-16; charge/discharge in target correction (direction verified). SoC as feature unblocked but deferred until residuals show SoC correlation (#40) |
@@ -176,7 +181,7 @@ With `baseline_mode: true` the model trains on consumption minus the dishwasher,
 
 ### #118 — Replace the Cold-Day Bias Gate
 
-**Priority:** High. **Status:** decided 2026-11-13; `wf_score.cold_gate()` exists for walk-forward rows; the gate on live `pred_history.json` is implemented in `backtest/live_gate.py` (shipped alpha-41 2026-11-15, plan `docs/superpowers/plans/2026-11-14-audit-batch-3-relative-cold-day-gate.md`); no valid reading yet (needs the #117 marker in a fresh `data/` pull, ≥ 14 cold days and weather covering them). Cold day = daily mean ≤ 10 °C, as in the audit (owner, 2026-11-14); the old script's < 13.5 °C is dropped.
+**Priority:** High. **Status:** decided 2026-11-13; `wf_score.cold_gate()` exists for walk-forward rows; the gate on live `pred_history.json` is implemented in `backtest/live_gate.py` (shipped alpha-41 2026-11-15, plan `docs/superpowers/plans/2026-11-14-audit-batch-3-relative-cold-day-gate.md`); first reading 2026-12-01: INCONCLUSIVE at 13 of 14 cold days, pooled cold-day bias +19.9 %; **formal reading 2026-12-02: FAIL, 14 cold days, +21.9 %** (see Next Steps step 8). The weather cache must cover the scored days: the archive lags about 5 days and the tool fetches only a 7-day tail, so extend `data/regime_backtest_weather.pkl` from the archive before a reading. Cold day = daily mean ≤ 10 °C, as in the audit (owner, 2026-11-14); the old script's < 13.5 °C is dropped.
 
 New gate: pooled cold-day bias within −12 % to +6 % of mean daily consumption, over at least 14 cold days, on appliance-free actuals (#117). Fewer days is INCONCLUSIVE. It replaces [−3, +1] kWh/day, which was shaped around an expected −2 kWh/day residual from fix C. Reasons: load runs from about 16 kWh/day in autumn to over 30 in winter; a median-like forecast is expected to sit 5–7 % low; daily error is about 2 kWh, so a 7-day mean has a standard error near 0.75 kWh/day, and the retrain jitter alone moves daily |bias| by up to 13 %. Current code replayed: +0.49 kWh/day on 16 cold days in 10-01..11-03 (about +3 %); +1.76 on 7 cold days in 11-04..11-12 (about +9 %, inconclusive).
 
@@ -190,21 +195,37 @@ Walk-forward on a retrain capture: truncate the captured live inputs at each cut
 
 ### #120 — Drop the Thermal-Pressure Feature Family
 
-**Priority:** Medium. **Status:** flag (`drop_feature_groups`, default off) and shadow tooling (`droptp` / `droptp_nb` arms, `wf_score.shadow_verdict`) shipped alpha-41 (2026-11-15), default off; shadow not started. Plan: `docs/superpowers/plans/2026-11-14-audit-batch-5-drop-feature-flag.md`. The shadow needs ≥ 14 capture days after 2026-11-12.
+**Priority:** Medium. **Status:** flag (`drop_feature_groups`, default off) and shadow tooling (`droptp` / `droptp_nb` arms, `wf_score.shadow_verdict`) shipped alpha-41 (2026-11-15), default off; shadow running since 2026-11-25: the `hef-shadow` container (`python -m backtest.shadow`) logs the frozen `droptp` / `droptp_nb` arms and the other arms every 6 h on live captures, parity PASS, training verified 2026-11-27 (`memory/project_shadow_runner.md`); reading (shadow score + walk-forward) 2026-12-10 or later. Plan: `docs/superpowers/plans/2026-11-14-audit-batch-5-drop-feature-flag.md`. The shadow needs ≥ 14 capture days after 2026-11-25 (earliest 2026-12-10): `droptp` was already scored on 11-08..24 in the over-forecast diagnosis, so those days are no longer a blind holdout (owner, 2026-11-25).
 
 `thermal_pressure`, `_max`, `_std`, `_cop`, `_net` and `infiltration_pressure`: the served values have about zero correlation with the values later trained on (−0.06 at 24–47 h, −0.03 at 1–5 h), and a 0.4 K projected room deficit moved the 11-14 forecast between 25.0 and 31.4 kWh. Dropping them: hourly +0.2 % (CI −1.0..+1.3) and 3 h −0.4 % pooled over dev; holdout hourly −0.8 %, cold-day bias +0.95 against +1.76; spread of the next-day total across the previous day's four forecasts 1.25 → 0.57 kWh (Sep), 1.41 → 1.33 (Oct), 2.44 → 1.39 (holdout). Not testable on last winter (no climate data then).
 
-**Plan:** `train()` flag, default off; shadow ≥ 14 days. Success: hourly and 3 h MAE non-inferior at 2 %, swing at least 25 % lower, cold-day bias not higher. Second arm: also drop `heating_buffer_temp` (served value correlates −0.68 with the trained one at day-ahead lead; the NB fallback from #109). If this ships, #108 is moot.
+**Plan:** `train()` flag, default off; shadow ≥ 14 days. Success: hourly and 3 h MAE non-inferior at 2 %, swing at least 25 % lower, cold-day bias not higher. **Superseded 2026-12-01 by the EM decision rule (Next Steps step 9):** hourly MAE is no longer a criterion, swing is a guardrail (≤ base), the flip needs a PASS on the day/night window metrics. Second arm: also drop `heating_buffer_temp` (served value correlates −0.68 with the trained one at day-ahead lead; the NB fallback from #109). If this ships, #108 is moot.
 
-### #121 — Interval Calibration on Served Errors
+### #121 — Block and Daily Band Calibration (rescoped 2026-12-02)
 
-**Priority:** Medium-low. **Status:** hourly part simulated 2026-11-13; daily band has no method yet.
+**Priority:** Medium. **Status:** phase 1 deployed v0.12.1-alpha-5 2026-12-02 (shadow; `INTERVAL_CALIBRATION_LIVE = False`; live log `status=warming_up` 22:08Z), awaiting shadow verdict; plan `docs/superpowers/plans/2026-12-02-121-block-band-calibration.md`. Shadow verdict after ≥ 14 days with status `shadow` (due 2026-12-28 = deploy + 26 days: ~11-day warm-up until 10 days of bands are stored), PM check `C-121-HEF-1`. Week gate amended before any data: weeks with ≥ 4 scored days. Findings: `memory/project_121_interval_recalibration_2026_12_02.md`; scripts `data/backtest/interval_121_2026_12_02/`.
 
-Hourly P10–P90 covers 59 % on live captures and 69–76 % in the autumn replay (80 % in winter). The conformal correction is 0.009 in log space because the calibration split is a random 15 % of training rows; in-sample coverage is 86 %. A trailing correction on served day-ahead errors gives 79–84 % at 3–11 % more width; the upper tail stays under-covered. Block and daily bands are sums of hourly quantiles (`energy_forecast.py:3227-3268`): 3 h blocks cover 85–97 % with P90 about right in autumn and too high in winter; daily bands cover 97–100 % at 19–43 kWh width. Empirical block and daily error quantiles were unreliable (69–84 % and 58–85 %), so the daily band needs a different method before it is changed.
+**Rescoped from "hourly calibration" to the block and daily bands.** The hourly quantile models are roughly right (recalibrating them gains about 2 % interval score). The real problem is aggregation: block and daily bands are sums of hourly P10 / P90, and quantiles do not add. On walk-forward rows (winter Jan–Mar, Oct, Nov) plus 9 shadow days that match live, 3 h blocks cover 92–97 % in the heating season (P10 undershot 0.5–1 %, P90 exceeded 2–6 %; target 10 % each), and daily bands cover 100 % at 26–42 kWh width. EM reads the block bands (SOC predictor kwh10/kwh90, appliance scheduler, EV planner, price-timing load P90), so too-wide bands make it hold back surplus.
+
+**Method (simulated):** per 3 h block, conformal calibration on served day-ahead errors, normalised by the summed band: s_up = (y − p50) / (hi − p50), s_dn = (p50 − y) / (p50 − lo); bound = p50 ± Q0.9(s) · half-width. Trailing 28 days, samples from the `pred_history` mosaic (the stored first forecast at ≤ 25 h lead, ≈ 24–25 h; the sim used the first at ≥ 24 h), per-slot quantile shrunk 50/50 toward the pooled one. Day and rest-of-today bands combine calibrated block half-widths by root-sum-of-squares.
+
+| 3 h blocks, all segments | shipped | calibrated |
+|---|---|---|
+| coverage / above P90 | 95 % / 3.7 % | 78 % / 8.9 % |
+| width | 4.38 kWh | 2.73 kWh |
+| pinball P10 / P90 | 0.207 / 0.270 | 0.165 / 0.211 |
+| interval score | 4.77 | 3.76 (−21 %) |
+| shadow days only, interval score | 5.54 | 4.22 (above P90 10.4 %) |
+
+Day band (RSS of calibrated blocks): interval score 34.5 → 13.8, width 34 → 8 kWh, coverage 74 %. Rest of today: 17.1 → 8.3. Robust to shrink 0.3–0.7 and a 21 or 28-day window.
+
+**Risks:** single-tail weekly rates swing 0–26 % with point bias (one week of 15 had P90 exceedance 18 %, above the EM guardrail of 15 %); needs ≥ 10 days of stored bands before it can calibrate (falls back to the summed bands until then). Also fixed in the plan: the published P50 carries the DHW override delta, P10 / P90 did not.
+
+**Rollout:** phase 1 ships compute-only (shadow: calibrated bands in the predict capture, published bands unchanged except the override shift). Phase 2 flips a code constant after a pre-registered verdict on ≥ 14 days with status `shadow` (≈ deploy + 26 days, after a ~11-day warm-up) (`python -m backtest.interval_shadow`), in its own deploy window. No new config key or sensor, so the v1.0 clock is unaffected. Open owner choice before the flip: P90 level 0.90 or more conservative.
 
 ### #122 — Trim the DHW Override Correction to the Override Hour
 
-**Priority:** Medium-low. **Status:** mechanism confirmed 2026-11-13; accuracy cost not measured.
+**Priority:** Medium-low. **Status:** deployed v0.12.1-alpha-1 2026-11-23, live check PASS 2026-11-28 (correction only at the override hour, no tail leg, 0 exact-0.0 hours; `memory/project_122_override_trim_measurement_2026_11_23.md`) (implemented on `fix/override-hour-trim` ; plan `docs/superpowers/plans/2026-11-23-122-override-hour-trim.md`). Measured on live captures 2026-11-08..11-23 (47 updates, 6 override episodes): 3 h-block MAE −0.021 kWh [95 % CI −0.080, −0.003], hourly −0.024, exact-0.0 published hours 45 → 0; branch code reproduces live at the override hour on 47/47 captures. Forecast-changing: own deploy window. Override-hour leg size for legionella is tracked in #126.
 
 With an override pending, each update adds about +1 kWh at the override hour, a second +1 kWh about 23 h later, and subtracts 0.8–1.05 kWh at a "natural reheat" hour that drifts from update to update. The ML forecast holds no discrete reheat at those hours, so the negative leg floors to an exact 0.0 where the forecast is low (4 of 7 affected updates on 11-13). Since `ha-energy-manager` knows the DHW hour only a few hours ahead, this intra-day correction is the only DHW lever left.
 
@@ -213,6 +234,8 @@ With an override pending, each update adds about +1 kWh at the override hour, a 
 ### #123 — Training-Data Hygiene
 
 **Priority:** Low. **Status:** confirmed 2026-11-13; expected accuracy effect inside the noise floor.
+
+**Measured 2026-12-02** (`docs/analysis/2026-12-02-131-123-hygiene-sims.md`): **item 1** keep-NaN-lag rows passes the EM rule on 10-08..12-01 (3 h MAE −5.3 %, cold-day bias +12.9 → +8.3 %, night windows better, day windows +0.07 kWh worse) — plan `docs/superpowers/plans/2026-12-02-123-keep-nan-lag-rows.md` (default-off constant; flip only on out-of-sample check C-2026-12-02-HEF-3 ≥ 2026-12-18). **Item 2 closed**: at the live retrain cadence (max gap 2.19 d) live's 3-day tail is bit-identical to a contiguous frame; stalled weekly retrains cost +0.006 kWh 3 h MAE, below the noise floor. **Item 1 status 2026-12-03:** plan approved by owner; constant `KEEP_NAN_LAG_ROWS` shipped **off** in v0.12.1-alpha-6 (2026-12-03, `feat/123-keep-nan-lag-rows`), walk-forward arm `keeplag` uses it. Flip = owner click after confirmation C-2026-12-02-HEF-3 PASS (allow-listed 2026-12-03), own `/pm evening` window, after any step-9 change. Retrain-cadence side finding closed 2026-12-03 (phase sweep: none robust).
 
 1. **NaN-lag cascade:** `dropna` on lag columns (`model.py:731`) deletes 1 675 of 9 139 rows (23–27 % of each winter month) because one missing hour blanks up to nine later rows. LightGBM handles missing values; keep the rows.
 2. **Weather look-backs:** temperature lags and rolling sums are row shifts over the frozen tail plus a 3-day live frame (`model.py:1109-1119`, `3250-3282`), so they land on the wrong day once the model is older than 3 days (0.3–0.5 kWh/day). Make them time-based or fetch a longer live tail.
@@ -233,6 +256,52 @@ Training subtracts a DHW override delta for every non-cancelled entry in `overri
 **Effect.** Replaying the real delta function with and without the 14 bad entries (constant 21 °C ambient, so an estimate): the training target differs on 37 of 1 867 hours, on 20 of 78 days, about 1.9 kWh moved per affected day, daily net near zero. Noon hours are about 1 kWh too low, evening hours too high. Timing only; same size class as #123.
 
 **Fix.** At training replay keep the last-committed entry per (kind, date) and verify it against the tank series: drop it when the tank did not rise ≥ 2 °C within hour..hour + 3 h, cap its target at the observed peak, keep it unchanged when tank data is missing. This also covers lost service calls. A clear-on-abandon in `ha-energy-manager` is optional. Size S. Details: `memory/project_dhw_override_phase_a.md`.
+
+### #126 — Legionella / High-Target DHW Cycle Energy (Auxiliary Heater)
+
+**Priority:** Medium-low. **Status:** steps 1–2 done 2026-12-02, backtest code shipped v0.12.1-alpha-5 (2026-12-02); **no live change yet — re-run due on or after 2027-01-08** (≥ 4 more post-fix legionella cycles).
+
+**Step 1 (measured 2026-12-02, `memory/project_126_cycle_energy_measurement_2026_12_02.md`):** legionella cycles add a median 4.4 kWh (n = 13; heater ≈ 2.9 kWh unmetered), comfort boosts to ≈ 55 °C 2.2 kWh with no heater; hef adds ≈ 1.0 kWh for both. Energy does not depend on the start temperature, so the split-at-a-heat-pump-ceiling model does not fit; no displacement of later reheats.
+
+**Step 2 (simulated 2026-12-02, `python -m backtest.experiments.cycle_energy data --captures data/captures/predict`, plan `docs/superpowers/plans/2026-12-02-126-learned-cycle-energy-simulation.md`):** a per-kind correction learned walk-forward from tank-verified past commits (total = median window sum, shape = mean normalised profile over offsets 0..3, ≥ 3 cycles else physics) against the physics leg. Legionella: 3 h-block error −0.46 kWh [−0.73, −0.19] per commit (15 episodes; with EV hours kept −0.41 [−0.67, −0.16], 18), real model output in the capture era better on all 3 runs (11-09 1.89 → 0.91, 11-18 1.26 → 0.25, 11-27 1.50 → 1.16). The pre-registered rule still says **do not recommend**: sign test p = 0.073 / 0.151 (losses are the 6 of 18 capped runs that stopped at 49.5–56 °C, unknowable at commit time) and the hourly MAE bound +0.13 kWh > +0.05. Phantom break-even rate p* ≈ 0.46–0.49 (pre-fix rate ≈ 25 %, post-fix n = 1). Comfort boosts: no effect (−0.04 [−0.19, +0.13]) → keep physics. Re-run the same frozen rule once ≥ 4 more post-fix legionella cycles have run; ship only on PASS. Lever for the capped runs: EM knows forced vs opportunistic cycles (a hint in `set_dhw_schedule` changes its signature → after the v1.0 gate).
+
+**Problem (general).** The DHW physics model treats every override as heat-pump work: the override hour bills `dhw_power_w / COP` and the tank jumps to the target. Many heat pumps cannot reach a legionella target (≈ 60 °C) on their own. They stop at a maximum flow/tank temperature and an auxiliary electric heater (COP 1) covers the rest, or the whole cycle when the tank already starts above the heat pump's limit. The heater is often unmetered. For those installs hef under-forecasts each cycle and puts the energy in one hour; installs whose heat pump reaches the target, or that have no auxiliary heater, must stay exactly as today.
+
+**Evidence (this install, one example).** Heat pump stops at ≈ 57 °C flow / ≈ 54 °C tank; the electric heater has no sensor, so neither the DHW nor the heating counter sees it. Total-consumption excess over the cycle window: 11-09 ≈ 5.1 + 1.8 kWh (13–14 h, committed 12 h), 11-18 ≈ 2.8 + 2.7 kWh (09–10 h), i.e. ≈ 4–5 kWh over ≈ 2 h; `ha-energy-manager`'s independent whole-house-excess calibration gives 3.3–4.0 kWh. hef adds ≈ 1 kWh in one hour. The training replay (#124) has the same gap: ≈ 3 kWh per cycle stays in the target as unexplained load (≈ 0.4 kWh/day on a 9-day cadence). Measurement: `memory/project_122_override_trim_measurement_2026_11_23.md`.
+
+**Investigation, before any design.**
+1. Quantify on captures and history how far the override cycle energy and duration are off, for legionella and for comfort-boost targets near the heat pump's limit, using total-consumption excess (not sub-meters, which may miss the heater).
+2. Decide the general model: e.g. split the cycle at an optional heat-pump DHW ceiling (heat pump at COP below it, auxiliary heater at COP 1 above it, heater power bounding the duration), or learn per-install cycle energy from past verified cycles (#124's tank check already identifies them). Prefer learned/derived values over new required config; any new key is optional with a default that reproduces today's behaviour.
+3. Apply the same model to serving (override correction, see #122) and training (override replay), so the two stay consistent.
+
+**Constraints.** Forecast-changing → own deploy window. A new optional `physics:` key extends the config schema: check against the v1.0 gate (schema unchanged for 4 weeks after v0.12.0; earliest v1.0 2026-12-20) before shipping. Measure on captures first, like #122.
+
+### #132 — Weather-Provider Outage: Reuse the Last Good Forecast Frame
+
+**Source:** 2026-12-02 network outage. Predict capture `20261202T210124052155Z`: SRG and Open-Meteo both failed and the frame had 0 rows, so the model ran on training-median weather and computed tomorrow = 9.47 kWh against 33.81 an hour earlier. **Fix implemented 2026-12-03** on `fix/weather-outage-cached-frame` (plan `docs/superpowers/plans/2026-12-03-empty-weather-hold.md`, reviewed): the last good frame is reused for up to 24 h while it covers tomorrow. Otherwise the median path runs as before, kept out of the accuracy history. Rides the train; post-deploy check is trigger-gated on the next real outage.
+
+
+**Status:** shipped v0.12.1-alpha-6 2026-12-03 (restart 21:46Z), awaiting the first live provider outage (check C-132-HEF-1).
+---
+
+### #133 — Morning Setpoint Step Inflates the Whole 48 h Forecast (added 2026-12-04)
+
+**Priority:** High (it feeds EM's dawn plan every day). **Status:** R1 replay 2026-12-04 (`docs/analysis/2026-12-04-133-setpoint-replay.md`): **no candidate eligible** — A `spprofile` halves the jump but fails the cold-day gate, B `tpcap` does not remove it; the diagnostic `noss` (deficit fades to 0) passes the EM rule (score 7.83 vs base 9.94 kWh, cold bias +18.2 → +10.9 %) and halves the jump — owner decision pending.
+
+**Source:** the PM digest of 2026-12-04 (alpha-6 dawn check) and the owner-requested investigation (`memory/project_forecast_jumps_snapshot_broadcast.md`, section "2026-12-04 recurrence"). Every morning the Netatmo schedule raises the setpoints at 03:00 local: wohnzimmer 19 → 21, esszimmer and badezimmer 19 → 20. The first update after that (03:01Z) adds +1.0..+8.7 kWh to `today` and +1.4..+7.7 to `tomorrow` (11-27..12-04). The jump reverses only when the setpoint drops back; on days the comfort setpoint stays, it stays all day.
+
+**Evidence:**
+- Captures `20261204T020106Z` → `T030105Z` replay exactly. Only `climate_recent` matters (48 h 75.3 → 60.2 kWh when swapped back), and the `thermal_pressure*` family carries it (zeroed 80.7 → 64.3).
+- `_project_indoor_temps` holds the comfort setpoint for all 48 h and fades the hour-0 deficit only to the 24 h steady deficit at that setpoint (wohnzimmer 1.0 K, esszimmer 0.5 K). So the #107 fade (alpha-28) removed the transient, but the night setback is ignored.
+- `today` at 02:30Z vs 05:30Z against target actuals, 11-25..12-03: MAE 2.4 vs 3.7 kWh; the post-jump error is positive on all 9 days. This is likely a sizeable share of the step-8 cold-day over-forecast.
+
+**Candidates (replay first, frozen rule in the plan):**
+- (A) `spprofile`: project each room's on-hour setpoint from its 7-day hour-of-day profile, with the steady deficit per setpoint level.
+- (B) `tpcap`: clip the thermal-pressure features at the served model's training-frame 0.99 quantile.
+- Diagnostic only: `noss` (steady deficit 0).
+- Primary metric: the step-origin jump (≤ 50 % of base, other hours ≤ +10 %). Accuracy guard: the step-9 EM decision rule (non-inferior + guardrails).
+
+**Relation to #120 / step 9:** `droptp` / `droptp_nb` remove the whole family. If step 9 (≥ 2026-12-10) adopts one of them, #133 closes unshipped. The R2 reading compares all four arms on the same yardstick. Any #133 fix is forecast-changing and needs its own window.
 
 ### #83 — Add `predicted_day_total` Feature (Temperature Regression)
 
@@ -340,6 +409,8 @@ A full HA custom component with UI-driven setup wizard (entity picker, lat/lon a
 
 ### #91 — Daily Update-Check + Notification
 
+**Status:** DONE. Shipped dev v0.12.0-alpha-10 (2026-08-08, cbc091c); on `main` since v0.12.0. Config key `update_check_enabled`.
+
 **Context:** Other users are expected to stay on `main`, which only receives stable releases (merged from `dev` after a local test period) — so a GitHub-release-based check gives them a quiet, reliable "you're behind" signal without needing to watch the repo themselves.
 
 **Design:**
@@ -378,9 +449,11 @@ Both columns added to `_FEATURES_BASE`. At prediction time, `trend_deviation` an
 
 ### #88 — Temperature-Similarity Sample Weighting
 
-**Priority:** Low-Medium — re-scoped 2026-11-13: test on the capture frame (#119) with the cold-onset stability metric.
+**Priority:** Low — **tested and not adopted 2026-11-20** (result below). Re-scoped 2026-11-13: test on the capture frame (#119) with the cold-onset stability metric.
 
-**2026-11-13:** the full-year prerequisite is met. For: rows at ≤ 3 °C hold 2.3 % of training weight (about 56 effective rows), and one more day of data moved the 2 °C forecast by 45 %. Against: this autumn runs lower than last winter at the same temperature (18.9 against 24.5 kWh/day at 3–6 °C, 5 days), so up-weighting old cold rows may over-forecast.
+**2026-11-20 result (`backtest/experiments/halflife.py`, lean frame, archive weather, 4 folds / 61 days, seed noise floor ±1.6 %):** neither a longer `weight_halflife_days` (live 60) nor temperature-similarity weighting beats the live setting. Cold days (48): hl90 +2.5 % hourly / +1.5 % 3 h, hl120 +0.1 % / −2.0 %, hl180 +2.3 % / +1.2 %, hl30 +2.5 % / +3.8 %; the order is not monotone, so it is noise. Longer half-lives push cold-day bias from +0.01 to +0.5…+0.9 kWh/day (wrong way: live already over-forecasts cold days by about +2.9). No recency weighting (`hl0`) is best on cold days (−1.6 % / −5.0 %, |bias| −13 %) but inside the noise floor overall and it would break the migration down-weight that relies on the half-life. Gaussian temperature kernel (centred on the 7 days before the fold): `ts5` +6.3 % on 3 h blocks on cold days, `ts8` neutral; both gain 4–9 % on warm days, where the forecast is not failing, and pull bias negative. Limits: the lean frame shows no cold over-forecast (base cold bias 0.0 vs +2.9 live), so it cannot say whether a longer half-life would fix the live bias. Keep `weight_halflife_days: 60`. Re-open only if the #120 shadow or the 14-cold-day gate (step 8) points at training weight; the right test then is a capture-frame walk-forward of `hl120` / `hl0`.
+
+**2026-11-13:** the full-year prerequisite is met. For: rows at ≤ 3 °C hold 2.3 % of training weight (about 56 effective rows), and one more day of data moved the 2 °C forecast by 45 %. Against (weak, re-checked 2026-11-20): this autumn may run lower than last winter at the same temperature. The 13 Nov figure (18.9 against 24.5 kWh/day at 3–6 °C) was 5 days; 18.9 reproduces from live actuals (11-02..11-06), 24.5 has no recorded source. Re-measured on one basis (backtest loader target series, autumn 10-15..11-19 vs winter 12-01..03-15): 3–6 °C 19.3 (6 days) vs 26.9 (21 days, sd 6.3), 6–9 °C 16.9 vs 17.5; pooled 2–10 °C the autumn offset is −1.6 kWh/day (se 1.2, about −7 %), not significant. So up-weighting old cold rows may over-forecast, but this is unproven; the half-life backtest below measured the effect directly.
 
 **Context:** Simulation (2026-06-21) compared three weighting schemes on 30-day holdout (May 22 – Jun 21):
 
@@ -495,6 +568,8 @@ Lag-feature pollution to the following day is modest (~0.1–0.3 kWh/h for 24–
 
 ### #97 — Open-Meteo Archive Retry/Backoff on Transient 5xx
 
+**Status:** DONE. Shipped v0.11.15 (2026-10-06, a8327d7): 3 retries, 2/4/8 s backoff on 5xx, 429 and timeouts.
+
 **Source:** GitHub Issue #21 (2026-09-17) — a user hit a 503 from the Open-Meteo archive API during backfill/retrain. The reporter's diagnosis (`sunshine_duration` being daily-only) was verified wrong by replaying the exact request; the real gap is that `weather.fetch_historical_weather()` has no retry on transient 5xx/timeouts, so one flaky response fails the whole fetch.
 
 **Proposal:** bounded retry (e.g. 3 attempts, exponential backoff 2/4/8 s) on HTTP 5xx and connection timeouts only; 4xx fails immediately. Log each retry at INFO and the final failure at WARNING (existing fallback path unchanged).
@@ -532,6 +607,22 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 - Statistics buckets are labelled by hour start in UTC. Verify they align with the naive-local `timestamp` convention and the DST handling in `_check_dst_duplicates`.
 
 **Effort:** ~1 day after a ~2 h feasibility spike. **Impact:** removes the whole class of history-size/timeout failures for high-frequency meters and speeds up retrain fetches for all users.
+
+---
+
+### #131 — Repair Battery-Discharge Cache History (pre-alpha-25 reset hours)
+
+**Source:** energy-insights analysis 2026-12-02 (read-only check of the cached correction inputs against HA hourly long-term statistics; `memory/project_battery_discharge_cache_gap.md`). The live `battery_discharge.csv` cache has 0 kWh in 98 hours between 2026-07-27 and 2026-10-16 where HA statistics of `sensor.solaredge_i1_b1_energy_export` show discharge, **−36.6 kWh** in total, all at the b1 counter's reset hours (20–23 h, 06 h). The reset-aware counter fix (3fc9265, alpha-25, deployed 2026-10-16) only covers hours fetched after it; older cached rows were never recomputed. Since then hef matches HA exactly. Minor on the same check: `battery_charge` −1.8 kWh (installation days 2026-07-24..26, 09-14), `grid_export` one gap 2026-08-20 (−11.2 kWh).
+
+**Impact:** corrected training target ~0.45 kWh/day low on the affected days (evening/morning hours, so mostly the 18–09 h night window ha-energy-manager acts on); summer/autumn rows of the 365-day training set and any replay/backtest that reads the cache. Night base load (01–05 h) unaffected.
+
+**Proposal:** one-off repair script (`scripts/`, dry-run by default): fetch hourly `change` statistics for the battery charge/discharge (and grid export) sensors via `recorder/statistics_during_period` (same approach as #100), replace cache rows where |cache − statistics| > 0.2 kWh before 2026-10-17, report the diff, back up the original; owner runs the write step (live data change), then a forced retrain. Raw-state refetch cannot do it — the recorder keeps only ~10 days.
+
+**Effort:** S (~2–3 h incl. test on a local copy). **Depends on:** nothing; does not change model code. Counts as forecast-changing only through the retrain target → own deploy window.
+
+**Simulated 2026-12-02** (`docs/analysis/2026-12-02-131-123-hygiene-sims.md`): 101 h / +37.06 kWh (07-25..10-16); repaired training target is non-inferior on every EM metric, better on none → **low priority**, data-correctness fix. Discharge only (grid-export statistics are artifacts). Plan `docs/superpowers/plans/2026-12-02-131-battery-discharge-cache-repair.md`.
+
+**Parked 2026-12-03 (owner):** no forecast benefit; not worth the script plus live cache write. The plan stays on file; revive only if energy-insights needs correct Jul–Oct battery-discharge totals.
 
 ---
 
@@ -598,7 +689,7 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 | #22 | EV SoC / charging state feature | EV hours are subtracted from training target — SoC has no signal to learn. Revisit if EV load is re-included. |
 | #40 | Home battery SoC as feature | Unblocked (battery live since 2026-07-16); revisit if residuals show SoC correlation. |
 | #24 | Electricity spot price feature | Fixed flat tariff — out of scope. |
-| #94 | Remove vestigial `dhw_tank_volume_l` in `physics_schedule.json` | Dead duplicate of the `physics:` config value (`self._config`, correctly 400L, actually used by `_dhw_kwh_series`) — the schedule file's own copy (currently 200) is only ever echoed back into itself by the autonomous legionella-schedule-learning code, never read by the computation. No functional impact, but misleading if the file is inspected directly (caught 2026-08-18 during hem's DHW boost spec review). Clean up opportunistically next time `physics.py`'s schedule-writing code (`_check_legionella_stability`/schedule-learning path, ~line 684) is touched — not worth a dedicated pass on its own. |
+| #94 | Remove vestigial `dhw_tank_volume_l` in `physics_schedule.json` | Dead duplicate of the `physics:` config value (`self._config`, correctly 400L, actually used by `_dhw_kwh_series`) — the schedule file's own copy (currently 200) is only ever echoed back into itself by the autonomous legionella-schedule-learning code, never read by the computation. No functional impact, but misleading if the file is inspected directly (caught 2026-08-18 during hem's DHW boost spec review). Clean up opportunistically next time `physics.py`'s schedule-writing code (`_check_legionella_stability`/schedule-learning path, ~line 684) is touched — not worth a dedicated pass on its own. **Done 2026-11-30** on `fix/dead-code-130-94` (bundled with #130), awaiting merge to `train/next`. |
 
 ---
 
@@ -610,7 +701,7 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 | 84 | Legionella/DHW boost hour feature | — | — | **SUPERSEDED (2026-08-22) by #93** — see below |
 | 93 | DHW override commit + deterministic forecast correction (cross-repo, supersedes #84) | medium-high | ~1 day+ | done — Phase A deployed 2026-08-27 (hef `v0.12.0-alpha-13`), exit gate passed 2026-09-18, Phase B live (EM). Open follow-up moved to #124 (override entries that never ran are replayed in training) |
 | 87 | `trend_deviation` feature (recent vs baseline) | low-medium | 1 h | low — inputs degenerate at day-ahead lead; retest first |
-| 88 | Temperature-similarity sample weighting | low-medium | 3 h | low-medium — re-scoped: test on #119 with the cold-onset stability metric |
+| 88 | Temperature-similarity sample weighting | low | 3 h | low — tested 2026-11-20, not adopted (no gain on cold days; half-life 60 kept); see #88 |
 | 15 | HVAC flow setpoint | high (heat pump) | 3 h | escalate if bouncing |
 | 10 | School holidays | medium | 4 h | long-term |
 | 46 | Dashboard entity ID cleanup | UX / sharing | 30 min | partial — interval entity IDs fixed in fix/review-critical |
@@ -619,7 +710,7 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 | 22 | EV SoC | high (EV) | 4 h | deferred |
 | 40 | Battery SoC | medium (battery) | 1 h | deferred |
 | 24 | Spot price | n/a | — | out of scope |
-| 94 | Remove vestigial `dhw_tank_volume_l` duplicate | none (dead field) | 10 min | opportunistic — clean up next time adjacent code is touched |
+| 94 | Remove vestigial `dhw_tank_volume_l` duplicate | none (dead field) | 10 min | shipped `v0.12.1-alpha-3` 2026-11-30 (with #130) |
 | 96 | Cooling mode / AC support (tropical climates) | n/a for personal use; HACS-relevant | 1 day+ | long-term — community PR candidate, see Discussion #20 |
 | 99 | Heating-season follow-ups (bias recheck + deferred review minors) | low-medium | 2–3 h | bias recheck folded into the cold-onset C verdict (10-21 check not met; recheck ≥ 10-25); minors opportunistically |
 | 100 | Cumulative-kWh history from HA long-term statistics | robustness for high-frequency meters (community-reported) | ~1 day + 2 h spike | long-term — after the GitHub #24 short-term fix; spike websocket access first |
@@ -640,19 +731,19 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 | 115 | Trailing level correction | — | — | **closed 2026-11-13** — forecast stays median-like |
 | 116 | Retrain age off by the UTC offset | retrain timing | S | done — shipped alpha-41 2026-11-15, verified live |
 | 117 | Store appliance-free actuals for MAE/bias | bias readings +0.8 kWh/day | S | **high — first** — shipped alpha-40 (2026-11-14), marker verified 2026-11-15 |
-| 118 | Cold-day gate: −12 % to +6 % of daily consumption, ≥ 14 cold days | trustworthy gate | S | **high** — gate shipped alpha-41 (2026-11-15); first valid reading pending |
+| 118 | Cold-day gate: −12 % to +6 % of daily consumption, ≥ 14 cold days | trustworthy gate | S | **high** — gate shipped alpha-41 (2026-11-15); **FAIL 2026-12-02** (14 cold days, +21.9 %); fix via step 9 |
 | 119 | Backtest capture-frame mode | enabler for #105, #120 | M | **done**, shipped alpha-40 2026-11-14 (b03b19d) |
-| 120 | Drop thermal-pressure features behind a flag | next-day swing −43 % on the holdout, accuracy neutral | S–M | medium — flag shipped alpha-41 2026-11-15 (off); 14-day shadow earliest 2026-11-27 |
-| 121 | Interval calibration on served errors; daily band method | hourly coverage 69–73 % → 79–84 % | S + open design | medium-low |
-| 122 | Trim DHW override correction to the override hour | removes exact-0.0 forecasts; gain unmeasured | S | medium-low — measure on captures first |
+| 120 | Drop thermal-pressure features behind a flag | next-day swing −43 % on the holdout, accuracy neutral | S–M | medium — flag shipped alpha-41 2026-11-15 (off); 14-day shadow earliest 2026-12-10 |
+| 121 | Block and daily band calibration (rescoped 2026-12-02 from hourly) | 3 h block interval score −21 %, width −38 %; daily width 34 → 8 kWh | S–M | medium — phase 1 (shadow) on train/next 2026-12-02; phase 2 flip after the shadow verdict (≈ deploy + 26 d) |
+| 122 | Trim DHW override correction to the override hour | removes exact-0.0 forecasts; 3 h-block MAE −0.021 kWh | S | medium-low — deployed v0.12.1-alpha-1 2026-11-23, live check PASS 2026-11-28 |
 | 123 | Training-data hygiene (NaN-lag rows, time-based look-backs, imputation, dead features) | inside the noise floor | M | low |
 | 124 | Verify override history against the tank before training replay (hef only) | target differs on 2 % of hours, daily net ≈ 0 | S | low-medium — shipped alpha-42 2026-11-16; deployed; first retrain ran 2026-11-17 18:19 (alpha-43 startup retrain, override_history 34 of 52 replayed; `memory/project_physics_removal_deploy_note.md`) |
 | 125 | NaN-robust indoor averaging (would switch the training override subtraction on for 34 overrides and move the target) | forecast-changing | S | follow-up of physics heating removal (2026-11-16); low, own ship window |
-| 126 | Measured vs simulated override correction (hef models about 1 kWh for a legionella hour, EM measures 5 kWh) | override delta accuracy | S–M | follow-up of physics heating removal (2026-11-16); low |
+| 126 | Legionella / high-target DHW cycle energy with an auxiliary heater (hef models about 1 kWh in one hour; measured 4–5 kWh over about 2 h on one install) | override delta accuracy, serving and training | S–M | medium-low — steps 1–2 done 2026-12-02 (learned legionella profile: block error −0.46 kWh/cycle but pre-registered rule not met); re-run ≥ 2027-01-08, see section |
 | 127 | Open-window down-weighting on/off backtest | verifies the 0.5x weight pays off | S | follow-up of physics heating removal (2026-11-16); low |
 | 128 | DHW draw calibration (`Q_dhw_daily` 2.79 vs sub-meter about 0.83 kWh/day) | DHW tank model accuracy | S–M | follow-up of physics heating removal (2026-11-16); low |
 | 129 | Move open-window detection into `model.py` and decouple `model.py` from `physics.py` | structure only | M | follow-up of physics heating removal (2026-11-16); low |
-| 130 | Drop write-only room-thermostat/climate history fetch in `_fetch_physics_sensor_histories` (`_physics_climate_dfs` is write-only after the physics removal; `recalibrate_physics` fetches ~10 unused climate histories) | behaviour-neutral cleanup | S | follow-up of physics heating removal (2026-11-16); deferred from the removal change; low |
+| 130 | Drop write-only room-thermostat/climate history fetch in `_fetch_physics_sensor_histories` (`_physics_climate_dfs` is write-only after the physics removal; `recalibrate_physics` fetches ~10 unused climate histories) | behaviour-neutral cleanup | S | follow-up of physics heating removal (2026-11-16); deferred from the removal change; low. **Done 2026-11-30**, shipped `v0.12.1-alpha-3` (with #94). |
 
 **Cold-onset sequencing (agreed 2026-10-17).** Every forecast-changing step waits for the one before it, so each effect stays attributable:
 0. ✅ v0.11.16 on main (weather dtype fix, Rule 3) — released 2026-10-19 (cf28443), independent of everything below.
@@ -674,6 +765,7 @@ Open decision at the C verdict: physics release strategy (v0.12.0 opt-in vs furt
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| v0.12.0 | 2026-11-22 | First `main` release of the 0.12 line: block/daily accuracy sensors, steadier day-ahead forecast, DHW override handling, heating-season detection, update check, DST/cache/archive fixes. 1483 tests on the release branch. |
 | v0.11.4-alpha | 2026-06-13 | 15-minute energy history cache (#85); strip partial day from clustering input (#86). 643 tests. |
 | v0.11.0-alpha-16 | 2026-04-23 | Fix EV day exclusion from centroid fitting (#82). 535 tests. |
 | v0.11.0-alpha-15 | 2026-04-22 | Regime logging improvements (#82 alpha-15 prep). 535 tests. |
@@ -766,7 +858,7 @@ Open decision at the C verdict: physics release strategy (v0.12.0 opt-in vs furt
 | 81 | `_project_indoor_temps()` stale-sensor threshold already documented — confirmed, no change needed | v0.11.0-alpha-14 |
 | 82 | Fix EV contamination in regime clustering — EV days excluded from `DailyProfileClusterer.fit()` | v0.11.0-alpha-16 |
 | 89 | Dedup physics sensor history fetches — DHW tank temp and room thermostat temp now reuse the ML pipeline's already-fetched data instead of redundant HA history API calls | Unreleased |
-| 90 | Fill gaps in `_SHAP_FEATURE_LABELS` dashboard narrative dictionary — 5 missing labels added, 3 stale untagged `lag_*h` entries replaced with `_tgated` equivalents | Unreleased |
+| 90 | Fill gaps in `_SHAP_FEATURE_LABELS` dashboard narrative dictionary — 5 missing labels added, 3 stale untagged `lag_*h` entries replaced with `_tgated` equivalents; follow-on: dynamic per-sub-sensor columns (`sub_<entity>_{lag_24h,lag_168h,active_24h,runs_7d}`) resolve by pattern (`fix/shap-sub-sensor-labels`) | v0.12.1-alpha-1 |
 | 91 | Daily update-check + notification — compares `__version__` against latest GitHub release tag daily at 09:00, fires `persistent_notification` when `main`-track users are behind; `update_check_enabled` config flag | v0.12.0-alpha-10 |
 | 92 | Temperature-based UA_eff calibration window — tiered eligibility instead of a hardcoded month list; tier 1 (`heating_sub_meter_sensor`) activated live 2026-09-26 | v0.12.0-alpha-19 |
 | 95 | Dedupe hourly excluded-range escalation/malformed-CSV warnings — `_warn_once()` in `ha_data.py` fires WARNING once per condition per AppDaemon process lifetime via `self._excluded_range_warned`, then INFO on repeats; resets on restart. **Follow-up correction:** alpha-11 only demoted severity — `filter_excluded_ranges()` still logged an INFO line every hourly cycle for a range matching zero rows (e.g. once it ages out of the data window), which was the actual source of ongoing noise reported live. Now gated on `n_dropped > 0`; a no-op range logs nothing. | v0.12.0-alpha-11 |

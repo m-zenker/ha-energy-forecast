@@ -19,9 +19,13 @@ ARMS = [
     Arm("-temp_c", drop=("temp_c",)),               # drop static _FEATURES_BASE names
     Arm("clim", weather=climatology),               # transform the weather frame (train + predict)
     Arm("hl30", train_kwargs={"weight_halflife_days": 30.0}),  # override train() kwargs
+    Arm("custom", patch=my_ctx),                    # my_ctx(fold, weather) -> context manager around train()
 ]
 # optional: FOLDS = [...]  (default backtest.data.DEFAULT_FOLDS), ORIGINS = (6, 18)
 ```
+
+`patch` is for changes `train_kwargs` cannot express; see `experiments/halflife.py` (`ts*` arms scale the LightGBM
+`sample_weight`). `run_arm` trains once at `fold.start` and predicts the whole fold, so keep folds to about 10 days.
 
 Train kwargs default to what live `_retrain()` passes, read from `data/apps.yaml`. Only static `_FEATURES_BASE`
 names can be dropped. A drop that `train()` re-adds (`lag_*h`, sub-sensor lags) raises an error
@@ -41,7 +45,7 @@ rather than silently doing nothing.
 
 ## Replaying live captures
 
-With `capture_inputs: true` on the live app (see the main README), pull `captures/` (the local `scripts/pull_ha_data.py` copies it to `data/captures/`), then:
+With `capture_inputs: true` on the live app (see the main README), pull `captures/` (`scripts/pull_ha_data.py --only captures` copies it to the main checkout's `data/captures/`, also from a worktree), then:
 
 ```bash
 /home/jovyan/my_envs/ha-energy-forecast/bin/python -m backtest.capture_replay data/captures
@@ -92,7 +96,8 @@ ws.summarize(table); ws.paired(table, "droptp", metric="mae3"); ws.next_day_swin
 
 ## Shadow check for #120
 
-Needs captures covering at least 14 target days after 2026-11-12 (the earlier holdout is spent). Start the run one
+Needs captures covering at least 14 target days after 2026-11-25 (earlier days are spent: `droptp` was scored on
+2026-11-08..24). Start the run one
 week before the first scored day (burn-in).
 
 ```bash
@@ -123,6 +128,122 @@ set `drop_feature_groups: [thermal_pressure]`; the flip is a forecast-changing d
 
 Limits: perfect weather (measured cost of real forecast weather: 1–2 %); history is today's view of the past; the
 physics state is the capture's at every cutoff; days before a sensor existed have no such inputs, as live had none.
+
+## #121 interval shadow
+
+Offline scorer for the calibrated P10/P90 block bands (`INTERVAL_CALIBRATION_LIVE` off): compares the `shipped` and
+`calibrated` bands stored in each live predict capture (`payload["bands"]`) against `pred_history.json` actuals.
+Runs are the first predict capture at/after 06 h and at/after 18 h per local day; captures with status other than
+`shadow`/`live` are skipped. Tomorrow's blocks are scored from both runs (correlated samples, accepted). Blocks need
+all 3 actual hours. Interval score: `width + 10·max(lo−y,0) + 10·max(y−hi,0)`.
+
+Verdict rule (pre-registered, do not change after seeing data):
+
+- `INCONCLUSIVE` if scored days < 14.
+- `PASS` if `IS_c ≤ 0.9·IS_s`, `above_c ≤ 0.15`, `below_c ≤ 0.20` and `max_week_above_c ≤ 0.25` (worst ISO-week P90 exceedance of the calibrated side, over ISO weeks with ≥ 4 distinct scored run days only, `MIN_WEEK_DAYS`; 0.0 if no week qualifies; amended 2026-12-02 before any shadow data).
+- Otherwise `FAIL`.
+
+```bash
+PYTHONPATH=apps:. python -m backtest.interval_shadow data/captures --pred-history data/pred_history.json --since 2026-12-03
+```
+
+Read-only, no HA contact, no credentials; needs the live env (it unpickles captures). Daily `tomorrow_*` coverage is
+printed as a report only and does not enter the verdict.
+
+## Cold-bias candidates
+
+Three arms for the cold-day over-forecast of November 2026 (history from before the facade was insulated):
+`shapecl` (regimes cluster on shape only), `clrecent` (regime centroids from 2026-03-01 on) and `rescale` (training
+target before 2026-10-01 scaled to the newer heating load). Score only target days from 2026-11-26 on; the earlier
+days were used to find the cause. Run together with the #120 arms, on the same window:
+
+```bash
+PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m backtest.walkforward \
+    data/captures --start 2026-11-19 --end <last day> \
+    --arms base jit droptp droptp_nb shapecl clrecent rescale --out data/backtest/wf_cold_bias
+```
+
+```python
+from backtest import wf_score as ws
+rows = ws.attach_actuals(rows, frame.actuals(), daily_temp)   # daily_temp: mean temp_c per day
+rows = rows[rows["day"] >= "2026-11-26"]                      # before table AND swing: burn-in days must not count
+table, swing = ws.day_table(ws.add_naive(ws.day_ahead(rows))), ws.next_day_swing(rows)
+for arm in ("shapecl", "clrecent", "rescale", "jit"):
+    print(arm, ws.candidate_verdict(table, swing, daily_temp, arm))
+```
+
+`candidate_verdict` applies the fixed criteria (its docstring lists them). `rescale` changes only the training target:
+sub-meter lags of the same rows keep their unscaled values. PASS makes an arm a candidate for its own plan, not a change: three arms share
+one window, so a winner needs a second, later window. Days <= 0 degC are not covered.
+
+## Shadow runner
+
+`python -m backtest.shadow run` trains the frozen arms on every live retrain capture and serves them on the live
+predict captures of 00, 06, 12 and 18 h, so they see the real weather forecast. It skips what is already logged, so a
+missed night is caught up by the next run. Forecasts go to `<out>/rows/`, models to `<out>/models/`.
+
+```bash
+PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m backtest.shadow \
+    run data/captures --out data/backtest/shadow                 # log new forecasts
+... -m backtest.shadow status --out data/backtest/shadow         # last run, errors, gaps
+... -m backtest.shadow score data/captures --out data/backtest/shadow   # verdicts, target days from 2026-11-26
+```
+
+- `base` must reproduce what live computed (exit code 2 if not); `s1` is base with another seed, the noise floor.
+- `blind` marks rows written before their target hour. Frozen arms can be replayed later from the captures, so
+  blindness is a record of when, not extra data. Do not let captures age out on HA (45 days).
+- `score` refuses rows from different arm code (`code`); a changed `app_code` is only listed.
+- `score` leaves out origins where `base` did not reproduce live or an arm is missing, and needs 14 days. `status` keeps
+  listing parity failures. Arm code is hashed (`walkforward.py`, `regime_arms.py`, `shadow.py`, `capture_replay.py`,
+  `env.py`): any edit there makes the window mixed, so delete `rows/` and let it replay.
+- `backtest/shadow_nightly.sh` pulls new captures and runs this. It takes a lock and keeps 30 logs.
+
+## EM decision rule
+
+The rule that decides between shadow arms (owner-approved 2026-12-01). It replaces `shadow_verdict` (#120) and
+`candidate_verdict` as the deciding verdict. `shadow score` still prints both, for reference only.
+
+```bash
+PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m backtest.em_score \
+    data/captures --out data/backtest/shadow [--out data/backtest/shadow_combo] [--since 2026-11-26]
+```
+
+Why: ha-energy-manager reads hef only as 3 h blocks. Price timing splits a block evenly into hours, and `next_1h`
+is only logged. Its decisions add errors up over two windows:
+- **Daytime 09–18 h (solar surplus):** price-timing dawn plan, EV planner (load P90), appliance scheduler (P50 + risk
+  × (P90 − P50)), balancing window, peak-shave guard.
+- **Night 18–09 h (drain to sunrise):** balancing-deferral headroom, backup reserve.
+
+The SOC trajectory and DHW-boost ranking use both windows. A daily total that comes out right because the day is
+under-forecast and the night over-forecast misleads both windows. So hourly MAE is not a criterion, and daily bias is
+only a guardrail.
+
+`wf_score.em_windows` scores the two runs EM decides on:
+- The **06 h** run (`today@06`) covers today 09–18 h and the night after it.
+- The **18 h** run (`tomorrow@18`) covers tonight 18–09 h and tomorrow 09–18 h.
+
+`wf_score.em_verdict` judges each run on three metrics: day-window |error|, night-window |error| and 3 h MAE.
+
+**PASS needs all of these:**
+- **Non-inferior on every metric:** the arm's mean minus base's mean is at most max(3 % of base, 0.2 kWh, `s1`'s
+  distance from base). The seed noise counts in both directions; this was amended on 2026-12-01, before the 14-day
+  reading.
+- **Better on at least one metric:** the arm is lower than base by more than `s1`'s distance from base, and the
+  day-bootstrap 95 % CI is below 0.
+- **Guardrails:** block P90 exceedance ≤ 15 % in each run; the #118 bias is inside −12 … +6 %, or at most half of
+  base's distance from that band (pooled over cold days when there are at least 5, else over all days); next-day swing
+  is no higher than base's.
+
+Fewer than 14 origin days in a run, or no `s1` rows, gives INCONCLUSIVE. Arms are ranked by `score`: mean day + night
+|error| summed over both runs, about the kWh the battery plan gets wrong. The block P90 is the sum of the hourly upper
+bounds, which approximates the block band hef publishes.
+
+The rule was written after the first four scored days (2026-11-26..29) had been seen. A PASS that depends on those
+days needs the later days to agree.
+
+`backtest/experiments/combo_arms.py` replays stacked arms (`droptp_nb` with `shapecl` and/or `clrecent`) into a separate
+folder. It registers them at runtime, so the hashed arm code and the live window stay unchanged. Score both folders
+together.
 
 ## Gate on live data
 

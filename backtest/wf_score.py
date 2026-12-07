@@ -196,6 +196,43 @@ def shadow_verdict(
     )
 
 
+def candidate_verdict(
+    table: pd.DataFrame, swing: pd.DataFrame, daily_temp: pd.Series, arm: str, ref: str = "base"
+) -> dict:
+    """Pre-registered cold-bias criteria for *arm* against *ref* (2026-11-25, owner-approved; do not tune).
+
+    Over the days both arms scored: |mean bias| on days <= 6 degC at least 30 % lower, on days 6-10 degC at most
+    0.5 kWh/day higher, 3 h-block MAE at most 2 % worse, next-day swing (``range``) at most 10 % higher. Fewer than
+    14 days or 5 days <= 6 degC, or a check that cannot be computed, is INCONCLUSIVE. The caller filters the dates.
+    """
+    eps = 1e-9
+    out: dict = dict(days=0, n_le6=0, bias6_pct=None, bias610_delta=None, mae3_pct=None, swing_pct=None)
+    arms = table.index.get_level_values("arm")
+    if arm in arms and ref in arms:
+        a, r = table.xs(arm, level="arm"), table.xs(ref, level="arm")
+        common = a.index.intersection(r.index)
+        a, r = a.loc[common], r.loc[common]
+        temp = daily_temp.reindex(common).to_numpy()
+        le6, mid = temp <= 6, (temp > 6) & (temp <= 10)
+        out["days"], out["n_le6"] = len(common), int(le6.sum())
+        if le6.any() and r["bias"][le6].mean() != 0:
+            out["bias6_pct"] = float(100 * (abs(a["bias"][le6].mean()) / abs(r["bias"][le6].mean()) - 1))
+        if mid.any():
+            out["bias610_delta"] = float(abs(a["bias"][mid].mean()) - abs(r["bias"][mid].mean()))
+        res = paired(table, arm, ref, "mae3")
+        out["mae3_pct"] = None if res is None else float(res["pct"])
+    if arm in swing.index and ref in swing.index and swing.loc[ref, "range"]:
+        out["swing_pct"] = float(100 * (swing.loc[arm, "range"] / swing.loc[ref, "range"] - 1))
+    limits = {"bias6": ("bias6_pct", -30.0), "bias610": ("bias610_delta", 0.5), "mae3": ("mae3_pct", 2.0)}
+    limits["swing"] = ("swing_pct", 10.0)
+    checks = {name: None if out[key] is None else out[key] <= limit + eps for name, (key, limit) in limits.items()}
+    if out["days"] < 14 or out["n_le6"] < 5 or any(v is None for v in checks.values()):
+        verdict = "INCONCLUSIVE"
+    else:
+        verdict = "PASS" if all(checks.values()) else "FAIL"
+    return dict(**out, checks=checks, verdict=verdict)
+
+
 def next_day_swing(rows: pd.DataFrame) -> pd.DataFrame:
     """Per arm: how much the next-day total moves across the previous day's origins (kWh).
 
@@ -231,3 +268,185 @@ def coverage_by_lead(rows: pd.DataFrame, arm: str = "base", edges=(-1, 0, 2, 5, 
         below=("below", "mean"),
         above=("above", "mean"),
     )
+
+
+# ── EM decision rule (owner-approved 2026-12-01) ────────────────────────────────────────────────────────────────
+# ha-energy-manager reads hef only as 3 h blocks (price timing splits a block evenly into hours; next_1h is only
+# logged), and its decisions add errors up over two windows: the daytime solar surplus (price-timing dawn plan,
+# EV planner, appliance scheduler, balancing window, peak-shave guard) and the night drain to sunrise (balancing
+# deferral headroom, backup reserve). A forecast whose daily total is right because the day is under and the night
+# over misleads both. So arms are judged on window errors of the two runs EM decides on, not on hourly MAE or daily
+# bias; daily bias stays as the #118 guardrail.
+
+EM_DAY = (9, 18)  # daytime surplus window [09, 18) local; the night window is [18, 09)
+EM_CONTEXTS = {6: "today@06", 18: "tomorrow@18"}  # origin hour -> decision: dawn plan / evening deferral
+EM_METRICS = ("day_abs", "night_abs", "mae3")
+
+
+def _next_at(origin: pd.Timestamp, hour: int) -> pd.Timestamp:
+    at = origin.normalize() + pd.Timedelta(hours=hour)
+    return at if at >= origin else at + pd.Timedelta(days=1)
+
+
+def em_windows(rows: pd.DataFrame, contexts: dict[int, str] = EM_CONTEXTS) -> pd.DataFrame:
+    """One row per (arm, origin) of a decision run: signed error of the next full day and night window (kWh),
+    3 h-block MAE over both, and the share of those blocks whose actual exceeds the summed hourly ``hi``.
+
+    The 06 h run is scored on today 09-18 h and the night after it, the 18 h run on tonight 18-09 h and tomorrow
+    09-18 h. Windows with a missing actual or forecast hour are dropped. The block P90 is the sum of hourly upper
+    bounds, an approximation of the block band hef publishes. Needs ``attach_actuals`` first.
+    """
+    d0, d1 = EM_DAY
+    x = rows.dropna(subset=["y", "p50"])
+    x = x[x["origin"].dt.hour.isin(list(contexts)) & (x["origin"] == x["origin"].dt.floor("h"))]
+    out = []
+    for (arm, origin), g in x.groupby(["arm", "origin"], sort=False):
+        day = pd.date_range(_next_at(origin, d0), periods=d1 - d0, freq="h")
+        night = pd.date_range(_next_at(origin, d1), periods=24 - (d1 - d0), freq="h")
+        s = g.drop_duplicates("ts").set_index("ts")
+        hours = day.union(night)
+        if not hours.isin(s.index).all():
+            continue
+        s = s.loc[hours]
+        e = s["p50"] - s["y"]
+        block = s.index.floor("3h")
+        b_err = e.groupby(block).sum()
+        p90 = np.nan
+        if "hi" in s and s["hi"].notna().all():
+            p90 = float((s["y"].groupby(block).sum() > s["hi"].groupby(block).sum()).mean())
+        out.append(
+            dict(
+                context=contexts[origin.hour],
+                arm=arm,
+                origin=origin,
+                day=origin.normalize(),
+                day_start=day[0],
+                night_start=night[0],
+                day_err=float(e.loc[day].sum()),
+                night_err=float(e.loc[night].sum()),
+                mae3=float(b_err.abs().mean()),
+                p90_exceed=p90,
+            )
+        )
+    cols = ["context", "arm", "origin", "day", "day_start", "night_start", "day_err", "night_err", "mae3"]
+    win = pd.DataFrame(out, columns=[*cols, "p90_exceed"])
+    win["day_abs"], win["night_abs"] = win["day_err"].abs(), win["night_err"].abs()
+    return win
+
+
+def em_summary(win: pd.DataFrame) -> pd.DataFrame:
+    """Per (context, arm): windows, signed and absolute day / night error (kWh), 3 h MAE, block P90 exceedance."""
+    return win.groupby(["context", "arm"]).agg(
+        n=("mae3", "size"),
+        day_bias=("day_err", "mean"),
+        day_abs=("day_abs", "mean"),
+        night_bias=("night_err", "mean"),
+        night_abs=("night_abs", "mean"),
+        mae3=("mae3", "mean"),
+        p90_exceed=("p90_exceed", "mean"),
+    )
+
+
+def _gate_distance(pct: float, low: float, high: float) -> float:
+    return max(low - pct, pct - high, 0.0)
+
+
+def em_verdict(
+    win: pd.DataFrame,
+    table: pd.DataFrame,
+    swing: pd.DataFrame,
+    arm: str,
+    ref: str = "base",
+    noise: str = "s1",
+    ni_pct: float = 3.0,
+    ni_abs: float = 0.2,
+    p90_max: float = 0.15,
+    min_days: int = 14,
+    gate: tuple[float, float] = (-12.0, 6.0),
+    n_boot: int = 2000,
+    seed: int = 0,
+) -> dict:
+    """EM decision rule for *arm* against *ref* (owner-approved 2026-12-01; do not tune after seeing results).
+
+    Per context (``today@06``, ``tomorrow@18``) and metric (day-window |error|, night-window |error|, 3 h MAE), on
+    the windows *arm*, *ref* and *noise* all scored:
+
+    - non-inferior: mean(arm) - mean(ref) <= max(*ni_pct* % of mean(ref), *ni_abs* kWh, |mean(noise) - mean(ref)|),
+      so the seed noise counts in both directions (amended 2026-12-01, before the 14-day reading);
+    - better: the difference is negative, larger than |mean(noise) - mean(ref)| and its day-bootstrap 95 % CI
+      lies below 0.
+
+    PASS needs every metric non-inferior, at least one better, and the guardrails: block P90 exceedance <= *p90_max*
+    in each context; the #118 bias inside *gate* or at most half of *ref*'s distance from it (pooled over cold days
+    when there are >= 5, else over all days); next-day swing ``range`` not above *ref*'s. Fewer than *min_days*
+    origin days in a context, a missing noise arm, or a check that cannot be computed is INCONCLUSIVE. ``score`` is
+    the arm's mean day + night |error| summed over contexts: the kWh the battery plan gets wrong, for ranking.
+    """
+    checks: dict[str, bool | None] = {}
+    metrics: dict[str, dict] = {}
+    days: dict[str, int] = {}
+    score = 0.0
+    rng = np.random.default_rng(seed)
+    for context, w in win.groupby("context"):
+        w = w.set_index(["arm", "origin"])
+        present = set(w.index.get_level_values("arm"))
+        if arm not in present or ref not in present:
+            days[context] = 0
+            continue
+        a_all, r_all = w.xs(arm, level="arm"), w.xs(ref, level="arm")
+        common = a_all.index.intersection(r_all.index)
+        n_all = w.xs(noise, level="arm") if noise in present else None
+        if n_all is not None:
+            common = common.intersection(n_all.index)
+        days[context] = int(common.normalize().nunique())
+        a, r = a_all.loc[common], r_all.loc[common]
+        nz = None if n_all is None else n_all.loc[common]
+        score += float((a["day_abs"] + a["night_abs"]).mean()) if len(a) else np.nan
+        for m in EM_METRICS:
+            diff = (a[m] - r[m]).groupby(common.normalize()).mean()
+            if diff.empty:
+                checks[f"{context}:{m}:noninf"] = checks[f"{context}:{m}:better"] = None
+                continue
+            d, ref_mean = float(diff.mean()), float(r[m].mean())
+            idx = rng.integers(0, len(diff), (n_boot, len(diff)))
+            ci_hi = float(np.percentile(diff.to_numpy()[idx].mean(axis=1), 97.5))
+            noise_d = None if nz is None else abs(float(nz[m].mean()) - ref_mean)
+            margin = max(ni_pct / 100 * ref_mean, ni_abs, noise_d or 0.0)
+            checks[f"{context}:{m}:noninf"] = d <= margin + 1e-9
+            checks[f"{context}:{m}:better"] = None if noise_d is None else bool(d < 0 and -d > noise_d and ci_hi < 0)
+            metrics[f"{context}:{m}"] = dict(
+                arm=float(a[m].mean()), ref=ref_mean, diff=d, ci_hi=ci_hi, noise=noise_d, margin=margin
+            )
+        p90 = a["p90_exceed"].mean()
+        checks[f"{context}:p90"] = None if pd.isna(p90) else bool(p90 <= p90_max)
+
+    summary = summarize(table)
+    gate_pct = {}
+    for name in (arm, ref):
+        if name not in summary.index:
+            continue
+        row = summary.loc[name]
+        cold = not pd.isna(row["cold_days"]) and row["cold_days"] >= 5
+        if cold:
+            gate_pct[name] = float(row["cold_bias_pct"])
+        else:
+            t = table.xs(name, level="arm")
+            gate_pct[name] = float(100 * t["bias"].sum() / t["y"].sum())
+    if arm in gate_pct and ref in gate_pct:
+        da, dr = (_gate_distance(gate_pct[n], *gate) for n in (arm, ref))
+        checks["cold_gate"] = bool(da == 0 or da <= 0.5 * dr)
+    else:
+        checks["cold_gate"] = None
+    if arm in swing.index and ref in swing.index:
+        checks["swing"] = bool(swing.loc[arm, "range"] <= swing.loc[ref, "range"] + 1e-9)
+    else:
+        checks["swing"] = None
+
+    noninf = [v for k, v in checks.items() if k.endswith(":noninf")]
+    better = [v for k, v in checks.items() if k.endswith(":better")]
+    guards = [v for k, v in checks.items() if not k.endswith((":noninf", ":better"))]
+    if not days or min(days.values()) < min_days or not noninf or any(v is None for v in (*noninf, *better, *guards)):
+        verdict = "INCONCLUSIVE"
+    else:
+        verdict = "PASS" if all(noninf) and any(better) and all(guards) else "FAIL"
+    return dict(arm=arm, days=days, score=score, gate_pct=gate_pct, metrics=metrics, checks=checks, verdict=verdict)
