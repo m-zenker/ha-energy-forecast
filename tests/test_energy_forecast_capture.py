@@ -425,3 +425,43 @@ def test_retrain_running_at_snapshot_marks_in_progress(tmp_path, monkeypatch):
     ef_mod.EnergyForecast._update_sensors(stub)
     _, meta = _load_predict()
     assert meta["retrain_in_progress"] is True
+
+
+def test_published_output_identical_with_real_intervals(tmp_path, monkeypatch):
+    import json
+
+    from tests.test_energy_forecast import _FakeMLModelForUpdateSensors
+
+    def _real_intervals(self, *args, **kwargs):
+        p = self.predict()
+        return pd.DataFrame({"timestamp": p["timestamp"], "low_kwh": 0.5, "high_kwh": 1.5})
+
+    monkeypatch.setattr(_FakeMLModelForUpdateSensors, "predict_intervals", _real_intervals)
+
+    import energy_forecast.weather as weather_mod
+
+    def _once(on, sub):
+        d = tmp_path / sub
+        d.mkdir()
+        monkeypatch.setattr(ef_mod, "REGIME_LOG_PATH", d / "regime_log.jsonl")
+        stub = _predict_stub(d, monkeypatch, capture_on=on, run=False)
+        # A covering weather frame: an empty one is a provider outage, whose hours stay out of the band history.
+        start = pd.Timestamp.now(tz="Europe/Zurich").tz_localize(None).floor("1h") - pd.Timedelta(hours=72)
+        frame = pd.DataFrame({"timestamp": pd.date_range(start, periods=170, freq="1h"), "temp_c": 5.0})
+        monkeypatch.setattr(weather_mod, "fetch_forecast", lambda *a, **kw: frame.copy())
+        ef_mod.EnergyForecast._update_sensors(stub)
+        return stub.set_state_calls, json.loads((d / "pred_history.json").read_text())
+
+    off = _once(False, "off")
+    on = _once(True, "on")
+    assert off[0], "expected published set_state calls"
+    assert on[0] == off[0]
+    assert on[1] == off[1]
+    assert on[1]["bands"], "bands must be stored regardless of the capture flag"
+
+
+def test_predict_capture_records_bands(tmp_path, monkeypatch):
+    _predict_stub(tmp_path, monkeypatch, capture_on=True)
+    payload, _ = _load_predict()
+    assert "bands" in payload
+    assert payload["bands"]["status"] in {"unavailable", "warming_up", "shadow", "live"}

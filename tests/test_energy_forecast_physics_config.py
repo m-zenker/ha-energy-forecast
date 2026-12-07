@@ -160,7 +160,7 @@ class TestPhysicsSensorFetch:
         app.initialize()
         app._fetch_physics_sensor_histories()
         assert fetch_generic.call_count == 2  # dhw_tank, heating_buffer
-        fetch_climate.assert_called_once()  # the room_thermostat's climate_entity, for setpoint projection
+        fetch_climate.assert_not_called()  # #130: the room_thermostat climate history was write-only, no longer fetched
 
         # Regression guard: physics.py's ThermalPhysicsModel hard-codes "buffer_temp"
         # as the column name for the DHW tank dataframe (see _calibrate_ua_dhw() and
@@ -216,7 +216,7 @@ class TestPhysicsSensorRecentFetch:
         app._fetch_physics_sensor_histories(recent_only=True)
 
         assert fetch_recent_generic.call_count == 2  # dhw_tank, heating_buffer
-        fetch_recent_climate.assert_called_once()
+        fetch_recent_climate.assert_not_called()  # #130
         fetch_generic.assert_not_called()
         fetch_climate.assert_not_called()
 
@@ -227,11 +227,8 @@ class TestPhysicsSensorRecentFetch:
         directly, without waiting for the next (possibly week-away) retrain."""
         import pandas as pd
 
-        app, fetch_recent_generic, fetch_recent_climate, _, _ = self._configured_app(monkeypatch)
+        app, fetch_recent_generic, _, _, _ = self._configured_app(monkeypatch)
         fetch_recent_generic.return_value = pd.DataFrame({"timestamp": ["2026-07-13 10:00:00"], "value": [27.3]})
-        fetch_recent_climate.return_value = pd.DataFrame(
-            {"timestamp": ["2026-07-13 10:00:00"], "current_temp": [21.0], "setpoint": [20.0]}
-        )
 
         assert app._physics_heating_buffer_df is None
         assert app._physics_dhw_tank_df is None
@@ -272,8 +269,8 @@ class TestPhysicsSensorRecentFetch:
     def test_room_thermostat_temp_sensor_is_not_independently_fetched(self, monkeypatch, tmp_path):
         """#89: room_thermostats[].temp_sensor duplicates data already available from
         climate_entity (same Netatmo bridge poll, republished under two entity IDs) and
-        was never consumed by physics.py — only climate_dfs/climate_recent is. Confirms
-        the dead fetch + its on-disk cache file are both gone."""
+        was never consumed by physics.py. Confirms the dead fetch + its on-disk cache file
+        are both gone."""
         app, fetch_recent_generic, fetch_recent_climate, _, _ = self._configured_app(monkeypatch)
         app._cache_path = tmp_path / "energy_history.csv"  # cache paths derive from this
 
@@ -288,51 +285,22 @@ class TestPhysicsSensorRecentFetch:
         assert "sensor.netatmo_living_room_temp" not in fetched_entities
         assert not (tmp_path / "physics_temp_0_sensor.netatmo_living_room_temp.csv").exists()
 
-    def test_climate_dfs_kwarg_reuses_already_fetched_data_for_room_thermostat(self, monkeypatch):
-        """#89: when the caller (_retrain()/_update_sensors()) already fetched the room's
-        climate_entity this cycle, physics must reuse that DataFrame instead of an
-        independent second HA history fetch of the same entity."""
-        import pandas as pd
-
-        app, _, fetch_recent_climate, _, _ = self._configured_app(monkeypatch)
-        already_fetched = pd.DataFrame(
-            {"timestamp": ["2026-07-16 08:00:00"], "current_temp": [19.5], "setpoint": [21.0]}
-        )
-
-        app._fetch_physics_sensor_histories(recent_only=True, climate_dfs={"climate.living_room": already_fetched})
-
-        fetch_recent_climate.assert_not_called()
-        assert app._physics_climate_dfs["climate.living_room"]["current_temp"].iloc[0] == 19.5
-
-    def test_climate_dfs_kwarg_falls_back_to_independent_fetch_when_entity_not_present(self, monkeypatch):
-        """A room_thermostats[].climate_entity that ISN'T among the caller's already-fetched
-        climate_dfs keys (e.g. genuinely physics-only room in some other install) must still
-        get its own independent fetch — the reuse path is opportunistic, not a hard cutover."""
-        app, _, fetch_recent_climate, _, _ = self._configured_app(monkeypatch)
-
-        app._fetch_physics_sensor_histories(recent_only=True, climate_dfs={"climate.some_other_room": None})
-
-        fetch_recent_climate.assert_called_once()
-
-    def test_climate_dfs_kwarg_omitted_keeps_old_independent_fetch_behavior(self, monkeypatch):
-        """Callers that don't pass climate_dfs (e.g. _recalibrate_physics_cb's on-demand
-        service, or this test) must be unaffected — full backward compatibility."""
-        app, _, fetch_recent_climate, _, _ = self._configured_app(monkeypatch)
+    def test_room_thermostat_climate_history_is_not_fetched(self, monkeypatch):
+        """#130: _physics_climate_dfs was write-only after the physics heating removal, so a
+        room_thermostats[].climate_entity must trigger no climate history fetch in either mode.
+        The fixture's climate_entities is [], so this entity was the only thing fetching it:
+        it must now be silent (no fetch, no exception, no warning)."""
+        app, _, fetch_recent_climate, _, fetch_climate = self._configured_app(monkeypatch)
+        app.logger.reset_mock()
 
         app._fetch_physics_sensor_histories(recent_only=True)
+        app._fetch_physics_sensor_histories()
 
-        fetch_recent_climate.assert_called_once()
-
-    def test_climate_dfs_kwarg_reuse_failure_does_not_abort_the_cycle(self, monkeypatch):
-        """The reuse branch must match the function's stated resilience contract
-        (docstring: 'a failed... fetch never regresses an already-good value') —
-        a malformed climate_dfs entry must not raise and abort the whole call."""
-        app, _, fetch_recent_climate, _, _ = self._configured_app(monkeypatch)
-
-        app._fetch_physics_sensor_histories(recent_only=True, climate_dfs={"climate.living_room": None})  # malformed
-
-        # must not raise; must not have fallen through to the independent fetch either
         fetch_recent_climate.assert_not_called()
+        fetch_climate.assert_not_called()
+        app.logger.warning.assert_not_called()
+        # Never assigned on the instance (real attribute vs MagicMock auto-vivification)
+        assert "_physics_climate_dfs" not in app.__dict__
 
     def test_dhw_df_kwarg_reuses_already_fetched_data_when_entity_matches(self, monkeypatch):
         """#89: when physics.dhw_tank_temp_sensor == the top-level dhw_buffer_sensor (the
@@ -400,18 +368,18 @@ class TestUpdateSensorsCallsPhysicsRecentFetch:
 
 
 class TestUpdateSensorsPassesRecentDataToPhysicsFetch:
-    """#89: _update_sensors() already fetches climate_recent/dhw_recent for the ML
-    pipeline (energy_forecast.py ~1780-1799) before calling
-    _fetch_physics_sensor_histories(recent_only=True) — it must hand that data in too."""
+    """#89: _update_sensors() already fetches dhw_recent for the ML pipeline before calling
+    _fetch_physics_sensor_histories(recent_only=True) — it must hand that data in too.
+    #130: the climate data is no longer handed in (physics has no climate consumer)."""
 
-    def test_update_sensors_passes_climate_recent_and_dhw_recent(self):
+    def test_update_sensors_passes_dhw_recent_only(self):
         import inspect
 
         from energy_forecast.energy_forecast import EnergyForecast
 
         source = inspect.getsource(EnergyForecast._update_sensors)
-        assert "climate_dfs=climate_recent" in source
         assert "dhw_df=dhw_recent" in source
+        assert "climate_dfs=climate_recent" not in source
 
 
 class TestRetrainCallsPhysicsFetch:
@@ -477,10 +445,10 @@ class TestRetrainCallsPhysicsFetch:
         assert app._physics_dhw_tank_df is None
         assert app._physics_heating_buffer_df is None
 
-    def test_retrain_passes_its_climate_dfs_and_dhw_df_to_physics_fetch(self, monkeypatch):
-        """#89: _retrain() already fetches climate_dfs/dhw_df for the ML pipeline
-        (energy_forecast.py ~1607-1627) — it must hand that data to
-        _fetch_physics_sensor_histories() rather than let physics re-fetch it."""
+    def test_retrain_passes_dhw_df_to_physics_fetch(self, monkeypatch):
+        """#89: _retrain() already fetches dhw_df for the ML pipeline — it must hand that data to
+        _fetch_physics_sensor_histories() rather than let physics re-fetch it. #130: climate_dfs
+        is no longer handed in (physics has no climate consumer)."""
         from energy_forecast.energy_forecast import EnergyForecast
 
         self._patch_retrain_deps(monkeypatch)
@@ -496,7 +464,7 @@ class TestRetrainCallsPhysicsFetch:
         app._retrain()
 
         call_kwargs = app._fetch_physics_sensor_histories.call_args.kwargs
-        assert "climate_dfs" in call_kwargs
+        assert "climate_dfs" not in call_kwargs
         assert "dhw_df" in call_kwargs
 
 
@@ -520,7 +488,6 @@ class TestRecalibratePhysicsService:
         app.initialize()
         app._recalibrate_physics_cb = EnergyForecast._recalibrate_physics_cb.__get__(app, type(app))
         app._fetch_physics_sensor_histories = MagicMock()
-        app._physics_climate_dfs = {}
         app._physics_dhw_tank_df = None
         # minimal energy/weather fetch stand-ins
         app._cached_energy_df = pd.DataFrame(
@@ -558,7 +525,6 @@ class TestRecalibratePhysicsService:
         app.initialize()
         app._recalibrate_physics_cb = EnergyForecast._recalibrate_physics_cb.__get__(app, type(app))
         app._fetch_physics_sensor_histories = MagicMock()
-        app._physics_climate_dfs = {}
         app._physics_dhw_tank_df = None
         app._cached_energy_df = pd.DataFrame(
             {"timestamp": pd.date_range("2026-01-01", periods=10, freq="1h"), "gross_kwh": [1.0] * 10}
@@ -964,7 +930,6 @@ class TestServingOverrideCorrection:
         stub._physics_model = physics_model
         stub._physics_config = physics_model._config
         stub._room_thermostats = []
-        stub._physics_climate_dfs = {}
         stub._physics_dhw_tank_df = None
         # Real predict() always returns 48 h from now, even when forecast_df carries a past tail.
         predicted_ts = forecast_timestamps if prediction_timestamps is None else prediction_timestamps
@@ -1154,19 +1119,27 @@ class TestServingOverrideCorrection:
         """A past hour whose override leaks into `future` when simulated over the whole tail.
 
         Searched, not fixed: whether a given offset leaks depends on the hour-of-day draw
-        profile, and the harness runs on the real clock.
+        profile, and the harness runs on the real clock. Searched on the UNTRIMMED shared
+        delta: since #122 the serving entry point keeps only the override-hour leg and
+        cannot leak by itself, but the app-level cut to the first predicted hour still
+        guards the tank seeding and must stay covered.
         """
         t_ambient = pm._t_indoor_for_window(None, tail, pd.Series(5.0, index=tail))
         initial_t_tank = pm._initial_t_tank_for_window(None, tail)
-        try:
-            for hours_back in range(1, 72):
-                candidate = now - pd.Timedelta(hours=hours_back)
-                pm._schedule["committed_override"] = {"legionella": [candidate.strftime("%Y-%m-%d"), candidate.hour]}
-                delta = pm.compute_serving_override_delta(tail, t_ambient, initial_t_tank)
-                if delta.reindex(future).abs().max() > 0.01:
-                    return candidate
-        finally:
-            pm._schedule["committed_override"] = None
+        baseline_kwh, baseline_t_tank, _ = pm._dhw_kwh_series(tail, t_ambient, initial_t_tank, override_lookup=None)
+        for hours_back in range(1, 72):
+            candidate = now - pd.Timedelta(hours=hours_back)
+            committed = {"legionella": [candidate.strftime("%Y-%m-%d"), candidate.hour]}
+            delta = pm._compute_override_delta_series(
+                tail,
+                t_ambient,
+                initial_t_tank,
+                lambda ts, c=committed: pm._dhw_override_for_hour(ts, c),
+                baseline_kwh,
+                baseline_t_tank,
+            )
+            if delta.reindex(future).abs().max() > 0.01:
+                return candidate
         pytest.fail("no past override leaks into the future window: the test no longer exercises the bug")
 
     def _spy_on_serving_delta(self, pm, monkeypatch):

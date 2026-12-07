@@ -139,6 +139,20 @@ def fetch_historical_weather(
     )
 
 
+def forecast_covers(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> bool:
+    """True iff *df* has forecast rows from *start* on that reach *end* (naive local timestamps).
+
+    An empty frame (both providers failed), a frame without a ``timestamp`` column, or Open-Meteo's
+    past tail alone does not cover.
+    """
+    import pandas as pd
+
+    if "timestamp" not in df.columns or df.empty:
+        return False
+    ts = pd.to_datetime(df["timestamp"])
+    return bool((ts >= start).any()) and ts.max() >= end
+
+
 def _tag_source(df: pd.DataFrame, source: str) -> pd.DataFrame:
     """Record which provider produced the frame (metadata only; data untouched)."""
     df.attrs["weather_source"] = source

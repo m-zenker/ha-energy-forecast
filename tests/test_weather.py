@@ -861,3 +861,29 @@ class TestSRGTokenInvalidation:
 
         # Token must be preserved so next call reuses it without re-auth
         assert weather._srg_token == "valid_token"
+
+
+# ── forecast_covers (weather-outage handling, plan 2026-12-03-empty-weather-hold) ──
+
+
+def _wx_frame(first: str, periods: int) -> pd.DataFrame:
+    ts = pd.date_range(first, periods=periods, freq="1h")
+    return pd.DataFrame({"timestamp": ts, "temp_c": 1.0, "precipitation_mm": 0.0})
+
+
+class TestForecastCovers:
+    START = pd.Timestamp("2026-12-02 22:00")
+    END = pd.Timestamp("2026-12-03 23:00")
+
+    def test_covers_false_for_empty_and_missing_column(self):
+        assert not weather.forecast_covers(pd.DataFrame(columns=["timestamp"]), self.START, self.END)
+        assert not weather.forecast_covers(pd.DataFrame(), self.START, self.END)
+
+    def test_covers_false_for_past_tail_only(self):
+        assert not weather.forecast_covers(_wx_frame("2026-11-29 22:00", 72), self.START, self.END)
+
+    def test_covers_false_for_current_hour_only(self):
+        assert not weather.forecast_covers(_wx_frame("2026-12-02 22:00", 1), self.START, self.END)
+
+    def test_covers_true_through_end_of_tomorrow(self):
+        assert weather.forecast_covers(_wx_frame("2026-11-29 22:00", 170), self.START, self.END)
