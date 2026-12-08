@@ -132,8 +132,8 @@ CHANGELOG `[Unreleased]` → Added.
 - Publish: native and MQTT paths set an ISO timestamp state, the attributes, no unit; MQTT discovery name
   `Hourly`.
 - Existing tests that compare full `set_state` output across two runs,
-  `tests/test_energy_forecast_capture.py::test_published_output_identical_with_flag_on` (~L266) and its bands
-  variant (~L440-460), must freeze `now` (or drop the hourly sensor's state) so the wall-clock state doesn't
+  `tests/test_energy_forecast_capture.py::test_published_output_identical_with_flag_on` (~L266) and
+  `test_published_output_identical_with_real_intervals` (~L430), must freeze `now` (or drop the hourly sensor's state) so the wall-clock state doesn't
   break them.
 
 ## 5. Part B — em: shape blocks with the hourly forecast
@@ -152,7 +152,7 @@ CHANGELOG `[Unreleased]` → Added.
   the join is by absolute hour, so stale records only miss hours or land on elapsed ones.
 - For each block from `_read_block_dict(day, slot)`, compute `shares` (§5.2) from the records for its three
   wall-clock hours and store `"shares": [s0, s1, s2]` on the block. Omit the key when the block has no matching
-  record, so the payload is byte-identical to today's without hef data.
+  record, so without hef data the `blocks` list is byte-identical to today's.
 - Visibility: each `*_3h_blocks` sensor gets `load_shape: hourly | even` (`hourly` when any block carries
   `shares`). Log the fallback at DEBUG only.
 
@@ -169,8 +169,8 @@ total   = sum(filled)
 shares  = [f / total for f in filled] if total > 0 else [1/3, 1/3, 1/3]
 ```
 
-For today's current block, `kwh` = elapsed actuals + future predictions, so the missing (elapsed) slots get
-exactly the elapsed actuals and future hours keep their predicted values.
+For today's current block, `kwh` = elapsed actuals + future predictions, so the missing (elapsed) slots share
+the elapsed actuals and future hours keep their predicted values.
 
 ### 5.3 Resample (`util.price_timing_resample_load_to_hourly`)
 
@@ -179,7 +179,7 @@ exactly the elapsed actuals and future hours keep their predicted values.
 - P50 call sites pass `load_forecast` unchanged so `shares` flows through. This includes
   `price_timing_allocator.py` ~L804 (`compute_daily_plan`) and ~L980 (`_pt_build_refresh_candidate`), which today
   rebuild `{"start","kwh"}` and would drop the key, and `adaptive_default_mode.py` ~L940/L1142.
-- P90 (and any P10) call sites (~L807, ~L983) build
+- P90 call sites (~L807, ~L983; there are no P10 resample sites) build
   `{"start": b["start"], "kwh": max(b.get("kwh90", b["kwh"]), b["kwh"]), "shares": band_shares(b)}` with
   `band_shares = 0.5 * shares + 0.5 * (1/3)` per hour (even split when `shares` is absent). The blend keeps the
   real daily ramp but stays cautious about peak timing: hef's intra-block timing of heat-pump/DHW cycles has
@@ -191,12 +191,14 @@ exactly the elapsed actuals and future hours keep their predicted values.
 ### 5.4 Acceptance backtest (gates G2)
 
 One-off script in em's or hef's `backtest/` (builder's choice), run once on the em branch before merge:
-- Forecast: hef's published hourly vector at day-ahead lead (≤ 25 h) from the `predict/` captures (keep-first
-  `pred_history` is ~47 h lead, so use it only if captures are too short).
-- Actuals: appliance-free, EV-free hourly actuals (`_actuals_history`, target basis).
+- Forecast: `published_predictions` from the `predict/` captures (the same frame the sensor publishes). Use one
+  capture per target hour at a fixed day-ahead lead (e.g. the run nearest 24 h before), selected as
+  `backtest/interval_shadow.py` does, so each hour counts once.
+- Actuals: the `actuals` key of the pulled `pred_history` JSON (target basis: appliance- and EV-free).
 - Per complete 3 h block, take the **actual** block total and compare hourly MAE of
-  `actual_total × shape_shares` vs `actual_total / 3`, plus the 50/50 blend. This isolates the shape.
-- Pass: shaped beats even on pooled hourly MAE over ≥ 14 days. Fail → ship hef only; em stays on the even split.
+  `actual_total × shape_shares` vs `actual_total / 3`. This isolates the shape. Also report the 50/50 blend
+  (information only, checks the P90 decision).
+- Pass: shaped MAE at least 3 % below even, pooled over ≥ 14 days. Fail → ship hef only; em stays on the even split.
   Record the result in the em plan.
 
 ### 5.5 Tests (em)
@@ -229,6 +231,8 @@ No or malformed hef sensor → no `shares` → even split, as today. Older em ig
 - Around midnight em may shape day D's blocks with day D+1 records for one cycle (shape only; totals correct).
 - P90 in today's current block is skewed by elapsed actuals in its shares (elapsed hours are never planned).
 - Spring-forward day: the phantom 02:00 kWh is dropped by em's resampler, as today.
+- In a strongly peaked block an hour's blended P90 can be below its P50 (only visible in the `load_p90_kwh`
+  diagnostic; the planner's `Σ max(0, pv_p10 − load_p90)` is unaffected in any way that matters).
 - MQTT installs without `block_pct_prefix` stay on the even split (their block P10/P90 reads already fall back
   the same way); `load_shape: even` makes it visible.
 - Native-mode em does not read hef's native block-percentile sensors (pre-existing, out of scope).
