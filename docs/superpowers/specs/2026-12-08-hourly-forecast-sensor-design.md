@@ -96,7 +96,7 @@ forecast:             # chronological; normally 48 records
   `unit_of_measurement: kWh`) or `safe_set` (it coerces to float).
 - MQTT mode: discovery in `_mqtt_publish_all_discovery` with `device_class="timestamp"`, `state_class=None`,
   a `json_attributes_topic`, and **no unit key**: `_build_sensor_discovery_payload` must omit
-  `unit_of_measurement` when `unit is None`. State via `_mqtt_set_sensor_raw`, attributes via
+  `unit_of_measurement` when `unit is None` (leave `""`, used by Setup Status, unchanged). State via `_mqtt_set_sensor_raw`, attributes via
   `_mqtt_publish_sensor_attributes`.
 - No forecast published (untrained, setup error) → same unavailable behaviour as `next_1h`.
 - Same cadence as the other forecast sensors. No new timers, model calls or HA reads.
@@ -177,7 +177,7 @@ the elapsed actuals and future hours keep their predicted values.
 - Signature unchanged. Hour `offset` of a block gets `block["kwh"] * shares[offset]`, with
   `shares = block.get("shares") or (1/3, 1/3, 1/3)`.
 - P50 call sites pass `load_forecast` unchanged so `shares` flows through. This includes
-  `price_timing_allocator.py` ~L804 (`compute_daily_plan`) and ~L980 (`_pt_build_refresh_candidate`), which today
+  `price_timing_allocator.py` ~L804 (`_pt_compute_daily_plan_armed`, called by `compute_daily_plan`) and ~L980 (`_pt_build_refresh_candidate`), which today
   rebuild `{"start","kwh"}` and would drop the key, and `adaptive_default_mode.py` ~L940/L1142.
 - P90 call sites (~L807, ~L983; there are no P10 resample sites) build
   `{"start": b["start"], "kwh": max(b.get("kwh90", b["kwh"]), b["kwh"]), "shares": band_shares(b)}` with
@@ -192,8 +192,8 @@ the elapsed actuals and future hours keep their predicted values.
 
 One-off script in em's or hef's `backtest/` (builder's choice), run once on the em branch before merge:
 - Forecast: `published_predictions` from the `predict/` captures (the same frame the sensor publishes). Use one
-  capture per target hour at a fixed day-ahead lead (e.g. the run nearest 24 h before), selected as
-  `backtest/interval_shadow.py` does, so each hour counts once.
+  capture per target hour at a fixed day-ahead lead (the run nearest 24 h before), so each hour counts once.
+  `backtest/interval_shadow.py` shows how to load captures and actuals (its run selection differs).
 - Actuals: the `actuals` key of the pulled `pred_history` JSON (target basis: appliance- and EV-free).
 - Per complete 3 h block, take the **actual** block total and compare hourly MAE of
   `actual_total × shape_shares` vs `actual_total / 3`. This isolates the shape. Also report the 50/50 blend
