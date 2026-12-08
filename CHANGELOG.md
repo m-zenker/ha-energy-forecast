@@ -8,6 +8,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `apps/energy_forecast/energy_forecast.py` — New sensor `sensor.energy_forecast_hourly` (MQTT mode: `sensor.ha_energy_forecast_hourly`) with the model's hourly forecast for the next 48 hours, for energy-management systems and hourly tariff planning. Its state is the time the forecast was made (`device_class: timestamp`, no unit); the `forecast` attribute holds one `{start, kwh}` record per hour, with `start` carrying its UTC offset. On the spring-forward day the non-existent 02:00 has no record; on the fall-back day the single 02:00 value is the first 02:00. The values come from the existing forecast, so no extra model work runs, and existing sensors are unchanged. In MQTT mode, discovery payloads now leave out `unit_of_measurement` for sensors without a unit. The README has a new "Hourly forecast" section, including how to exclude the sensor from the recorder.
+
 ### Changed
 
 - `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
