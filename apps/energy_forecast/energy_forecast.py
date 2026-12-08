@@ -2790,6 +2790,7 @@ class EnergyForecast(hass.Hass):
             "sensor.energy_forecast_next_3h",
             "sensor.energy_forecast_today",
             "sensor.energy_forecast_tomorrow",
+            "sensor.energy_forecast_hourly",
             "sensor.energy_forecast_ev_today",
             "sensor.energy_forecast_ev_yesterday",
             "sensor.energy_forecast_model_mae",

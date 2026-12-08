@@ -1943,6 +1943,13 @@ class TestPublishHourly:
             "homeassistant/energy_forecast/sensor/energy_forecast_hourly/attributes"
         )
 
+    def test_cleanup_legacy_removes_hourly(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf()
+        EnergyForecast._cleanup_legacy_states(fake)
+        assert "sensor.energy_forecast_hourly" in fake._removed_entities
+
     def test_unavailable_marks_hourly(self):
         from energy_forecast.energy_forecast import EnergyForecast
 
