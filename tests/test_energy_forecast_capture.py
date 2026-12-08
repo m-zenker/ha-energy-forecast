@@ -263,6 +263,11 @@ def test_predict_capture_off_by_default(tmp_path, monkeypatch):
     assert not ef_mod.CAPTURE_DIR.exists()
 
 
+def _blank_hourly_state(calls):
+    """The hourly sensor's state is the wall-clock generation time; compare everything else."""
+    return [{**c, "state": None} if c["entity_id"] == "sensor.energy_forecast_hourly" else c for c in calls]
+
+
 def test_published_output_identical_with_flag_on(tmp_path, monkeypatch):
     import json
 
@@ -280,7 +285,8 @@ def test_published_output_identical_with_flag_on(tmp_path, monkeypatch):
     on = _once(True, "on")
     assert len(capture.list_captures(ef_mod.CAPTURE_DIR, "predict")) == 1
     assert off[0], "expected published set_state calls"
-    assert on[0] == off[0]
+    assert "sensor.energy_forecast_hourly" in {c["entity_id"] for c in on[0]}
+    assert _blank_hourly_state(on[0]) == _blank_hourly_state(off[0])
     assert on[1] == off[1]
     assert on[2] == off[2]
 
@@ -455,7 +461,8 @@ def test_published_output_identical_with_real_intervals(tmp_path, monkeypatch):
     off = _once(False, "off")
     on = _once(True, "on")
     assert off[0], "expected published set_state calls"
-    assert on[0] == off[0]
+    assert "sensor.energy_forecast_hourly" in {c["entity_id"] for c in on[0]}
+    assert _blank_hourly_state(on[0]) == _blank_hourly_state(off[0])
     assert on[1] == off[1]
     assert on[1]["bands"], "bands must be stored regardless of the capture flag"
 

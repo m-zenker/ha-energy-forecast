@@ -876,7 +876,7 @@ class EnergyForecast(hass.Hass):
         self,
         unique_id: str,
         friendly_name: str,
-        unit: str,
+        unit: str | None,
         icon: str,
         device_class: str | None,
         state_class: str | None,
@@ -897,6 +897,8 @@ class EnergyForecast(hass.Hass):
                 "sw_version": __version__,
             },
         }
+        if unit is None:  # timestamp sensors carry no unit ("" is kept: Setup Status relies on it)
+            del payload["unit_of_measurement"]
         if device_class is not None:
             payload["device_class"] = device_class
         if state_class is not None:
@@ -967,7 +969,7 @@ class EnergyForecast(hass.Hass):
         self,
         unique_id: str,
         friendly_name: str,
-        unit: str,
+        unit: str | None,
         icon: str,
         device_class: str | None,
         state_class: str | None,
@@ -1104,6 +1106,17 @@ class EnergyForecast(hass.Hass):
                 "measurement",
                 json_attributes_topic=attrs_topic,
             )
+        # Hourly forecast: timestamp state, records in attributes. Name must stay "Hourly" so HA derives
+        # sensor.ha_energy_forecast_hourly, which ha-energy-manager reads via its block_pct_prefix.
+        self._mqtt_publish_discovery(
+            "energy_forecast_hourly",
+            "Hourly",
+            None,
+            "mdi:chart-timeline-variant",
+            "timestamp",
+            None,
+            json_attributes_topic=f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/energy_forecast_hourly/attributes",
+        )
         # 3h blocks — today and tomorrow, 8 slots each (P50 only; P10/P90 registered lazily on first interval publish)
         for day in ("today", "tomorrow"):
             for h in range(0, 24, 3):
@@ -2859,6 +2872,12 @@ class EnergyForecast(hass.Hass):
                 },
                 replace=True,
             )
+        self.set_state(
+            "sensor.energy_forecast_hourly",
+            state="unavailable",
+            attributes=_HOURLY_SENSOR_ATTRS,
+            replace=True,
+        )
         for day in ("today", "yesterday"):
             self.set_state(
                 f"sensor.energy_forecast_ev_{day}",
@@ -2952,6 +2971,27 @@ class EnergyForecast(hass.Hass):
                 self._mqtt_publish_sensor_attributes(
                     "energy_forecast_today",
                     attrs,
+                )
+
+        # ── Hourly forecast (timestamp state, records in attributes; no unit) ─
+        hourly_records = data.get("hourly_records")
+        generated_at = data.get("forecast_generated_at")
+        if hourly_records is not None and generated_at:
+            hourly_attrs = {
+                "attribution": ATTRIBUTION,
+                "model_engine": base_attrs["model_engine"],
+                "last_trained": base_attrs["last_trained"],
+                "forecast": hourly_records,
+            }
+            if self._mqtt_discovery:
+                self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
+                self._mqtt_publish_sensor_attributes("energy_forecast_hourly", hourly_attrs)
+            else:
+                self.set_state(
+                    "sensor.energy_forecast_hourly",
+                    state=generated_at,
+                    attributes={**_HOURLY_SENSOR_ATTRS, **hourly_attrs},
+                    replace=True,
                 )
 
         # ── Prediction intervals (only published when quantile models trained) ─
@@ -3898,6 +3938,14 @@ def _actual_sum_fn(full_actuals: Any) -> Any:
     fa_times = full_actuals["timestamp"].values.astype("datetime64[ns]")
     fa_vals = full_actuals["gross_kwh"].values.astype(float)
     return lambda s, e: float(np.sum(fa_vals[(fa_times >= s) & (fa_times < e)]))
+
+
+_HOURLY_SENSOR_ATTRS: dict[str, str] = {
+    "friendly_name": "Energy Forecast Hourly",
+    "unique_id": "energy_forecast_hourly",
+    "icon": "mdi:chart-timeline-variant",
+    "device_class": "timestamp",
+}
 
 
 def _hourly_records(p_times: Any, p_vals: Any, timezone: str) -> list[dict[str, Any]]:

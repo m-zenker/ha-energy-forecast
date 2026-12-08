@@ -1850,6 +1850,109 @@ class TestMqttConditionalIntervals:
         assert len(low_high_topics) == 6, f"Expected 6 interval config topics, got {low_high_topics}"
 
 
+def _hourly_publish_data(with_hourly: bool = True) -> dict:
+    data = {
+        "next_1h": 0.5,
+        "next_3h": 1.0,
+        "today": 5.0,
+        "tomorrow": 6.0,
+        "blocks_today": {f"{h:02d}_{h + 3:02d}": 1.0 for h in range(0, 24, 3)},
+        "blocks_tomorrow": {f"{h:02d}_{h + 3:02d}": 1.0 for h in range(0, 24, 3)},
+        "ev_today": 0.0,
+        "ev_yesterday": 0.0,
+    }
+    if with_hourly:
+        ts, v = _arrays("2026-12-08 14:00", 3)
+        data["hourly_records"] = _hourly_records(ts, v, "Europe/Zurich")
+        data["forecast_generated_at"] = "2026-12-08T14:01:00+01:00"
+    return data
+
+
+class TestPublishHourly:
+    """sensor.energy_forecast_hourly: timestamp state, forecast records, no unit."""
+
+    def test_native_sets_timestamp_state_and_forecast(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        data = _hourly_publish_data()
+        EnergyForecast._publish(fake, data)
+        st = fake._states["sensor.energy_forecast_hourly"]
+        attrs = st["attributes"]
+        assert st["state"] == "2026-12-08T14:01:00+01:00"
+        assert attrs["device_class"] == "timestamp"
+        assert "unit_of_measurement" not in attrs
+        assert attrs["forecast"] == data["hourly_records"]
+        assert attrs["unique_id"] == "energy_forecast_hourly"
+        assert {"attribution", "model_engine", "last_trained"} <= set(attrs)
+
+    def test_publish_without_hourly_keys_skips_sensor(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        EnergyForecast._publish(fake, _hourly_publish_data(with_hourly=False))
+        assert "sensor.energy_forecast_hourly" not in fake._states
+
+    def test_mqtt_publishes_raw_state_and_attributes(self):
+        import json
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=True)
+        data = _hourly_publish_data()
+        EnergyForecast._publish(fake, data)
+        by_topic = {p["topic"]: p["payload"] for p in fake._publishes}
+        base = "homeassistant/energy_forecast/sensor/energy_forecast_hourly"
+        assert by_topic[f"{base}/state"] == "2026-12-08T14:01:00+01:00"
+        assert json.loads(by_topic[f"{base}/attributes"])["forecast"] == data["hourly_records"]
+
+    def test_discovery_hourly_payload(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf()
+        payload = EnergyForecast._build_sensor_discovery_payload(
+            fake,
+            "energy_forecast_hourly",
+            "Hourly",
+            None,
+            "mdi:chart-timeline-variant",
+            "timestamp",
+            None,
+            json_attributes_topic="t",
+        )
+        assert "unit_of_measurement" not in payload
+        assert payload["name"] == "Hourly"
+        assert payload["device_class"] == "timestamp"
+        assert "state_class" not in payload
+
+    def test_discovery_empty_unit_unchanged(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf()
+        payload = EnergyForecast._build_sensor_discovery_payload(fake, "x", "X", "", "mdi:x", None, None)
+        assert payload["unit_of_measurement"] == ""
+
+    def test_all_discovery_registers_hourly(self):
+        fake = _FakeMqttSelf()
+        fake._mqtt_publish_all_discovery()
+        payload = TestMqttDiscoveryEnergyStateClassMismatch._payload_for(fake, "energy_forecast_hourly")
+        assert payload["name"] == "Hourly"
+        assert "unit_of_measurement" not in payload
+        assert payload["device_class"] == "timestamp"
+        assert payload["json_attributes_topic"] == (
+            "homeassistant/energy_forecast/sensor/energy_forecast_hourly/attributes"
+        )
+
+    def test_unavailable_marks_hourly(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        EnergyForecast._publish_unavailable(fake)
+        st = fake._states["sensor.energy_forecast_hourly"]
+        assert st["state"] == "unavailable"
+        assert "unit_of_measurement" not in st["attributes"]
+
+
 class TestPublishUnavailable:
     """_publish_unavailable() must mark next_1h (and other totals) as 'unavailable'."""
 
