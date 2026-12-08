@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from energy_forecast.energy_forecast import (
     _ev_mae_excluded_hours,
     _ev_sensor_kwh_by_hour,
     _fit_band_calibration,
+    _hourly_records,
     _log_band_status,
     _subtract_sub_sensors,
     _tomorrow_local_date,
@@ -460,6 +462,49 @@ def _pred_df(start: pd.Timestamp, n: int = 48, kwh: float = 1.0) -> pd.DataFrame
     return pd.DataFrame({"timestamp": ts, "predicted_kwh": np.full(n, kwh)})
 
 
+def _arrays(start: str, n: int, vals=None):
+    ts = pd.date_range(start, periods=n, freq="1h").values.astype("datetime64[ns]")
+    v = np.arange(n, dtype=float) / 10 if vals is None else np.asarray(vals, dtype=float)
+    return ts, v
+
+
+class TestHourlyRecords:
+    """_hourly_records turns naive local prediction hours into offset-bearing records."""
+
+    def test_normal_day_48_records_with_offsets(self):
+        ts, v = _arrays("2026-12-08 14:00", 48)
+        recs = _hourly_records(ts, v, "Europe/Zurich")
+        assert len(recs) == 48
+        assert recs[0] == {"start": "2026-12-08T14:00:00+01:00", "kwh": 0.0}
+        assert recs[1] == {"start": "2026-12-08T15:00:00+01:00", "kwh": 0.1}
+        assert set(recs[0]) == {"start", "kwh"}
+
+    def test_rounding_and_nan_inf(self):
+        ts, _ = _arrays("2026-12-08 14:00", 3)
+        recs = _hourly_records(ts, np.array([0.12345, np.nan, np.inf]), "Europe/Zurich")
+        assert [r["kwh"] for r in recs] == [0.123, 0.0, 0.0]
+
+    def test_spring_forward_drops_nonexistent_hour(self):
+        ts, v = _arrays("2026-03-29 00:00", 48)
+        recs = _hourly_records(ts, v, "Europe/Zurich")
+        starts = [r["start"] for r in recs]
+        assert len(recs) == 47
+        assert not any(s.startswith("2026-03-29T02:00") for s in starts)
+        assert "2026-03-29T01:00:00+01:00" in starts and "2026-03-29T03:00:00+02:00" in starts
+
+    def test_fall_back_single_first_occurrence(self):
+        ts, v = _arrays("2026-10-25 00:00", 48)
+        recs = _hourly_records(ts, v, "Europe/Zurich")
+        twos = [r["start"] for r in recs if r["start"].startswith("2026-10-25T02:00")]
+        assert len(recs) == 48
+        assert twos == ["2026-10-25T02:00:00+02:00"]
+
+    def test_every_start_has_offset(self):
+        for start in ("2026-03-29 00:00", "2026-10-25 00:00", "2026-12-08 14:00"):
+            ts, v = _arrays(start, 48)
+            assert all(re.search(r"[+-]\d{2}:\d{2}$", r["start"]) for r in _hourly_records(ts, v, "Europe/Zurich"))
+
+
 class TestAggregate:
     """_aggregate wires predictions + actuals into the sensor value dict."""
 
@@ -477,6 +522,32 @@ class TestAggregate:
                 band_cal=band_cal,
                 band_status=band_status,
             )
+
+    def test_hourly_records_sum_to_tomorrow_blocks(self):
+        now = pd.Timestamp("2026-12-08 14:00")
+        preds = pd.DataFrame(
+            {"timestamp": pd.date_range(now, periods=48, freq="1h"), "predicted_kwh": np.arange(48) / 10}
+        )
+        result = self._run(now.normalize(), now, preds)
+        for slot, block_kwh in result["blocks_tomorrow"].items():
+            h0, h1 = int(slot[:2]), int(slot[3:])
+            in_slot = [
+                r["kwh"]
+                for r in result["hourly_records"]
+                if r["start"].startswith("2026-12-09T") and h0 <= int(r["start"][11:13]) < h1
+            ]
+            assert len(in_slot) == 3, slot
+            assert abs(sum(in_slot) - block_kwh) < 3e-3, slot
+
+    def test_forecast_generated_at_has_offset_with_naive_now(self):
+        now = pd.Timestamp("2026-12-08 14:23:45")
+        result = self._run(now.normalize(), now, _pred_df(now.floor("1h")))
+        assert result["forecast_generated_at"] == "2026-12-08T14:23:45+01:00"
+
+    def test_forecast_generated_at_in_fall_back_hour(self):
+        now = pd.Timestamp("2026-10-25 02:30:12.5").tz_localize("Europe/Zurich", ambiguous=True)
+        result = self._run(None, now, _pred_df(pd.Timestamp("2026-10-25 02:00")))
+        assert result["forecast_generated_at"] == "2026-10-25T02:30:12+02:00"
 
     def test_next_1h_sums_only_one_future_hour(self):
         """next_1h must equal exactly 1 × per-hour prediction."""

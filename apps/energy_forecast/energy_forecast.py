@@ -3261,7 +3261,12 @@ class EnergyForecast(hass.Hass):
         import numpy as np
         import pandas as pd
 
-        now_dt = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
+        now_aware = pd.Timestamp.now(tz=self._timezone)
+        if now_aware.tzinfo is None:  # tests patch Timestamp.now with naive values
+            now_aware = now_aware.tz_localize(self._timezone)
+        else:
+            now_aware = now_aware.tz_convert(self._timezone)
+        now_dt = now_aware.tz_localize(None)
         now_np = np.datetime64(now_dt.floor("h"))
         today_np = np.datetime64(now_dt.normalize())
         tomorrow_np = today_np + np.timedelta64(1, "D")
@@ -3312,6 +3317,9 @@ class EnergyForecast(hass.Hass):
             "live_temp": live_temp,
             "ev_today": 0.0,
             "ev_yesterday": 0.0,
+            "hourly_records": _hourly_records(p_times, p_vals, self._timezone),
+            # replace(), not floor("s"): floor re-localizes and raises in the DST fall-back hour
+            "forecast_generated_at": now_aware.replace(microsecond=0).isoformat(),
         }
 
         # ── Prediction intervals ─────────────────────────────────────────────
@@ -3890,6 +3898,25 @@ def _actual_sum_fn(full_actuals: Any) -> Any:
     fa_times = full_actuals["timestamp"].values.astype("datetime64[ns]")
     fa_vals = full_actuals["gross_kwh"].values.astype(float)
     return lambda s, e: float(np.sum(fa_vals[(fa_times >= s) & (fa_times < e)]))
+
+
+def _hourly_records(p_times: Any, p_vals: Any, timezone: str) -> list[dict[str, Any]]:
+    """Turn naive local prediction hours into ``{"start", "kwh"}`` records with UTC offsets.
+
+    The spring-forward hour does not exist and is dropped; the single naive fall-back
+    02:00 maps to its first (DST) occurrence. Consumers must join by ``start``.
+    """
+    import numpy as np
+    import pandas as pd
+
+    starts = pd.DatetimeIndex(p_times).tz_localize(timezone, nonexistent="NaT", ambiguous=True)
+    records: list[dict[str, Any]] = []
+    for start, value in zip(starts, np.asarray(p_vals, dtype=float), strict=True):
+        if pd.isna(start):
+            continue
+        kwh = round(float(value), 3) if math.isfinite(value) else 0.0
+        records.append({"start": start.isoformat(), "kwh": kwh})
+    return records
 
 
 def _blend_today_totals(
