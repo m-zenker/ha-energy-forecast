@@ -876,7 +876,7 @@ class EnergyForecast(hass.Hass):
         self,
         unique_id: str,
         friendly_name: str,
-        unit: str,
+        unit: str | None,
         icon: str,
         device_class: str | None,
         state_class: str | None,
@@ -897,6 +897,8 @@ class EnergyForecast(hass.Hass):
                 "sw_version": __version__,
             },
         }
+        if unit is None:  # timestamp sensors carry no unit ("" is kept: Setup Status relies on it)
+            del payload["unit_of_measurement"]
         if device_class is not None:
             payload["device_class"] = device_class
         if state_class is not None:
@@ -967,7 +969,7 @@ class EnergyForecast(hass.Hass):
         self,
         unique_id: str,
         friendly_name: str,
-        unit: str,
+        unit: str | None,
         icon: str,
         device_class: str | None,
         state_class: str | None,
@@ -1104,6 +1106,17 @@ class EnergyForecast(hass.Hass):
                 "measurement",
                 json_attributes_topic=attrs_topic,
             )
+        # Hourly forecast: timestamp state, records in attributes. Name must stay "Hourly" so HA derives
+        # sensor.ha_energy_forecast_hourly, which ha-energy-manager reads via its block_pct_prefix.
+        self._mqtt_publish_discovery(
+            "energy_forecast_hourly",
+            "Hourly",
+            None,
+            "mdi:chart-timeline-variant",
+            "timestamp",
+            None,
+            json_attributes_topic=f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/energy_forecast_hourly/attributes",
+        )
         # 3h blocks — today and tomorrow, 8 slots each (P50 only; P10/P90 registered lazily on first interval publish)
         for day in ("today", "tomorrow"):
             for h in range(0, 24, 3):
@@ -2777,6 +2790,7 @@ class EnergyForecast(hass.Hass):
             "sensor.energy_forecast_next_3h",
             "sensor.energy_forecast_today",
             "sensor.energy_forecast_tomorrow",
+            "sensor.energy_forecast_hourly",
             "sensor.energy_forecast_ev_today",
             "sensor.energy_forecast_ev_yesterday",
             "sensor.energy_forecast_model_mae",
@@ -2859,6 +2873,12 @@ class EnergyForecast(hass.Hass):
                 },
                 replace=True,
             )
+        self.set_state(
+            "sensor.energy_forecast_hourly",
+            state="unavailable",
+            attributes=_HOURLY_SENSOR_ATTRS,
+            replace=True,
+        )
         for day in ("today", "yesterday"):
             self.set_state(
                 f"sensor.energy_forecast_ev_{day}",
@@ -2952,6 +2972,27 @@ class EnergyForecast(hass.Hass):
                 self._mqtt_publish_sensor_attributes(
                     "energy_forecast_today",
                     attrs,
+                )
+
+        # ── Hourly forecast (timestamp state, records in attributes; no unit) ─
+        hourly_records = data.get("hourly_records")
+        generated_at = data.get("forecast_generated_at")
+        if hourly_records is not None and generated_at:
+            hourly_attrs = {
+                "attribution": ATTRIBUTION,
+                "model_engine": base_attrs["model_engine"],
+                "last_trained": base_attrs["last_trained"],
+                "forecast": hourly_records,
+            }
+            if self._mqtt_discovery:
+                self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
+                self._mqtt_publish_sensor_attributes("energy_forecast_hourly", hourly_attrs)
+            else:
+                self.set_state(
+                    "sensor.energy_forecast_hourly",
+                    state=generated_at,
+                    attributes={**_HOURLY_SENSOR_ATTRS, **hourly_attrs},
+                    replace=True,
                 )
 
         # ── Prediction intervals (only published when quantile models trained) ─
@@ -3261,7 +3302,12 @@ class EnergyForecast(hass.Hass):
         import numpy as np
         import pandas as pd
 
-        now_dt = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
+        now_aware = pd.Timestamp.now(tz=self._timezone)
+        if now_aware.tzinfo is None:  # tests patch Timestamp.now with naive values
+            now_aware = now_aware.tz_localize(self._timezone)
+        else:
+            now_aware = now_aware.tz_convert(self._timezone)
+        now_dt = now_aware.tz_localize(None)
         now_np = np.datetime64(now_dt.floor("h"))
         today_np = np.datetime64(now_dt.normalize())
         tomorrow_np = today_np + np.timedelta64(1, "D")
@@ -3312,6 +3358,9 @@ class EnergyForecast(hass.Hass):
             "live_temp": live_temp,
             "ev_today": 0.0,
             "ev_yesterday": 0.0,
+            "hourly_records": _hourly_records(p_times, p_vals, self._timezone),
+            # replace(), not floor("s"): floor re-localizes and raises in the DST fall-back hour
+            "forecast_generated_at": now_aware.replace(microsecond=0).isoformat(),
         }
 
         # ── Prediction intervals ─────────────────────────────────────────────
@@ -3890,6 +3939,33 @@ def _actual_sum_fn(full_actuals: Any) -> Any:
     fa_times = full_actuals["timestamp"].values.astype("datetime64[ns]")
     fa_vals = full_actuals["gross_kwh"].values.astype(float)
     return lambda s, e: float(np.sum(fa_vals[(fa_times >= s) & (fa_times < e)]))
+
+
+_HOURLY_SENSOR_ATTRS: dict[str, str] = {
+    "friendly_name": "Energy Forecast Hourly",
+    "unique_id": "energy_forecast_hourly",
+    "icon": "mdi:chart-timeline-variant",
+    "device_class": "timestamp",
+}
+
+
+def _hourly_records(p_times: Any, p_vals: Any, timezone: str) -> list[dict[str, Any]]:
+    """Turn naive local prediction hours into ``{"start", "kwh"}`` records with UTC offsets.
+
+    The spring-forward hour does not exist and is dropped; the single naive fall-back
+    02:00 maps to its first (DST) occurrence. Consumers must join by ``start``.
+    """
+    import numpy as np
+    import pandas as pd
+
+    starts = pd.DatetimeIndex(p_times).tz_localize(timezone, nonexistent="NaT", ambiguous=True)
+    records: list[dict[str, Any]] = []
+    for start, value in zip(starts, np.asarray(p_vals, dtype=float), strict=True):
+        if pd.isna(start):
+            continue
+        kwh = round(float(value), 3) if math.isfinite(value) else 0.0
+        records.append({"start": start.isoformat(), "kwh": kwh})
+    return records
 
 
 def _blend_today_totals(
