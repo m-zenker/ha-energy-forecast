@@ -1,6 +1,6 @@
 # Forecast Accuracy Roadmap
 
-Current: **main v0.12.1** (2026-12-07, release of dev alpha-1..7) · **dev v0.12.2-alpha-1** (2026-12-07, deployed, 1935 tests; interval-calibration status logged at INFO only on change, deploy.py waits for AppDaemon init before the post-restart log scan; awaiting +1 h/dawn check C-2026-12-07-HEF-5) · previous v0.12.1-alpha-7 (2026-12-04, 1926 tests; #133 setpoint_133 replay tooling + R1 verdict, backtest only) · previous v0.12.1-alpha-6 (2026-12-03, 1893 tests; #132 weather-outage cached frame, #123 `KEEP_NAN_LAG_ROWS` off, scripts tracking + hygiene guard) · previous v0.12.1-alpha-5 (2026-12-02; #121 phase 1 band calibration in shadow, #126 cycle-energy backtest, energy-signature scripts) · **main v0.12.0** (2026-11-22).
+Current: **main v0.12.1** (2026-12-07, release of dev alpha-1..7) · **dev v0.12.2-alpha-1** (2026-12-07, deployed, 1935 tests; interval-calibration status logged at INFO only on change, deploy.py waits for AppDaemon init before the post-restart log scan; +1 h/dawn check C-2026-12-07-HEF-5 PASS 2026-12-09) · previous v0.12.1-alpha-7 (2026-12-04, 1926 tests; #133 setpoint_133 replay tooling + R1 verdict, backtest only) · previous v0.12.1-alpha-6 (2026-12-03, 1893 tests; #132 weather-outage cached frame, #123 `KEEP_NAN_LAG_ROWS` off, scripts tracking + hygiene guard) · previous v0.12.1-alpha-5 (2026-12-02; #121 phase 1 band calibration in shadow, #126 cycle-energy backtest, energy-signature scripts) · **main v0.12.0** (2026-11-22).
 
 ---
 
