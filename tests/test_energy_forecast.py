@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from energy_forecast.energy_forecast import (
     _ev_mae_excluded_hours,
     _ev_sensor_kwh_by_hour,
     _fit_band_calibration,
+    _hourly_records,
     _log_band_status,
     _subtract_sub_sensors,
     _tomorrow_local_date,
@@ -460,6 +462,49 @@ def _pred_df(start: pd.Timestamp, n: int = 48, kwh: float = 1.0) -> pd.DataFrame
     return pd.DataFrame({"timestamp": ts, "predicted_kwh": np.full(n, kwh)})
 
 
+def _arrays(start: str, n: int, vals=None):
+    ts = pd.date_range(start, periods=n, freq="1h").values.astype("datetime64[ns]")
+    v = np.arange(n, dtype=float) / 10 if vals is None else np.asarray(vals, dtype=float)
+    return ts, v
+
+
+class TestHourlyRecords:
+    """_hourly_records turns naive local prediction hours into offset-bearing records."""
+
+    def test_normal_day_48_records_with_offsets(self):
+        ts, v = _arrays("2026-12-08 14:00", 48)
+        recs = _hourly_records(ts, v, "Europe/Zurich")
+        assert len(recs) == 48
+        assert recs[0] == {"start": "2026-12-08T14:00:00+01:00", "kwh": 0.0}
+        assert recs[1] == {"start": "2026-12-08T15:00:00+01:00", "kwh": 0.1}
+        assert set(recs[0]) == {"start", "kwh"}
+
+    def test_rounding_and_nan_inf(self):
+        ts, _ = _arrays("2026-12-08 14:00", 3)
+        recs = _hourly_records(ts, np.array([0.12345, np.nan, np.inf]), "Europe/Zurich")
+        assert [r["kwh"] for r in recs] == [0.123, 0.0, 0.0]
+
+    def test_spring_forward_drops_nonexistent_hour(self):
+        ts, v = _arrays("2026-03-29 00:00", 48)
+        recs = _hourly_records(ts, v, "Europe/Zurich")
+        starts = [r["start"] for r in recs]
+        assert len(recs) == 47
+        assert not any(s.startswith("2026-03-29T02:00") for s in starts)
+        assert "2026-03-29T01:00:00+01:00" in starts and "2026-03-29T03:00:00+02:00" in starts
+
+    def test_fall_back_single_first_occurrence(self):
+        ts, v = _arrays("2026-10-25 00:00", 48)
+        recs = _hourly_records(ts, v, "Europe/Zurich")
+        twos = [r["start"] for r in recs if r["start"].startswith("2026-10-25T02:00")]
+        assert len(recs) == 48
+        assert twos == ["2026-10-25T02:00:00+02:00"]
+
+    def test_every_start_has_offset(self):
+        for start in ("2026-03-29 00:00", "2026-10-25 00:00", "2026-12-08 14:00"):
+            ts, v = _arrays(start, 48)
+            assert all(re.search(r"[+-]\d{2}:\d{2}$", r["start"]) for r in _hourly_records(ts, v, "Europe/Zurich"))
+
+
 class TestAggregate:
     """_aggregate wires predictions + actuals into the sensor value dict."""
 
@@ -477,6 +522,32 @@ class TestAggregate:
                 band_cal=band_cal,
                 band_status=band_status,
             )
+
+    def test_hourly_records_sum_to_tomorrow_blocks(self):
+        now = pd.Timestamp("2026-12-08 14:00")
+        preds = pd.DataFrame(
+            {"timestamp": pd.date_range(now, periods=48, freq="1h"), "predicted_kwh": np.arange(48) / 10}
+        )
+        result = self._run(now.normalize(), now, preds)
+        for slot, block_kwh in result["blocks_tomorrow"].items():
+            h0, h1 = int(slot[:2]), int(slot[3:])
+            in_slot = [
+                r["kwh"]
+                for r in result["hourly_records"]
+                if r["start"].startswith("2026-12-09T") and h0 <= int(r["start"][11:13]) < h1
+            ]
+            assert len(in_slot) == 3, slot
+            assert abs(sum(in_slot) - block_kwh) < 3e-3, slot
+
+    def test_forecast_generated_at_has_offset_with_naive_now(self):
+        now = pd.Timestamp("2026-12-08 14:23:45")
+        result = self._run(now.normalize(), now, _pred_df(now.floor("1h")))
+        assert result["forecast_generated_at"] == "2026-12-08T14:23:45+01:00"
+
+    def test_forecast_generated_at_in_fall_back_hour(self):
+        now = pd.Timestamp("2026-10-25 02:30:12.5").tz_localize("Europe/Zurich", ambiguous=True)
+        result = self._run(None, now, _pred_df(pd.Timestamp("2026-10-25 02:00")))
+        assert result["forecast_generated_at"] == "2026-10-25T02:30:12+02:00"
 
     def test_next_1h_sums_only_one_future_hour(self):
         """next_1h must equal exactly 1 × per-hour prediction."""
@@ -1777,6 +1848,116 @@ class TestMqttConditionalIntervals:
             p["topic"] for p in fake._publishes if "_low/config" in p["topic"] or "_high/config" in p["topic"]
         ]
         assert len(low_high_topics) == 6, f"Expected 6 interval config topics, got {low_high_topics}"
+
+
+def _hourly_publish_data(with_hourly: bool = True) -> dict:
+    data = {
+        "next_1h": 0.5,
+        "next_3h": 1.0,
+        "today": 5.0,
+        "tomorrow": 6.0,
+        "blocks_today": {f"{h:02d}_{h + 3:02d}": 1.0 for h in range(0, 24, 3)},
+        "blocks_tomorrow": {f"{h:02d}_{h + 3:02d}": 1.0 for h in range(0, 24, 3)},
+        "ev_today": 0.0,
+        "ev_yesterday": 0.0,
+    }
+    if with_hourly:
+        ts, v = _arrays("2026-12-08 14:00", 3)
+        data["hourly_records"] = _hourly_records(ts, v, "Europe/Zurich")
+        data["forecast_generated_at"] = "2026-12-08T14:01:00+01:00"
+    return data
+
+
+class TestPublishHourly:
+    """sensor.energy_forecast_hourly: timestamp state, forecast records, no unit."""
+
+    def test_native_sets_timestamp_state_and_forecast(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        data = _hourly_publish_data()
+        EnergyForecast._publish(fake, data)
+        st = fake._states["sensor.energy_forecast_hourly"]
+        attrs = st["attributes"]
+        assert st["state"] == "2026-12-08T14:01:00+01:00"
+        assert attrs["device_class"] == "timestamp"
+        assert "unit_of_measurement" not in attrs
+        assert attrs["forecast"] == data["hourly_records"]
+        assert attrs["unique_id"] == "energy_forecast_hourly"
+        assert {"attribution", "model_engine", "last_trained"} <= set(attrs)
+
+    def test_publish_without_hourly_keys_skips_sensor(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        EnergyForecast._publish(fake, _hourly_publish_data(with_hourly=False))
+        assert "sensor.energy_forecast_hourly" not in fake._states
+
+    def test_mqtt_publishes_raw_state_and_attributes(self):
+        import json
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=True)
+        data = _hourly_publish_data()
+        EnergyForecast._publish(fake, data)
+        by_topic = {p["topic"]: p["payload"] for p in fake._publishes}
+        base = "homeassistant/energy_forecast/sensor/energy_forecast_hourly"
+        assert by_topic[f"{base}/state"] == "2026-12-08T14:01:00+01:00"
+        assert json.loads(by_topic[f"{base}/attributes"])["forecast"] == data["hourly_records"]
+
+    def test_discovery_hourly_payload(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf()
+        payload = EnergyForecast._build_sensor_discovery_payload(
+            fake,
+            "energy_forecast_hourly",
+            "Hourly",
+            None,
+            "mdi:chart-timeline-variant",
+            "timestamp",
+            None,
+            json_attributes_topic="t",
+        )
+        assert "unit_of_measurement" not in payload
+        assert payload["name"] == "Hourly"
+        assert payload["device_class"] == "timestamp"
+        assert "state_class" not in payload
+
+    def test_discovery_empty_unit_unchanged(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf()
+        payload = EnergyForecast._build_sensor_discovery_payload(fake, "x", "X", "", "mdi:x", None, None)
+        assert payload["unit_of_measurement"] == ""
+
+    def test_all_discovery_registers_hourly(self):
+        fake = _FakeMqttSelf()
+        fake._mqtt_publish_all_discovery()
+        payload = TestMqttDiscoveryEnergyStateClassMismatch._payload_for(fake, "energy_forecast_hourly")
+        assert payload["name"] == "Hourly"
+        assert "unit_of_measurement" not in payload
+        assert payload["device_class"] == "timestamp"
+        assert payload["json_attributes_topic"] == (
+            "homeassistant/energy_forecast/sensor/energy_forecast_hourly/attributes"
+        )
+
+    def test_cleanup_legacy_removes_hourly(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf()
+        EnergyForecast._cleanup_legacy_states(fake)
+        assert "sensor.energy_forecast_hourly" in fake._removed_entities
+
+    def test_unavailable_marks_hourly(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        EnergyForecast._publish_unavailable(fake)
+        st = fake._states["sensor.energy_forecast_hourly"]
+        assert st["state"] == "unavailable"
+        assert "unit_of_measurement" not in st["attributes"]
 
 
 class TestPublishUnavailable:
