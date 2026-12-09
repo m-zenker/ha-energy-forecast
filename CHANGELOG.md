@@ -8,6 +8,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `backtest/hourly_shape.py` — read-only backtest that decides whether ha-energy-manager should split each 3 h load block across its hours by the hourly forecast shape instead of evenly. It replays live predict captures at a 24 h lead against actuals and passes only if the shaped split's hourly error is at least 3 % lower over at least 14 days. First run (31 days): 2.1 % lower, so the gate fails and em keeps the even split.
+
 ### Changed
 
 - `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
