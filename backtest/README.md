@@ -150,6 +150,19 @@ PYTHONPATH=apps:. python -m backtest.interval_shadow data/captures --pred-histor
 Read-only, no HA contact, no credentials; needs the live env (it unpickles captures). Daily `tomorrow_*` coverage is
 printed as a report only and does not enter the verdict.
 
+## Hourly shape gate (em load shaping)
+
+Pre-registered gate for em splitting 3 h load blocks by hef's hourly forecast shape instead of thirds (spec
+`2026-12-08-hourly-forecast-sensor-design.md` §5.4). Per block, the capture nearest 24 h before it supplies the
+shape. The block's actual total is split by that shape and by thirds, and the pooled hourly MAE is compared.
+
+```bash
+PYTHONPATH=apps:. python -m backtest.hourly_shape data/captures --pred-history data/pred_history_archive_target.json
+```
+
+INCONCLUSIVE under 14 days. PASS if the shape's MAE is at least 3 % below even. The 50/50 blend and a 6 h lead are
+info only. Result 2026-12-09: FAIL (−2.1 % over 31 days), so em keeps the even split.
+
 ## Cold-bias candidates
 
 Three arms for the cold-day over-forecast of November 2026 (history from before the facade was insulated):

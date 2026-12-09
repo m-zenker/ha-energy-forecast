@@ -10,6 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `backtest/hourly_shape.py` — read-only backtest that decides whether ha-energy-manager should split each 3 h load block across its hours by the hourly forecast shape instead of evenly. It replays live predict captures at a 24 h lead against actuals and passes only if the shaped split's hourly error is at least 3 % lower over at least 14 days. First run (31 days): 2.1 % lower, so the gate fails and em keeps the even split.
+
 - `apps/energy_forecast/energy_forecast.py` — New sensor `sensor.energy_forecast_hourly` (MQTT mode: `sensor.ha_energy_forecast_hourly`) with the model's hourly forecast for the next 48 hours, for energy-management systems and hourly tariff planning. Its state is the time the forecast was made (`device_class: timestamp`, no unit); the `forecast` attribute holds one `{start, kwh}` record per hour, with `start` carrying its UTC offset. On the spring-forward day the non-existent 02:00 has no record; on the fall-back day the single 02:00 value is the first 02:00. The values come from the existing forecast, so no extra model work runs, and existing sensors are unchanged. In MQTT mode, discovery payloads now leave out `unit_of_measurement` for sensors without a unit. The README has a new "Hourly forecast" section, including how to exclude the sensor from the recorder.
 
 ### Changed
