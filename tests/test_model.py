@@ -138,7 +138,8 @@ class TestRollingFeaturesVaryByHour:
         vals = result["rolling_mean_7d"].dropna()
         assert vals.nunique() > 1, "rolling_mean_7d is flat — scalar-broadcast bug still present"
 
-    def test_rolling_std_24h_is_not_flat(self):
+    def test_rolling_std_24h_is_not_flat(self, monkeypatch):
+        monkeypatch.setattr("energy_forecast.model.ORIGIN_KNOWN_FILLS", False)  # on: held flat by design
         actuals = _make_actuals(200, noise=1.0)
         result = _add_lag_and_rolling_prediction(_make_future_df(), actuals)
         vals = result["rolling_std_24h"].dropna()
@@ -6421,6 +6422,7 @@ class TestRegimeGolden:
         return m, forecast_df, X
 
     def test_golden_regime_kwh_and_predictions(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("energy_forecast.model.ORIGIN_KNOWN_FILLS", False)  # golden recorded with the old fills
         m, forecast_df, X = self._train_and_prepare(tmp_path, monkeypatch)
         pred = m.predict(forecast_df, live_temp=10.0)["predicted_kwh"].to_numpy()
         pred_prepared = m.predict(
@@ -6715,7 +6717,12 @@ def _make_hod_actuals(n_hours: int = 168) -> pd.DataFrame:
 
 class TestHodLagFill:
     """NaN positions in short lag features (lag < 48h) should be filled with the
-    7-day per-hour-of-day mean from recent_actuals, not the flat training median."""
+    7-day per-hour-of-day mean from recent_actuals, not the flat training median.
+    With ORIGIN_KNOWN_FILLS on this is only the fallback, so the class runs with it off."""
+
+    @pytest.fixture(autouse=True)
+    def _old_fills(self, monkeypatch):
+        monkeypatch.setattr("energy_forecast.model.ORIGIN_KNOWN_FILLS", False)
 
     def test_hod_fill_uses_recent_mean_not_global_median(self, tmp_path):
         """lag_1h[h=1] must be filled with the HOD mean from recent_actuals, not the
@@ -7603,6 +7610,8 @@ class TestKeepNanLagRows:
 
     def test_flag_off_matches_golden(self, tmp_path, monkeypatch, caplog):
         import json
+
+        monkeypatch.setattr("energy_forecast.model.ORIGIN_KNOWN_FILLS", False)  # golden recorded with the old fills
 
         m, forecast, recent, rows = self._train(tmp_path, monkeypatch, caplog)
         p50 = m.predict(forecast, live_temp=10.0, recent_actuals=recent)["predicted_kwh"].to_numpy()
