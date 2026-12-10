@@ -126,6 +126,8 @@ are under 0.80. Block P90 exceedance stays 0.05–0.07 (guard ≤ 0.15). #121 bl
 
 ## 5. Recommendations (in order)
 
+> Recommendation 1 was narrowed on 2026-12-10: see the addendum in §7.
+
 1. **Reprioritise #123 item 3 (imputation) from Low to High and implement it as the `fullfix` rule** — one serve
    rule, "only values known at the origin":
    - `rolling_std_24h` (and the rolling mean family): hold the origin's trailing window value; never extend the
@@ -161,3 +163,22 @@ PYTHONPATH=apps:. python $D/fix_arms.py OUT && python $D/arms_report.py OUT/arms
 PYTHONPATH=apps:. python $D/wf_run.py  <arm> data/captures WF 2026-11-10 2026-12-08    # base jit dropdhw stdfix stdfix_dropdhw
 PYTHONPATH=apps:. python $D/wf_run2.py <arm> data/captures WF 2026-11-10 2026-12-08    # stdsub fullfix
 ```
+
+## 7. Addendum 2026-12-10: the day-ahead hold is not worth it
+
+Three more walk-forward arms on the same capture and days (`wf_run3.py`, `wf_run4.py`, scored with `score3.py`,
+`da2.py`): `s1` (the EM rule's own seed-noise arm; §4.2 used `jit`), `fullfix_all` (the hold rule on every sub-meter)
+and `fullfix_nohold` (held `rolling_std_24h` + recursive short lags only).
+
+| arm | EM verdict (noise `s1`) | score | hourly MAE | 3 h MAE | daily abs | cold-day bias | swing range |
+|---|---|---|---|---|---|---|---|
+| base | — | 9.11 | 0.567 | 0.990 | 4.64 | +19.2 % | 5.52 |
+| fullfix | PASS | 7.17 | 0.555 | 0.861 | 2.61 | +1.8 % | 4.00 |
+| fullfix_all | PASS | 7.17 | 0.556 | 0.866 | 2.71 | +2.5 % | 4.03 |
+| **fullfix_nohold** | **PASS** | **7.17** | **0.548** | **0.837** | **2.46** | +3.6 % | **3.89** |
+
+- Copying the sub-meter lags and `lag_24h_tgated` from 24 rows earlier makes 3 h MAE 2.8 % worse (95 % CI
+  +0.5..+6.5, worse on 19 of 28 days). The EM windows barely reach 24 h ahead, so the EM score does not show it.
+- All PASS verdicts in §4.2 also hold with `s1` as the noise arm.
+- **Recommendation 1 changes:** implement the held std and the recursive lags, leave out the sub-meter hold. The
+  thermal and sub-meter medians stay as they are. Plan: `docs/superpowers/plans/2026-12-10-123-origin-known-fills.md`.
