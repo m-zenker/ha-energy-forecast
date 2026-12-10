@@ -748,6 +748,8 @@ When `sub_energy_sensors` is configured, each sub-sensor adds four features: `la
 
 Lag features are dynamically enabled as history grows — short-horizon lags (`lag_1h` etc.) activate at ≥ 101 rows; the full autoregressive feature set is active at ≥ 436 rows (≈ 18 days).
 
+Beyond the hours that are already measured, the short-horizon lags follow the model's own forecast hour by hour, and the 24 h std is held at its value at the time of the forecast.
+
 ### Input capture (diagnostics)
 
 With `capture_inputs: true`, the app writes one gzip-pickle capture plus a JSON sidecar to `apps/energy_forecast/captures/`:
