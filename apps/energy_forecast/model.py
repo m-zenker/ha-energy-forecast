@@ -65,6 +65,7 @@ from .const import (
     KEEP_NAN_LAG_ROWS,
     MIN_CV_ROWS,
     MIN_TRAINING_ROWS,
+    ORIGIN_KNOWN_FILLS,
     SENSOR_BLEND_HOURS,
     SENSOR_FULL_TRUST_HOURS,
 )
@@ -77,12 +78,11 @@ _LOGGER = logging.getLogger("energy_forecast")
 # so lag_24h for h=+1 points to now-23h — always in the past.
 #
 # Short-horizon lags (1h, 2h, 6h, 12h): at predict time only the first L
-# future hours can look up a real past value for lag_Lh; beyond that the
-# model receives NaN → filled with the training median.  This is by design:
-# the model learns that median-valued short lags carry no information and
-# weights them heavily only in the near-term window.  Impact is concentrated
-# on hours 1–12 ahead.
+# future hours can look up a real past value for lag_Lh. Beyond that they
+# follow the model's own point forecast hour by hour (ORIGIN_KNOWN_FILLS);
+# with the flag off, or if that fails, they are same-hour 7-day means.
 LAG_HOURS = [1, 2, 6, 12, 24, 48, 72, 168, 336]
+_RECURSIVE_LAGS = (1, 2, 6, 12)  # filled from the point forecast beyond the known hours (ORIGIN_KNOWN_FILLS)
 
 # ── Feature column sets ───────────────────────────────────────────────────────
 _FEATURES_BASE = [
@@ -1278,6 +1278,8 @@ class EnergyForecastModel:
                     feat_df[col] = feat_df[col].fillna(global_med)
 
         X = feat_df[self.feature_cols].fillna(0)
+        if ORIGIN_KNOWN_FILLS:  # last: every other feature must be final before the model predicts hour by hour
+            X = self._fill_short_lags_recursive(X)
         # thermal_pressure_net feeds a published sensor even when the model was trained without it (#120):
         # carry the value on X so predict() can set it whether or not the column is a model feature.
         if "thermal_pressure_net" in X.columns:
@@ -1288,6 +1290,40 @@ class EnergyForecastModel:
             _tpn = 0.0
         X.attrs["thermal_pressure_net"] = _tpn
         return future_hours, X
+
+    def _fill_short_lags_recursive(self, X: pd.DataFrame) -> pd.DataFrame:
+        """Return *X* with each short lag that points into the horizon set to the point forecast of that hour.
+
+        Row ``i`` gets ``lag_Lh`` = forecast of row ``i - L`` for every ``i >= L``, also where a value is present: that
+        would be the partial current hour. Earlier rows keep their value. Any failure returns *X* unchanged, so the
+        horizon is never a mix of both fills.
+        """
+        import numpy as np
+
+        cols = {lag: f"lag_{lag}h" for lag in _RECURSIVE_LAGS if f"lag_{lag}h" in X.columns}
+        if self.model is None or not cols:
+            return X
+        # one thread: for single rows LightGBM's thread start-up costs more than the prediction
+        kwargs = {"num_threads": 1} if self.engine == "LightGBM" else {}
+        out = X.copy()
+        out[list(cols.values())] = out[list(cols.values())].astype(float)
+        at = {lag: out.columns.get_loc(col) for lag, col in cols.items()}
+        preds = np.empty(len(out))
+        try:
+            for i in range(len(out)):
+                for lag, j in at.items():
+                    if i >= lag:
+                        out.iat[i, j] = preds[i - lag]
+                pred = float(self.model.predict(out.iloc[[i]], **kwargs)[0])
+                if self._log_transform:
+                    pred = float(np.expm1(pred))
+                if not np.isfinite(pred):  # before the floor: max(0.0, nan) is 0.0
+                    raise ValueError(f"non-finite prediction at horizon hour {i}")
+                preds[i] = max(0.0, pred)
+        except Exception as exc:  # noqa: BLE001  a fill must never stop the forecast
+            _LOGGER.warning("Recursive short-lag fill failed (%s) — serving same-hour means", exc)
+            return X
+        return out
 
     def predict(
         self,
@@ -2270,6 +2306,9 @@ def _add_lag_and_rolling_prediction(future_df: pd.DataFrame, recent_actuals: pd.
     # For h=0  the window is 100% known actuals  → exact match with training.
     # For h=12 the window is half-known, half-filled → gradual blend.
     # For h≥24 the window is mostly/entirely filled → stabilises at fill_val.
+    #
+    # rolling_std_24h is the exception (ORIGIN_KNOWN_FILLS): a constant fill has no spread, so its std would decay to
+    # exactly 0 while the real value hardly moves. It is held at the origin's value for the whole horizon.
     future_index = pd.to_datetime(future_df["timestamp"])
     try:
         fill_val = float(actuals.iloc[-24:].mean())
@@ -2291,7 +2330,12 @@ def _add_lag_and_rolling_prediction(future_df: pd.DataFrame, recent_actuals: pd.
 
     future_df["rolling_mean_24h"] = rm24.reindex(future_index).values
     future_df["rolling_mean_7d"] = rm7d.reindex(future_index).values
-    future_df["rolling_std_24h"] = rs24.reindex(future_index).values
+    std24 = rs24.reindex(future_index).values
+    if ORIGIN_KNOWN_FILLS and len(future_index):
+        origin = future_index.iloc[0]
+        known = actuals[(actuals.index >= origin - pd.Timedelta(hours=24)) & (actuals.index < origin)].count()
+        std24 = np.full(len(future_index), std24[0] if known >= 12 else np.nan)  # NaN: training median further down
+    future_df["rolling_std_24h"] = std24
 
     return future_df
 

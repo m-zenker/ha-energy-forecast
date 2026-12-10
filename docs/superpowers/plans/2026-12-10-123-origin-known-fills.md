@@ -10,6 +10,8 @@
 
 **Spec:** `docs/analysis/2026-12-09-feature-projection-audit.md`, including its 2026-12-10 addendum (§7), which drops the third `fullfix` rule.
 
+OWNER-APPROVED docs/superpowers/plans/2026-12-10-123-origin-known-fills.md 2026-12-10
+
 **Base branch:** `dev`. Branch `feat/123-origin-known-fills`, own worktree. **Size:** S–M. **Risk tag:** BEHAVIOUR (forecast-changing, own `/pm evening` window).
 
 ## Scope decision: two rules, not three
@@ -29,6 +31,7 @@ The audit's `fullfix` had a third rule: from 24 h ahead, copy the sub-meter lags
 **What gets worse** (same walk-forward):
 - **Daytime 09–18 h:** |error| rises by 0.11 kWh (`today@06`) and 0.17 kWh (`tomorrow@18`), inside the rule's 0.2 kWh margin. From 11-24 on it is 0.28 and 0.34 kWh, and the daytime then runs low (−0.7 and −1.1 kWh). The night gain in the same half is far larger (`today@06` 4.20 → 2.06 kWh).
 - **Days of 30 kWh or more** (8 days): |error| improves, 5.2 → 3.0 kWh, but bias turns from +5.1 to −1.3. Three days now under-forecast by about 5 kWh: 11-27, 12-06 and 12-08 (base +3.2, −0.2, +0.5).
+- **No-harm check, January to March 2026** (added 2026-12-10, ROADMAP "Generic changes only"; target days 01-15..03-31, 64 and 57 days, capture `20261209T180124874168Z`): **PASS**, no failed check. Score 8.86 kWh, bias −3.7 % against −6.8 %; night-window |error| 2.42 → 2.03 (`today@06`) and 2.20 → 1.86 kWh (`tomorrow@18`), day window and 3 h MAE also lower. March alone is neutral in the decision windows (within 0.1 kWh), but its day-total |error| is 1.90 → 2.30 kWh. On the 20 days of 30 kWh or more the mean bias is −6.4 without and −5.1 kWh with the fills; 13 and 12 of them are below −5 kWh. So the high-load watch can trigger in deep winter without the fills being the cause: compare it with the fills-off run before acting.
 - **Hourly P10–P90 coverage:** 0.73 → 0.67.
 
 ## Global Constraints
