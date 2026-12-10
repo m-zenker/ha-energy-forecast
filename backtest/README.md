@@ -189,6 +189,25 @@ for arm in ("shapecl", "clrecent", "rescale", "jit"):
 sub-meter lags of the same rows keep their unscaled values. PASS makes an arm a candidate for its own plan, not a change: three arms share
 one window, so a winner needs a second, later window. Days <= 0 degC are not covered.
 
+## Origin-known fills (#123 item 3)
+
+`ORIGIN_KNOWN_FILLS` (on by default) fills consumption inputs that are unknown at the forecast origin only from values
+known there: `rolling_std_24h` is held, and `lag_1h/2h/6h/12h` follow the model's own point forecast. Every arm served
+with the app code has it on, so numbers from before the change are not comparable with later ones.
+
+```bash
+X="-m backtest.experiments.origin_known_fills"   # env as above
+... $X replay data/captures --predict-id <id>     # which setting reproduces this live capture? exit 1 = neither
+... $X run data/captures --fills off --start <S-6> --end <S+14> --out <new folder>   # arms base s1
+... $X run data/captures --fills on  --start <S-6> --end <S+14> --out <same folder>
+... $X score data/captures --out <folder> --since <S+1>
+```
+
+`score` prints the EM verdict of the fills against the old behaviour and then the holdout outcome frozen in
+`docs/superpowers/plans/2026-12-10-123-origin-known-fills.md` (S = ship date): `ROLLBACK?` when a night-window or 3 h
+check or a guardrail fails or the score is not lower, `EXTEND` below 14 days, else `KEEP`. A miss in the day window
+alone is only reported, because it sits at the edge of its margin.
+
 ## Shadow runner
 
 `python -m backtest.shadow run` trains the frozen arms on every live retrain capture and serves them on the live
