@@ -197,11 +197,14 @@ with the app code has it on, so numbers from before the change are not comparabl
 
 ```bash
 X="-m backtest.experiments.origin_known_fills"   # env as above
-... $X replay data/captures --predict-id <id>     # which setting reproduces this live capture? exit 1 = neither
+... $X replay data/captures --predict-id <id> --expect on   # does live run with the fills? exit 1 = no
 ... $X run data/captures --fills off --start <S-6> --end <S+14> --out <new folder>   # arms base s1
 ... $X run data/captures --fills on  --start <S-6> --end <S+14> --out <same folder>
 ... $X score data/captures --out <folder> --since <S+1>
 ```
+
+Pass the same `--capture-id` to both `run` calls and to `score`: the default is the newest retrain capture, which can
+change between them.
 
 `score` prints the EM verdict of the fills against the old behaviour and then the holdout outcome frozen in
 `docs/superpowers/plans/2026-12-10-123-origin-known-fills.md` (S = ship date): `ROLLBACK?` when a night-window or 3 h

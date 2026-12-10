@@ -93,7 +93,10 @@ def _score(a: argparse.Namespace) -> int:
     rows = load(a.out)
     res = es.em_score_rows(rows, actuals, daily_temp, since, ref="base", noise="s1")
     print(es.report(res))
-    if res["reason"]:
+    if res["reason"] == "no complete decision window":
+        print(f"\nHOLDOUT: EXTEND — {res['reason']}")
+        return 0
+    if res["reason"]:  # no rows, or rows of different arm code: an input error, not an outcome
         return 1
     verdict = next(v for v in res["verdicts"] if v["arm"] == "fills")
     ref = [
@@ -135,6 +138,8 @@ def _replay(a: argparse.Namespace) -> int:
     print(
         f"live = {' and '.join(matches)}" if matches else "live matches neither: compare the sidecar's versions first"
     )
+    if a.expect:
+        return 0 if f"fills {a.expect}" in matches else 1
     return 0 if matches else 1
 
 
@@ -155,6 +160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         x.add_argument("--capture-id")
     r = sub.add_parser("replay", help="compare one live capture with the fills on and off")
     r.add_argument("--predict-id", required=True)
+    r.add_argument("--expect", choices=("on", "off"), help="exit 1 unless live matches this setting")
     r.set_defaults(func=_replay)
     for x in (p, s, r):
         x.add_argument("captures_dir", type=Path)

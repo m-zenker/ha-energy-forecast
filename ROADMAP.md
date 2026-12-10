@@ -234,7 +234,7 @@ With an override pending, each update adds about +1 kWh at the override hour, a 
 
 ### #123 — Training-Data Hygiene
 
-**Priority:** **High for item 3** (owner 2026-12-10), low for the rest. **Status:** item 3 implemented 2026-12-10 on `feat/123-origin-known-fills` (plan `docs/superpowers/plans/2026-12-10-123-origin-known-fills.md`, owner-approved 2026-12-10), ready to merge; merge and ship on one evening, after the step-9, #133 and #106 readings. The 2026-11-13 estimate "inside the noise floor" was measured on October data and does not hold in the cold season.
+**Priority:** **High for item 3** (owner 2026-12-10), low for the rest. **Status:** item 3 implemented 2026-12-10 on `feat/123-origin-known-fills` (plan `docs/superpowers/plans/2026-12-10-123-origin-known-fills.md`, owner-approved 2026-12-10), no-harm check January to March 2026 PASS (bias −3.7 % vs −6.8 %), ready to merge; merge and ship on one evening, after the step-9, #133 and #106 readings. The 2026-11-13 estimate "inside the noise floor" was measured on October data and does not hold in the cold season.
 
 **Measured 2026-12-09, item 3** (`docs/analysis/2026-12-09-feature-projection-audit.md`): filling unknown inputs only with values known at the forecast origin passes the EM rule on 11-10..12-08. Planned version (held `rolling_std_24h` + recursive short lags; the audit's sub-meter hold was dropped after an ablation, addendum §7): score 9.11 → 7.17 kWh, cold-day bias +19.2 → +3.6 %, 3 h MAE −15.4 % (95 % CI −19.9..−7.4), next-day swing range 5.52 → 3.89 kWh. Same cold onset as the #133 work, not a blind holdout. Hourly P10–P90 coverage drops 0.73 → 0.67.
 

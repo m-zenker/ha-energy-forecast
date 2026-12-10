@@ -135,5 +135,64 @@ def test_replay_names_the_matching_fill(monkeypatch, tmp_path, capsys):
     text = capsys.readouterr().out
     assert "live = fills on" in text
     assert "today 4.00" in text and "tomorrow 24.00" in text and "tomorrow 36.00" in text
+    cmd = ["replay", str(tmp_path), "--predict-id", "X", "--expect"]
+    assert okf.main([*cmd, "on"]) == 0
+    assert okf.main([*cmd, "off"]) == 1
     live[:] = 9.0
     assert okf.main(["replay", str(tmp_path), "--predict-id", "X"]) == 1
+
+
+@pytest.mark.parametrize(("flag", "arms"), [("on", ["base"]), ("off", ["base", "s1"])])
+def test_run_sets_the_flag_it_is_asked_for(monkeypatch, tmp_path, flag, arms):
+    seen = {}
+
+    def _main(argv):
+        seen.update(on=model_mod.ORIGIN_KNOWN_FILLS, argv=argv)
+        return 0
+
+    monkeypatch.setattr(okf.wf, "main", _main)
+    args = ["--start", "2026-03-01", "--end", "2026-03-02", "--out", str(tmp_path)]
+    assert okf.main(["run", str(tmp_path), "--fills", flag, *args]) == 0
+    assert seen["on"] is (flag == "on")
+    assert seen["argv"][seen["argv"].index("--arms") + 1 :] == arms
+    assert seen["argv"][seen["argv"].index("--out") + 1] == str(tmp_path / flag)
+
+
+class _Frame:
+    """Just what ``score`` reads of a capture frame."""
+
+    weather = pd.DataFrame({"timestamp": pd.date_range(DAY, periods=48, freq="h"), "temp_c": 3.0})
+
+    @staticmethod
+    def actuals():
+        return pd.Series(1.0, index=pd.date_range(DAY, periods=48, freq="h"))
+
+
+def _score_setup(monkeypatch, res):
+    monkeypatch.setattr(okf.CaptureFrame, "from_capture", lambda *a, **k: _Frame())
+    monkeypatch.setattr(okf, "load", lambda out: pd.DataFrame({"day": [DAY]}))
+    monkeypatch.setattr(okf.es, "em_score_rows", lambda *a, **k: res)
+    monkeypatch.setattr(okf.es, "report", lambda r: "REPORT")
+    monkeypatch.setattr(okf.ws, "attach_actuals", lambda rows, *a: rows)
+    monkeypatch.setattr(okf.ws, "day_ahead", lambda rows: rows)
+    table = pd.DataFrame(
+        {"y": [31.0], "bias": [-6.0]}, index=pd.MultiIndex.from_tuples([("fills", DAY)], names=["arm", "day"])
+    )
+    monkeypatch.setattr(okf.ws, "day_table", lambda rows: table)
+
+
+@pytest.mark.parametrize(("ref", "outcome"), [(1.8, "KEEP"), (1.7, "ROLLBACK?")])
+def test_score_reference_is_day_plus_night_of_both_contexts(monkeypatch, tmp_path, capsys, ref, outcome):
+    v = _verdict()  # score 7.0, so the four reference errors must add up to more than that
+    for m in v["metrics"].values():
+        m["ref"] = ref
+    _score_setup(monkeypatch, {"reason": None, "verdicts": [v]})
+    assert okf.main(["score", str(tmp_path), "--out", str(tmp_path), "--since", "2026-03-02"]) == 0
+    text = capsys.readouterr().out
+    assert f"HOLDOUT: {outcome}" in text and "-6.0" in text
+
+
+def test_score_extends_without_a_complete_window(monkeypatch, tmp_path, capsys):
+    _score_setup(monkeypatch, {"reason": "no complete decision window", "verdicts": []})
+    assert okf.main(["score", str(tmp_path), "--out", str(tmp_path), "--since", "2026-03-02"]) == 0
+    assert "HOLDOUT: EXTEND — no complete decision window" in capsys.readouterr().out
