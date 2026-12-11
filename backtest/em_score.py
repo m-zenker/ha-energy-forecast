@@ -1,11 +1,14 @@
 """Score shadow rows with the EM decision rule (``wf_score.em_verdict``, owner-approved 2026-12-01).
 
     PYTHONPATH=apps:. python -m backtest.em_score data/captures --out data/backtest/shadow \
-        [--out data/backtest/shadow_combo] [--since 2026-11-26]
+        [--out data/backtest/shadow_combo] [--since 2026-11-26] [--origin-since "2026-12-10 20:06"]
 
 Reads the rows of one or more shadow output folders (the first folder wins on a duplicate arm/origin), keeps origins
 where ``base`` reproduced live and every arm is present, and prints the window summary and one verdict per arm,
-ranked by ``score`` (day + night |error| summed over the two decision runs). Kept out of ``shadow.py`` on purpose:
+ranked by ``score`` (day + night |error| summed over the two decision runs). ``--since`` is the first target day;
+``--origin-since`` (local wall-clock, inclusive) also drops forecasts issued before it, e.g. before a ship, whose 48 h
+horizon would otherwise reach into the window. The one-arm-code check runs on the rows left after both filters.
+Kept out of ``shadow.py`` on purpose:
 that file is part of the arm-code hash, and editing it would make the running shadow window mixed.
 """
 
@@ -37,20 +40,25 @@ def em_score_rows(
     ref: str = "base",
     noise: str = "s1",
     arms: Sequence[str] | None = None,
+    origin_since: pd.Timestamp | None = None,
 ) -> dict:
     """Window summary and EM verdicts for every arm but *ref* and *noise*, best ``score`` first."""
-    res: dict = dict(reason=None, codes=[], origins=0, summary=None, verdicts=[])
+    res: dict = dict(reason=None, codes=[], origins=0, summary=None, verdicts=[], origin_since=origin_since)
+    if origin_since is not None and not rows.empty:
+        rows = rows[rows["origin"] >= pd.Timestamp(origin_since)]
     if rows.empty:
         return {**res, "reason": "no rows"}
     if "parity" in rows:
         rows = rows[~rows["origin"].isin(rows.loc[rows["parity"] != "PASS", "origin"].unique())]
     per_origin = rows.groupby("origin")["arm"].nunique()
     rows = rows[rows["origin"].isin(per_origin.index[per_origin == rows["arm"].nunique()])]
-    res["codes"] = sorted(rows["code"].unique()) if "code" in rows else []
-    if len(res["codes"]) > 1:
-        return {**res, "reason": f"rows come from different arm code: {', '.join(res['codes'])}"}
     rows = ws.attach_actuals(rows, actuals, daily_temp)
     rows = rows[rows["day"] >= pd.Timestamp(since)]
+    if rows.empty:
+        return {**res, "reason": "no rows"}
+    res["codes"] = sorted(rows["code"].unique()) if "code" in rows else []
+    if len(res["codes"]) > 1:  # only the scored window must be one code
+        return {**res, "reason": f"rows come from different arm code: {', '.join(res['codes'])}"}
     res["origins"] = int(rows["origin"].nunique())
     win = ws.em_windows(rows)
     if win.empty:
@@ -66,7 +74,10 @@ def em_score_rows(
 def report(res: dict) -> str:
     if res["reason"]:
         return f"EM rule: no verdict — {res['reason']}"
-    lines = [f"origins scored: {res['origins']}  arm code: {', '.join(res['codes'])}", ""]
+    head = f"origins scored: {res['origins']}  arm code: {', '.join(res['codes'])}"
+    if res.get("origin_since") is not None:
+        head += f"  origins since {pd.Timestamp(res['origin_since'])}"
+    lines = [head, ""]
     lines += [res["summary"].round(2).to_string(), ""]
     for v in res["verdicts"]:
         failed = [k for k, ok in v["checks"].items() if ok is False and not k.endswith(":better")]
@@ -83,6 +94,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("captures_dir", type=Path)
     ap.add_argument("--out", type=Path, action="append", required=True, help="shadow output folder (repeatable)")
     ap.add_argument("--since", default=sh.DEFAULT_SINCE, help="first target day")
+    ap.add_argument("--origin-since", default=None, help="first forecast origin, local time, e.g. the ship time")
     ap.add_argument("--ref", default="base")
     ap.add_argument("--noise", default="s1")
     ap.add_argument("--arms", nargs="+", default=None)
@@ -93,7 +105,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     weather = frame.weather
     daily_temp = weather["temp_c"].groupby(pd.to_datetime(weather["timestamp"]).dt.normalize()).mean()
     rows = merge_rows([sh.load_rows(o) for o in args.out])
-    res = em_score_rows(rows, frame.actuals(), daily_temp, pd.Timestamp(args.since), args.ref, args.noise, args.arms)
+    origin_since = pd.Timestamp(args.origin_since) if args.origin_since else None
+    res = em_score_rows(
+        rows,
+        frame.actuals(),
+        daily_temp,
+        pd.Timestamp(args.since),
+        args.ref,
+        args.noise,
+        args.arms,
+        origin_since=origin_since,
+    )
     print(report(res))
     return 0 if res["reason"] is None else 1
 
