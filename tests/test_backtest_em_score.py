@@ -94,6 +94,13 @@ def test_em_score_rows_origin_since_after_every_origin_gives_no_rows():
     assert es.em_score_rows(rows, _actual(), TEMP, HOURS[0], origin_since=late)["reason"] == "no rows"
 
 
+def test_em_score_rows_window_before_any_target_day_is_not_an_input_error():
+    # origin_known_fills maps this reason to HOLDOUT: EXTEND; "no rows" would be an input error there
+    rows = _three_arms(range(5, 12))
+    res = es.em_score_rows(rows, _actual(), TEMP, HOURS[0] + pd.Timedelta(days=20))
+    assert res["reason"] == "no complete decision window"
+
+
 def test_main_passes_origin_since(monkeypatch, tmp_path):
     seen = {}
 

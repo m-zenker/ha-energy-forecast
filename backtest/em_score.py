@@ -53,9 +53,7 @@ def em_score_rows(
     per_origin = rows.groupby("origin")["arm"].nunique()
     rows = rows[rows["origin"].isin(per_origin.index[per_origin == rows["arm"].nunique()])]
     rows = ws.attach_actuals(rows, actuals, daily_temp)
-    rows = rows[rows["day"] >= pd.Timestamp(since)]
-    if rows.empty:
-        return {**res, "reason": "no rows"}
+    rows = rows[rows["day"] >= pd.Timestamp(since)]  # empty here falls through to "no complete decision window"
     res["codes"] = sorted(rows["code"].unique()) if "code" in rows else []
     if len(res["codes"]) > 1:  # only the scored window must be one code
         return {**res, "reason": f"rows come from different arm code: {', '.join(res['codes'])}"}
