@@ -1146,6 +1146,11 @@ class _FakeSelf:
     def __init__(self):
         self._ml_model = MagicMock()
         self._ml_model.model = None  # prevents _update_sensors execution
+        self._ml_model.retrain_reasons.return_value = []  # a bare MagicMock would be truthy
+        self._ml_model.health_problems.return_value = []
+        self._reported_health = None
+        self._forced_retrain_attempts = 0
+        self.scheduled = []  # (callback, delay) of every run_in
         self._band_history = {}
         self._lock = MagicMock()
         self._lock.acquire.return_value = False  # always "busy" → immediate return
@@ -1155,6 +1160,18 @@ class _FakeSelf:
 
     def log(self, msg, level="INFO"):  # AppDaemon log stub
         pass
+
+    def call_service(self, service, **kwargs):
+        return {"success": True}
+
+    def run_in(self, callback, delay, **kwargs):
+        self.scheduled.append((callback, delay))
+
+    def _report_model_health(self):
+        EnergyForecast._report_model_health(self)
+
+    def _forced_startup_retrain(self, kwargs=None):
+        EnergyForecast._forced_startup_retrain(self, kwargs)
 
     def _last_trained_local(self):
         # Fix C's _seed_adaptive_cooldown/_maybe_startup_retrain call self._last_trained_local()
@@ -4515,6 +4532,142 @@ class TestMaybeStartupRetrain:
         EnergyForecast._maybe_startup_retrain(fake)
 
         assert retrain_calls == [1], "a genuinely fresh/stale model must still retrain on startup"
+
+    @pytest.mark.parametrize("model, part", [(object(), "regime_model"), (None, "model")])
+    def test_recent_retrain_is_repeated_when_a_part_is_missing(self, model, part, caplog):
+        fake = _FakeSelf()
+        fake._ml_model.model = model
+        fake._ml_model.last_trained = datetime.now() - pd.Timedelta(hours=2)
+        fake._ml_model.retrain_reasons.return_value = [f"{part}: TypeError: x"]
+        retrain_calls = []
+        fake._retrain_cb = lambda *a, **kw: retrain_calls.append(1)
+
+        EnergyForecast._maybe_startup_retrain(fake)
+
+        assert retrain_calls == [1]
+        assert f"Startup retrain forced: {part}: TypeError: x" in caplog.text
+
+
+class TestModelHealthReport:
+    """One HA notification follows the model's health; a failed forced retrain is retried, bounded."""
+
+    @staticmethod
+    def _fake(problems=(), result={"success": True}):  # noqa: B006 (never mutated)
+        fake = _FakeSelf()
+        fake._lock.acquire.return_value = True
+        fake.call_service = MagicMock(return_value=result)
+        fake._ml_model.health_problems.return_value = list(problems)
+        return fake
+
+    def test_problem_creates_one_notification(self):
+        fake = self._fake(["regime_model: TypeError: x"])
+        fake._ml_model.model = object()
+        fake._report_model_health()
+        fake._report_model_health()
+        fake.call_service.assert_called_once()
+        assert fake.call_service.call_args.args[0] == "persistent_notification/create"
+        sent = fake.call_service.call_args.kwargs
+        assert sent["notification_id"] == "hef_model_health"
+        assert sent["title"] == "HA Energy Forecast: model incomplete"
+        assert sent["message"] == (
+            "The forecast is running without: regime_model: TypeError: x. "
+            "The event RELOAD_ENERGY_MODEL starts a retrain."
+        )
+
+    def test_message_without_a_model(self):
+        fake = self._fake(["model: TypeError: x"])
+        fake._report_model_health()
+        assert fake.call_service.call_args.kwargs["message"].startswith("There is no forecast: model: TypeError: x. ")
+
+    def test_changed_problem_updates_notification(self):
+        fake = self._fake(["a"])
+        fake._report_model_health()
+        fake._ml_model.health_problems.return_value = ["b"]
+        fake._report_model_health()
+        assert [c.args[0] for c in fake.call_service.call_args_list] == ["persistent_notification/create"] * 2
+
+    def test_recovery_dismisses(self):
+        fake = self._fake(["a"])
+        fake._report_model_health()
+        fake._ml_model.health_problems.return_value = []
+        fake._report_model_health()
+        assert fake.call_service.call_args.args[0] == "persistent_notification/dismiss"
+        assert fake.call_service.call_args.kwargs == {"notification_id": "hef_model_health"}
+
+    def test_first_healthy_report_dismisses_once(self):
+        """Clears a notification left by the previous run."""
+        fake = self._fake()
+        fake._report_model_health()
+        fake._report_model_health()
+        fake.call_service.assert_called_once_with("persistent_notification/dismiss", notification_id="hef_model_health")
+
+    @pytest.mark.parametrize("outcome", [RuntimeError("down"), None, {"success": False}])
+    def test_unsent_notification_is_sent_again(self, outcome):
+        fake = self._fake(["a"])
+        fake.call_service = MagicMock(side_effect=[outcome, {"success": True}])
+        fake._report_model_health()
+        assert fake._reported_health is None
+        fake._report_model_health()
+        assert fake.call_service.call_count == 2 and fake._reported_health == ("a",)
+
+    def test_update_cb_reports_even_without_a_model(self):
+        fake = self._fake(["model: x"])
+        fake._update_sensors = MagicMock()
+        EnergyForecast._update_cb(fake, {})
+        fake._update_sensors.assert_not_called()
+        fake.call_service.assert_called_once()
+
+    def test_update_cb_reports_after_a_failed_update(self):
+        fake = self._fake(["a"])
+        fake._ml_model.model = object()
+        fake._update_sensors = MagicMock(side_effect=ValueError("boom"))
+        EnergyForecast._update_cb(fake, {})
+        fake.call_service.assert_called_once()
+
+    @pytest.mark.parametrize("callback", ["_retrain_cb", "_rollback_model_cb"])
+    def test_model_callbacks_report_after_releasing_the_lock(self, callback):
+        fake = self._fake(["a"])
+        fake._retrain = MagicMock()
+        fake._ml_model.rollback_model.return_value = False
+        fake.call_service.side_effect = lambda *a, **k: fake._lock.release.assert_called_once() or {"success": True}
+        getattr(EnergyForecast, callback)(fake)
+        fake.call_service.assert_called_once()
+        assert fake._reported_health == ("a",)
+
+    @pytest.mark.parametrize("callback", ["_retrain_cb", "_rollback_model_cb"])
+    def test_skipped_callbacks_do_not_report(self, callback):
+        fake = self._fake(["a"])
+        fake._lock.acquire.return_value = False
+        getattr(EnergyForecast, callback)(fake)
+        fake.call_service.assert_not_called()
+
+    def test_failed_forced_retrain_is_retried_three_times(self, caplog):
+        fake = self._fake(["a"])
+        fake._ml_model.last_trained = datetime.now()
+        fake._ml_model.retrain_reasons.return_value = ["a"]
+        fake._retrain = MagicMock(side_effect=RuntimeError("HA not ready"))
+        fake._retrain_cb = lambda *a, **kw: EnergyForecast._retrain_cb(fake, *a, **kw)
+        EnergyForecast._maybe_startup_retrain(fake)
+        for callback, _delay in fake.scheduled:  # grows while the callbacks run
+            callback({})
+        assert fake._retrain.call_count == 3
+        assert [delay for _cb, delay in fake.scheduled] == [3600, 3600]
+        assert fake._reported_health == ("a",)
+        assert any(r.levelname == "ERROR" and "after 3 attempts" in r.getMessage() for r in caplog.records)
+
+    def test_no_retry_after_a_successful_forced_retrain(self):
+        fake = self._fake()
+        fake._ml_model.retrain_reasons.side_effect = [["x"], ["x"], []]  # startup check, before, after
+        fake._retrain_cb = MagicMock()
+        EnergyForecast._maybe_startup_retrain(fake)
+        fake._retrain_cb.assert_called_once()
+        assert fake.scheduled == []
+
+    def test_scheduled_retry_stops_if_healed_meanwhile(self):
+        fake = self._fake()
+        fake._retrain_cb = MagicMock()
+        fake._forced_startup_retrain({})
+        fake._retrain_cb.assert_not_called()
 
 
 class TestUpdateCheckScheduling:

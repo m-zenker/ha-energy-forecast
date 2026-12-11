@@ -28,6 +28,7 @@ MAX_TOTAL_BYTES = 1_000_000_000
 _TMP_MAX_AGE_S = 3600
 _KINDS = ("retrain", "predict")
 _SIDE_DIRS = (".ref", ".pre")  # model-file dirs stored next to a retrain capture
+MODEL_PACKAGES = ("sklearn", "lightgbm")  # their objects are pickled into the model files
 
 
 def library_versions() -> dict[str, str]:
@@ -39,6 +40,20 @@ def library_versions() -> dict[str, str]:
         except Exception:
             out[key] = "missing"
     return out
+
+
+def version_changes(saved: dict[str, str], current: dict[str, str] | None = None) -> list[str]:
+    """Model packages whose major.minor version differs, like ``"sklearn 1.9.1 -> 1.10.0"``.
+
+    "missing" against a version is a change (the engine differs then); a package absent from *saved* is not.
+    """
+    if current is None:
+        current = library_versions()
+    return [
+        f"{pkg} {saved[pkg]} -> {current[pkg]}"
+        for pkg in MODEL_PACKAGES
+        if pkg in saved and pkg in current and saved[pkg].split(".")[:2] != current[pkg].split(".")[:2]
+    ]
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:

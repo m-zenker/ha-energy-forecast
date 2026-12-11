@@ -1,8 +1,8 @@
 # Backtest kit
 
 Replays the real `EnergyForecastModel.train()` / `predict()` under declarative **arms** and compares each arm with a
-`base` arm. Use it to test a feature, transform or train-kwarg change before shipping it. It never touches HA, and
-`scripts/deploy.py` doesn't upload it.
+`base` arm. Use it to test a feature, transform or train-kwarg change before shipping it. It only reads from HA,
+except that the shadow runner reports its failures there. `scripts/deploy.py` doesn't upload it.
 
 Data comes from `data/`, pulled from HA with `scripts/pull_ha_data.py`. The archive weather cache is
 `data/regime_backtest_weather.pkl`.
@@ -232,6 +232,37 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   listing parity failures. Arm code is hashed (`walkforward.py`, `regime_arms.py`, `shadow.py`, `capture_replay.py`,
   `env.py`): any edit there makes the window mixed, so delete `rows/` and let it replay.
 - `backtest/shadow_nightly.sh` pulls new captures and runs this. It takes a lock and keeps 30 logs.
+- `backtest/shadow_guard.py` runs around it. Before the run it compares this env with the versions of the newest predict
+  capture and skips the run if scikit-learn or LightGBM differ (exit 3, see "Library versions"). After the run it
+  reports the exit code to HA if `EM_HA_TOKEN` is set:
+
+  | Exit code | Notification |
+  |---|---|
+  | 0 | dismisses `hef_shadow` |
+  | 1 (capture or pull failed), 3 (versions), 137 (out of memory), other | creates `hef_shadow` |
+  | 2 (base did not reproduce live) | creates `hef_shadow_parity`, which only you dismiss |
+
+## Library versions
+
+The live add-on, the replay env (`ha-energy-forecast-live`), the test env and CI use the same scikit-learn and LightGBM
+versions, currently scikit-learn 1.10.0 and LightGBM 4.7.0. A model pickled by one scikit-learn version may not load, or
+may predict differently, under another. A replay then no longer shows what live served, so `capture_frame.load_model`
+raises `IncompleteModelError` and the shadow run is skipped.
+
+To upgrade, in one session:
+1. Let the shadow run catch up.
+2. Change the pins in the add-on's `python_packages` and restart it.
+3. Confirm the startup retrain in the log (`Startup retrain forced`).
+4. Clone the replay env for the older captures, then update the replay env, the test env and the CI pins.
+   `mamba create --clone` leaves out pip packages: install those from the old env's `pip list --format=freeze`.
+5. Check that the next shadow run exits 0.
+
+After an upgrade that was not planned like this, the origins between the last shadow run and the restart (normally one
+or two) fail parity once and stay out of the scoring.
+
+- Captures up to 2026-12-09 18:01Z were served with scikit-learn 1.9.1 and need `ha-energy-forecast-live-sk191`. They
+  also predate the origin-known fills: reproducing them needs `ORIGIN_KNOWN_FILLS = False`.
+- Never add an arm to rows logged under other versions: `shadow.run` reuses the old parity value for them.
 
 ## EM decision rule
 

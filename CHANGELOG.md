@@ -10,6 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `backtest/shadow_guard.py`, `backtest/shadow_nightly.sh` — the shadow runner now compares its scikit-learn and LightGBM versions with those of the newest live capture and skips the run if they differ, because its results would not match live. It also reports failed runs as a Home Assistant notification when `EM_HA_TOKEN` is set. Backtest tooling, nothing to deploy.
+
 - `backtest/experiments/origin_known_fills.py` — backtest tool for the new handling of not-yet-known consumption (see Changed). It runs the walk-forward with the change on and off, scores the two against each other, and can show which of the two reproduces a captured live forecast. It does not touch the running app.
 
 - `backtest/hourly_shape.py` — read-only backtest that decides whether ha-energy-manager should split each 3 h load block across its hours by the hourly forecast shape instead of evenly. It replays live predict captures at a 24 h lead against actuals and passes only if the shaped split's hourly error is at least 3 % lower over at least 14 days. First run (31 days): 2.1 % lower, so the gate fails and em keeps the even split.
@@ -23,6 +25,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
 
 ### Fixed
+
+- `apps/energy_forecast/model.py`, `apps/energy_forecast/clustering.py`, `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/capture.py` — **a part of the saved model that cannot be loaded is no longer ignored.** Packages that are not pinned can change on any restart, and a new scikit-learn version may not read the old model files. Until now the daily-pattern part could go missing this way without a log line, and the forecast ran without it until the next retrain. For the main model the same error would have stopped the app from starting.
+  - Every part that fails to load is logged as a warning.
+  - The app retrains at startup when a part is missing, or when scikit-learn or LightGBM changed since the last training (major or minor version), even if the last retrain was less than 6 hours ago. If that does not help, it tries again after an hour, at most three times per start.
+  - While something is missing, or the daily-pattern part loads but cannot predict, Home Assistant shows the notification "HA Energy Forecast: model incomplete". It disappears once the model is complete again.
+  - A rollback (`energy_forecast_rollback_model`) first checks that the archived model can be loaded and otherwise keeps the current one.
+  - No configuration change is needed. The first start after this update does not retrain because of the version check, as older models do not store their versions.
+
+- `backtest/capture_frame.py`, `backtest/audit_features.py` — replays of captured models now stop, or skip the capture and say so, when part of the model cannot be loaded in the current environment. Before, they reported values that live never served.
 
 - `scripts/deploy.py` — the deploy now waits for AppDaemon to come back after the restart instead of exiting right away with "ready in ~2 minutes". It reads the add-on log every 10 s until AppDaemon logs `App initialization complete` after the restart (at most 180 s), then lists ERROR/CRITICAL lines from after the restart (the add-on is shared, so lines may come from ha-energy-manager apps). Prints `AppDaemon started` or `NOT READY after 180s` (exit 0 either way; a slow start is inconclusive), exits 1 on a CRITICAL line. `--no-wait` keeps the old behaviour (restart and exit).
 

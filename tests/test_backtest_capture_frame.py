@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from backtest.capture_frame import SERVE_PAST, CaptureFrame, predict, train
+from backtest.capture_frame import SERVE_PAST, CaptureFrame, IncompleteModelError, load_model, predict, train
 from backtest.walkforward import ARMS, WfArm, retrain_days, run_arm
 from tests._backtest_synth import synthetic_energy, synthetic_weather
 
@@ -228,3 +228,14 @@ def test_only_rows_before_cutoff(frame, tmp_path, monkeypatch):
     assert len(seen) == len(trained) == 2
     for ts, (cutoff, kw) in zip(seen, trained, strict=True):
         assert ts < cutoff and kw["energy_df"]["gross_kwh"].eq(7.0).all() and kw["drop_features"] == ("x",)
+
+
+def test_load_model_raises_on_unloadable_part(frame, tmp_path):
+    _, model_dir = train(
+        frame, frame.end + pd.Timedelta(hours=1), tmp_path, train_kwargs={"enable_regimes": True, "regime_count": 3}
+    )
+    model, work = load_model(model_dir, tmp_path)
+    assert model.model is not None and work != model_dir
+    (model_dir / "regime_model.pkl").write_bytes(b"not a pickle")
+    with pytest.raises(IncompleteModelError, match="regime_model.*Library versions"):
+        load_model(model_dir, tmp_path)

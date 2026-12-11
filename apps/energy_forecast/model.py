@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 
     from .physics import ThermalPhysicsModel
 
-from . import clustering
+from . import capture, clustering
 from .const import (
     APPLIANCE_HI_PERCENTILE,
     APPLIANCE_MAX_WINDOW_HOURS,
@@ -193,6 +193,14 @@ def _verify_hash(path: Path) -> bool:
     expected = hash_path.read_text().strip()
     actual = hashlib.sha256(path.read_bytes()).hexdigest()
     return actual == expected
+
+
+def _read_pickle(path: Path) -> Any:
+    """Unpickle *path* after its hash check; raises on any failure."""
+    if not _verify_hash(path):
+        raise ValueError(f"integrity check failed for {path.name}")
+    with open(path, "rb") as fh:
+        return pickle.load(fh)
 
 
 def _try_import_lgbm() -> Any | None:
@@ -340,6 +348,11 @@ class EnergyForecastModel:
         self._regime_model: clustering.RegimePredictor | None = None
         # Per-date regime label/probabilities from the last _prepare_prediction_X call (log only, never a feature)
         self._last_regime_info: dict[date, dict] = {}
+
+        # Load health: what is missing from the forecast, and which versions trained the model
+        self.load_failures: dict[str, str] = {}  # model part -> error, until its file is rewritten
+        self.trained_versions: dict[str, str] = {}  # empty for models saved before versions were stored
+        self.regime_serve_error: str | None = None  # the last prediction had to do without (part of) the regime model
 
         # Recent weather tail — last 400h stored at training time so that
         # temp_lag_168h / temp_lag_336h are computable at prediction time
@@ -1148,6 +1161,7 @@ class EnergyForecastModel:
             )
 
         # ── Daily Regime Profile Prediction ──────────────────────────────────
+        self.regime_serve_error = None
         if self._regime_model and self._clusterer and "regime_kwh" in self.feature_cols:
             try:
                 # 1. Prepare daily features for Today and Tomorrow
@@ -1169,6 +1183,7 @@ class EnergyForecastModel:
                 )
 
                 # 2. Predict regime IDs
+                self._regime_model.last_error = None
                 predicted_labels = self._regime_model.predict(daily_features)
 
                 # 2b. Class probabilities: feed the production regime log (prediction-neutral) and,
@@ -1188,7 +1203,17 @@ class EnergyForecastModel:
                     except Exception as _exc:  # noqa: BLE001
                         _proba_df = None
                         self._last_regime_info = {}
-                        _LOGGER.warning("Regime info capture failed (log only): %s", _exc)
+                        if self._regime_mode == "soft_oof":  # falls back to hard labels: the forecast changes
+                            self.regime_serve_error = f"{type(_exc).__name__}: {_exc}"
+                            _LOGGER.warning("Regime probabilities failed, using hard labels: %s", _exc)
+                        else:
+                            _LOGGER.warning("Regime info capture failed (log only): %s", _exc)
+
+                # The predictor catches its own errors. Report one only if it changed regime_kwh, and not when every
+                # day was dropped for missing weather: a retrain would not help there.
+                _degraded = _proba_df is None if self._regime_mode == "soft_oof" else (predicted_labels < 0).any()
+                if _degraded and self._regime_model.last_error and not daily_features.empty:
+                    self.regime_serve_error = self._regime_model.last_error
 
                 # 3. Populate regime_kwh column (vectorized)
                 # Mirror training ffill so partial/gap days get a filled label
@@ -1205,6 +1230,7 @@ class EnergyForecastModel:
                 _LOGGER.warning(f"Regime prediction failed during forecast: {e}")
                 feat_df["regime_kwh"] = 0.0
                 self._last_regime_info = {}
+                self.regime_serve_error = f"{type(e).__name__}: {e}"
         else:
             feat_df["regime_kwh"] = 0.0
 
@@ -1566,6 +1592,23 @@ class EnergyForecastModel:
             return float("inf")
         return (datetime.now() - self.last_trained).total_seconds() / 3600
 
+    def _relevant_load_failures(self) -> list[str]:
+        """Load failures that affect the forecast: regime parts do not count while regimes are disabled."""
+        # With unreadable metadata _enable_regimes is only the default, so nothing is left out then.
+        skip = () if self._enable_regimes or "meta" in self.load_failures else ("clusterer", "regime_model")
+        return [f"{part}: {error}" for part, error in self.load_failures.items() if part not in skip]
+
+    def retrain_reasons(self) -> list[str]:
+        """Why the saved model should be replaced now: unloadable parts, then changed library versions."""
+        return self._relevant_load_failures() + capture.version_changes(self.trained_versions)
+
+    def health_problems(self) -> list[str]:
+        """What the forecast is missing: unloadable parts, then a regime model that fails to predict."""
+        problems = self._relevant_load_failures()
+        if self.regime_serve_error is not None:
+            problems.append(f"regime prediction: {self.regime_serve_error}")
+        return problems
+
     # ── Persistence ───────────────────────────────────────────────────────────
 
     def _archive_current(self) -> None:
@@ -1608,7 +1651,7 @@ class EnergyForecastModel:
     def rollback_model(self) -> bool:
         """Restore model files from the most recent archive and reload in-memory state.
 
-        Returns True on success, False when no archive exists (no-op).
+        Returns True on success, False when no archive exists or its main model cannot be loaded (no-op).
         Logs a WARNING naming the archive snapshot being restored from.
         """
         try:
@@ -1620,6 +1663,18 @@ class EnergyForecastModel:
                 _LOGGER.warning("rollback_model: no archive available — nothing to restore.")
                 return False
             latest = dirs[-1]
+            for name in (self._model_path.name, self._meta_path.name):
+                try:
+                    _read_pickle(latest / name)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.error(
+                        "rollback_model: %s in archive %s cannot be loaded (%s: %s) — keeping the current model.",
+                        name,
+                        latest.name,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return False
             _LOGGER.warning("rollback_model: restoring from archive %s", latest.name)
             for src in latest.iterdir():
                 shutil.copy2(src, self._model_dir / src.name)
@@ -1634,16 +1689,25 @@ class EnergyForecastModel:
         with open(self._model_path, "wb") as fh:
             pickle.dump(self.model, fh)
         _write_hash(self._model_path)
+        self.load_failures.pop("model", None)  # a failure ends only when its own file is rewritten
 
         # Save regime components if present
         if self._clusterer:
             with open(self._model_dir / "clusterer.pkl", "wb") as fh:
                 pickle.dump(self._clusterer, fh)
+            self.load_failures.pop("clusterer", None)
         if self._regime_model:
             with open(self._model_dir / "regime_model.pkl", "wb") as fh:
                 pickle.dump(self._regime_model, fh)
+            self.load_failures.pop("regime_model", None)
+        elif self._enable_regimes:
+            # Training gave no regime model: an old file (kept in the archive) must not come back on restart
+            (self._model_dir / "regime_model.pkl").unlink(missing_ok=True)
+            self.load_failures.pop("regime_model", None)
 
+        self.trained_versions = capture.library_versions()
         meta = {
+            "library_versions": self.trained_versions,
             "feature_cols": self.feature_cols,
             "drop_features": list(self._drop_features),
             "last_trained": self.last_trained,
@@ -1671,32 +1735,26 @@ class EnergyForecastModel:
         with open(self._meta_path, "wb") as fh:
             pickle.dump(meta, fh)
         _write_hash(self._meta_path)
+        self.load_failures.pop("meta", None)
 
     def _save_quantile_models(self) -> None:
-        for path, mdl in [
-            (self._model_q10_path, self._model_q10),
-            (self._model_q90_path, self._model_q90),
+        for part, path, mdl in [
+            ("q10", self._model_q10_path, self._model_q10),
+            ("q90", self._model_q90_path, self._model_q90),
         ]:
             if mdl is not None:
                 with open(path, "wb") as fh:
                     pickle.dump(mdl, fh)
                 _write_hash(path)
+                self.load_failures.pop(part, None)
 
     def _load_quantile_models(self) -> None:
-        for path, attr in [
-            (self._model_q10_path, "_model_q10"),
-            (self._model_q90_path, "_model_q90"),
+        for part, path, attr in [
+            ("q10", self._model_q10_path, "_model_q10"),
+            ("q90", self._model_q90_path, "_model_q90"),
         ]:
-            if not path.exists():
-                continue
-            if not _verify_hash(path):
-                _LOGGER.warning("Quantile model integrity check failed (%s) — discarding.", path)
-                continue
-            try:
-                with open(path, "rb") as fh:
-                    setattr(self, attr, pickle.load(fh))
-            except (pickle.UnpicklingError, EOFError, OSError) as exc:
-                _LOGGER.warning("Could not load quantile model %s: %s", path.name, exc)
+            if path.exists():
+                setattr(self, attr, self._load_part(part, path))
         self._load_interval_correction()
 
     def _calibrate_intervals(self, X_cal: pd.DataFrame, y_cal_log: np.ndarray) -> None:
@@ -2069,74 +2127,69 @@ class EnergyForecastModel:
         )
         return tau_result
 
+    def _load_part(self, part: str, path: Path) -> Any | None:
+        """Unpickle one model file. A failure is recorded in load_failures and logged, never raised."""
+        try:
+            return _read_pickle(path)
+        except Exception as exc:  # noqa: BLE001  (a library upgrade can raise anything, e.g. TypeError)
+            self.load_failures[part] = f"{type(exc).__name__}: {exc}"
+            _LOGGER.warning(
+                "Could not load model part %s (%s) — it is unavailable until the next retrain.",
+                part,
+                self.load_failures[part],
+            )
+            return None
+
     def _load(self) -> None:
+        self.load_failures = {}
+        self.trained_versions = {}
         if self._model_path.exists():
-            if not _verify_hash(self._model_path):
-                _LOGGER.warning(
-                    "Model file integrity check failed (%s) — discarding, will retrain.",
-                    self._model_path,
-                )
-            else:
-                try:
-                    with open(self._model_path, "rb") as fh:
-                        self.model = pickle.load(fh)
-                except (pickle.UnpicklingError, EOFError, OSError) as exc:
-                    _LOGGER.warning("Could not load saved model: %s", exc)
+            self.model = self._load_part("model", self._model_path)
 
         if self._meta_path.exists():
-            if not _verify_hash(self._meta_path):
-                _LOGGER.warning(
-                    "Model metadata integrity check failed (%s) — discarding.",
-                    self._meta_path,
-                )
+            meta = self._load_part("meta", self._meta_path)
+            if meta is None:
+                self.model = None  # must not be served without its own feature list
             else:
-                try:
-                    with open(self._meta_path, "rb") as fh:
-                        meta = pickle.load(fh)
-                    self.feature_cols = meta.get("feature_cols", _FEATURES_BASE)
-                    self._drop_features = tuple(meta.get("drop_features", []))
-                    self.last_trained = meta.get("last_trained", datetime.min)
-                    self.last_mae = meta.get("last_mae")
-                    self.last_cv_mae = meta.get("last_cv_mae")
-                    self.engine = meta.get("engine", "unknown")
-                    self._feature_medians = meta.get("feature_medians", {})
-                    self._feature_medians_by_how = meta.get("feature_medians_by_how", {})
-                    self._log_transform = meta.get("log_transform", False)
-                    self._canton = meta.get("canton", None)
-                    self._country = meta.get("country", "CH")
-                    self._likely_ev_hours = meta.get("likely_ev_hours", set())
-                    self._sub_sensor_prefixes = meta.get("sub_sensor_prefixes", [])
-                    self._tau_hours = meta.get("tau_hours", None)
-                    self._tau_anchor_hours = meta.get("tau_anchor_hours", None)
-                    self._tau_anchor_ts = meta.get("tau_anchor_ts", None)
-                    self._tau_long_anchor_hours = meta.get("tau_long_anchor_hours", None)
-                    self._tau_long_anchor_ts = meta.get("tau_long_anchor_ts", None)
-                    self._enable_regimes = meta.get("enable_regimes", False)
-                    self._regime_count = meta.get("regime_count", 5)
-                    self._regime_mode = meta.get("regime_mode", "hard")
-                    self._weather_tail = meta.get("weather_tail", None)
-                    self._heating_buffer_smooth_h = meta.get("heating_buffer_smooth_h", 0)
-                except (pickle.UnpicklingError, EOFError, OSError) as exc:
-                    _LOGGER.warning("Could not load model metadata: %s", exc)
+                self.feature_cols = meta.get("feature_cols", _FEATURES_BASE)
+                self._drop_features = tuple(meta.get("drop_features", []))
+                self.last_trained = meta.get("last_trained", datetime.min)
+                self.last_mae = meta.get("last_mae")
+                self.last_cv_mae = meta.get("last_cv_mae")
+                self.engine = meta.get("engine", "unknown")
+                self._feature_medians = meta.get("feature_medians", {})
+                self._feature_medians_by_how = meta.get("feature_medians_by_how", {})
+                self._log_transform = meta.get("log_transform", False)
+                self._canton = meta.get("canton", None)
+                self._country = meta.get("country", "CH")
+                self._likely_ev_hours = meta.get("likely_ev_hours", set())
+                self._sub_sensor_prefixes = meta.get("sub_sensor_prefixes", [])
+                self._tau_hours = meta.get("tau_hours", None)
+                self._tau_anchor_hours = meta.get("tau_anchor_hours", None)
+                self._tau_anchor_ts = meta.get("tau_anchor_ts", None)
+                self._tau_long_anchor_hours = meta.get("tau_long_anchor_hours", None)
+                self._tau_long_anchor_ts = meta.get("tau_long_anchor_ts", None)
+                self._enable_regimes = meta.get("enable_regimes", False)
+                self._regime_count = meta.get("regime_count", 5)
+                self._regime_mode = meta.get("regime_mode", "hard")
+                self._weather_tail = meta.get("weather_tail", None)
+                self._heating_buffer_smooth_h = meta.get("heating_buffer_smooth_h", 0)
+                self.trained_versions = meta.get("library_versions", {})
 
         # Load regime models if they exist
         c_path = self._model_dir / "clusterer.pkl"
         if c_path.exists():
-            try:
-                with open(c_path, "rb") as fh:
-                    self._clusterer = pickle.load(fh)
-            except Exception:
-                self._clusterer = None
+            self._clusterer = self._load_part("clusterer", c_path)
         r_path = self._model_dir / "regime_model.pkl"
         if r_path.exists():
-            try:
-                with open(r_path, "rb") as fh:
-                    self._regime_model = pickle.load(fh)
-            except Exception:
-                self._regime_model = None
+            self._regime_model = self._load_part("regime_model", r_path)
 
         self._load_quantile_models()
         self._load_signatures()
+
+        changes = capture.version_changes(self.trained_versions)
+        if changes:
+            _LOGGER.warning("The model was trained with other library versions: %s.", ", ".join(changes))
 
 
 def _prepare_daily_regime_features(
