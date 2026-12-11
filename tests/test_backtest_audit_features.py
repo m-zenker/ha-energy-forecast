@@ -12,7 +12,10 @@ from backtest.capture_frame import IncompleteModelError
 
 
 class _StubModel:
+    regime_serve_error = None
+
     def _prepare_prediction_X(self, tag):
+        self.regime_serve_error = "ValueError: y" if tag == "cannot predict" else None
         return pd.date_range("2026-01-01", periods=48, freq="h"), pd.DataFrame({"tag": [tag] * 48})
 
 
@@ -54,6 +57,13 @@ def test_incomplete_model_is_tried_once(captures, tmp_path, capsys):
     assert audit_features.served_features(tmp_path, tmp_path).empty
     assert loads == ["bad.ref"]
     assert "skipped 2 of 2 captures" in capsys.readouterr().out
+
+
+def test_served_features_skips_a_regime_model_that_cannot_predict(captures, tmp_path, capsys):
+    captures({"a": "good.ref", "cannot predict": "good.ref"})
+    assert set(audit_features.served_features(tmp_path, tmp_path)["tag"]) == {"a"}
+    out = capsys.readouterr().out
+    assert "skipped 1 of 2 captures" in out and "ValueError: y" in out
 
 
 def test_nothing_is_printed_when_all_models_load(captures, tmp_path, capsys):

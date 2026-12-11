@@ -69,7 +69,8 @@ def trained_features(frame: CaptureFrame, work_root: Path, seed_dir: Path | None
 def served_features(root: Path, work_root: Path) -> pd.DataFrame:
     """Feature rows as served: one block of 48 per predict capture, with ``ts`` and ``lead``.
 
-    Captures whose model loads incompletely are skipped and counted: their features would not be what live served.
+    Captures whose model does not load or predict completely are skipped and counted: their features would not be
+    what live served.
     """
     from energy_forecast import capture
 
@@ -93,11 +94,15 @@ def served_features(root: Path, work_root: Path) -> pd.DataFrame:
         payload, _ = capture.load_capture(root, "predict", sc["capture_id"])
         with frozen_now(payload["now_local"], TZ):
             hours, X = model._prepare_prediction_X(**copy.deepcopy(payload["predict_kwargs"]))
+        if model.regime_serve_error:
+            skipped += 1
+            reason = reason or model.regime_serve_error
+            continue
         X = X.copy()
         X["ts"], X["lead"] = pd.DatetimeIndex(hours), np.arange(len(X))
         blocks.append(X)
     if skipped:
-        print(f"skipped {skipped} of {total} captures, their model loads incompletely here; first: {reason}")
+        print(f"skipped {skipped} of {total} captures, their model does not work fully here; first: {reason}")
     return pd.concat(blocks, ignore_index=True) if blocks else pd.DataFrame()
 
 

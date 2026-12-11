@@ -1183,6 +1183,7 @@ class EnergyForecastModel:
                 )
 
                 # 2. Predict regime IDs
+                self._regime_model.last_error = None
                 predicted_labels = self._regime_model.predict(daily_features)
 
                 # 2b. Class probabilities: feed the production regime log (prediction-neutral) and,
@@ -1207,6 +1208,12 @@ class EnergyForecastModel:
                             _LOGGER.warning("Regime probabilities failed, using hard labels: %s", _exc)
                         else:
                             _LOGGER.warning("Regime info capture failed (log only): %s", _exc)
+
+                # The predictor catches its own errors. Report one only if it changed regime_kwh, and not when every
+                # day was dropped for missing weather: a retrain would not help there.
+                _degraded = _proba_df is None if self._regime_mode == "soft_oof" else (predicted_labels < 0).any()
+                if _degraded and self._regime_model.last_error and not daily_features.empty:
+                    self.regime_serve_error = self._regime_model.last_error
 
                 # 3. Populate regime_kwh column (vectorized)
                 # Mirror training ffill so partial/gap days get a filled label

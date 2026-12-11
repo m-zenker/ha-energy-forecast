@@ -277,7 +277,7 @@ This configuration is also available as [`ha_appdaemon_config.yaml`](ha_appdaemo
 | `scikit-learn` ≥ 1.4.0 | Required — GBR fallback engine + Daily Regime Clustering |
 | `lightgbm` ≥ 4.7.0, < 5.0 | Optional — primary engine; uses the `eval_X`/`eval_y` fit API (replaces deprecated `eval_set`) |
 
-Unpinned packages can change on any restart. If a new scikit-learn or LightGBM version cannot load the saved model, the app retrains at startup. To avoid the change, pin exact versions in `python_packages`, e.g. `scikit-learn==1.10.0`.
+Unpinned packages can change on any restart. The app retrains at startup when scikit-learn or LightGBM changed to another major or minor version, or when a part of the saved model cannot be loaded. To avoid the change, pin exact versions in `python_packages`, e.g. `scikit-learn==1.10.0`.
 
 ---
 

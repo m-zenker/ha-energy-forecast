@@ -7884,3 +7884,34 @@ class TestModelLoadHealth:
         m._regime_model = None  # the regime block is skipped
         m._prepare_prediction_X(fc, None, None)
         assert m.regime_serve_error is None
+
+    def _break_forest(self, m: EnergyForecastModel) -> None:
+        """The forest unpickled but cannot predict; RegimePredictor catches that itself."""
+        del m._regime_model.model.estimators_
+
+    @pytest.mark.parametrize("mode", ["soft_oof", "hard"])
+    def test_forest_that_loads_but_cannot_predict_is_reported(self, d, mode):
+        m = EnergyForecastModel(d)
+        m._regime_mode = mode
+        self._break_forest(m)
+        _, X = m._prepare_prediction_X(self._forecast_df(), None, None)[:2]
+        assert (X["regime_kwh"] == 0).all()
+        assert "estimators_" in m.regime_serve_error
+        assert any("estimators_" in p for p in m.health_problems())
+
+    def test_missing_weather_is_not_a_model_problem(self, d):
+        """A day without temperatures fails in the forest too, but a retrain would not help."""
+        m = EnergyForecastModel(d)
+        fc = self._forecast_df()
+        fc["temp_c"] = np.nan
+        m._prepare_prediction_X(fc, None, None)
+        assert m.health_problems() == []
+
+    def test_unfitted_regime_predictor_is_not_a_problem(self, d):
+        """Too little history for a regime model is by design, not a fault."""
+        from energy_forecast import clustering
+
+        m = EnergyForecastModel(d)
+        m._regime_model = clustering.RegimePredictor()
+        m._prepare_prediction_X(self._forecast_df(), None, None)
+        assert m.health_problems() == []
