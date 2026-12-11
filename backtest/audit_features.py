@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .capture_frame import CaptureFrame, load_model, train
+from .capture_frame import CaptureFrame, IncompleteModelError, load_model, train
 from .capture_replay import reference_dir_for
 from .env import TZ, frozen_now
 
@@ -67,23 +67,37 @@ def trained_features(frame: CaptureFrame, work_root: Path, seed_dir: Path | None
 
 
 def served_features(root: Path, work_root: Path) -> pd.DataFrame:
-    """Feature rows as served: one block of 48 per predict capture, with ``ts`` and ``lead``."""
+    """Feature rows as served: one block of 48 per predict capture, with ``ts`` and ``lead``.
+
+    Captures whose model loads incompletely are skipped and counted: their features would not be what live served.
+    """
     from energy_forecast import capture
 
     blocks, models = [], {}
+    total, skipped, reason = 0, 0, None
     for sc in capture.list_captures(root, "predict"):
         ref = reference_dir_for(Path(root), sc)
         if sc.get("retrain_in_progress") or ref is None:
             continue
-        payload, _ = capture.load_capture(root, "predict", sc["capture_id"])
+        total += 1
         if ref not in models:
-            models[ref] = load_model(ref, work_root)
-        model, work = models[ref]
+            try:
+                models[ref], _ = load_model(ref, work_root)
+            except IncompleteModelError as exc:
+                models[ref] = None
+                reason = reason or exc
+        model = models[ref]
+        if model is None:
+            skipped += 1
+            continue
+        payload, _ = capture.load_capture(root, "predict", sc["capture_id"])
         with frozen_now(payload["now_local"], TZ):
             hours, X = model._prepare_prediction_X(**copy.deepcopy(payload["predict_kwargs"]))
         X = X.copy()
         X["ts"], X["lead"] = pd.DatetimeIndex(hours), np.arange(len(X))
         blocks.append(X)
+    if skipped:
+        print(f"skipped {skipped} of {total} captures, their model loads incompletely here; first: {reason}")
     return pd.concat(blocks, ignore_index=True) if blocks else pd.DataFrame()
 
 
@@ -125,6 +139,9 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="wf_") as tmp:
         model, trained = trained_features(frame, Path(tmp))
         served = served_features(args.captures_dir, Path(tmp))
+    if served.empty:
+        print("no usable predict capture, nothing to compare")
+        return 1
     booster = model.model.booster_
     gain = pd.Series(booster.feature_importance("gain"), index=model.feature_cols)
     table = compare(served, trained, 100 * gain / gain.sum())

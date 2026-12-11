@@ -218,13 +218,26 @@ def _copy_files(src: Path, dst: Path) -> None:
             shutil.copy2(p, dst / p.name)
 
 
+class IncompleteModelError(RuntimeError):
+    """A saved model has parts this env cannot load, so its forecast would differ from what live served."""
+
+
 def load_model(model_dir: Path, work_root: Path, model_init: dict | None = None):
-    """Load saved model files from a copy under *work_root* (the source dir is never written)."""
+    """Load saved model files from a copy under *work_root* (the source dir is never written).
+
+    Raises IncompleteModelError if a part the forecast needs cannot be loaded.
+    """
     from energy_forecast.model import EnergyForecastModel
 
     work = Path(tempfile.mkdtemp(prefix="wf_", dir=work_root))
     _copy_files(model_dir, work)
-    return EnergyForecastModel(work, **(model_init or {"timezone": TZ})), work
+    model = EnergyForecastModel(work, **(model_init or {"timezone": TZ}))
+    if problems := model.health_problems():
+        raise IncompleteModelError(
+            f"{Path(model_dir).name}: {'; '.join(problems)}. Use an env that matches the capture's `versions` "
+            '(backtest/README.md, section "Library versions").'
+        )
+    return model, work
 
 
 def train(
