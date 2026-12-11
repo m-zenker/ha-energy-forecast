@@ -242,6 +242,28 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   | 1 (capture or pull failed), 3 (versions), 137 (out of memory), other | creates `hef_shadow` |
   | 2 (base did not reproduce live) | creates `hef_shadow_parity`, which only you dismiss |
 
+## Library versions
+
+The live add-on, the replay env (`ha-energy-forecast-live`), the test env and CI use the same scikit-learn and LightGBM
+versions, currently scikit-learn 1.10.0 and LightGBM 4.7.0. A model pickled by one scikit-learn version may not load, or
+may predict differently, under another. A replay then no longer shows what live served, so `capture_frame.load_model`
+raises `IncompleteModelError` and the shadow run is skipped.
+
+To upgrade, in one session:
+1. Let the shadow run catch up.
+2. Change the pins in the add-on's `python_packages` and restart it.
+3. Confirm the startup retrain in the log (`Startup retrain forced`).
+4. Clone the replay env for the older captures, then update the replay env, the test env and the CI pins.
+   `mamba create --clone` leaves out pip packages: install those from the old env's `pip list --format=freeze`.
+5. Check that the next shadow run exits 0.
+
+After an upgrade that was not planned like this, the origins between the last shadow run and the restart (normally one
+or two) fail parity once and stay out of the scoring.
+
+- Captures up to 2026-12-09 18:01Z were served with scikit-learn 1.9.1 and need `ha-energy-forecast-live-sk191`. They
+  also predate the origin-known fills: reproducing them needs `ORIGIN_KNOWN_FILLS = False`.
+- Never add an arm to rows logged under other versions: `shadow.run` reuses the old parity value for them.
+
 ## EM decision rule
 
 The rule that decides between shadow arms (owner-approved 2026-12-01). It replaces `shadow_verdict` (#120) and
