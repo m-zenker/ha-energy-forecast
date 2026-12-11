@@ -466,7 +466,7 @@ def test_clusterer_pkl_corruption_recovery(tmp_path):
     clusterer_path = tmp_path / "clusterer.pkl"
     clusterer_path.write_bytes(b"not-valid-pickle-data")
 
-    # _load() should silently fall back to None
+    # _load() falls back to None and records the failure
     m = EnergyForecastModel(tmp_path)
     # The model dir exists but has no valid model; EnergyForecastModel._load() is called in __init__
     assert m._clusterer is None, "Corrupt clusterer.pkl should result in _clusterer=None, not an exception"

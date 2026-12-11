@@ -66,6 +66,9 @@ _LOGGER = logging.getLogger("energy_forecast")
 RETRAIN_INTERVAL_S = 168 * 3600  # weekly
 STARTUP_RETRAIN_MIN_GAP_HOURS = 6  # skip the unconditional startup retrain if one already
 # happened this recently (e.g. a crash-loop restart)
+FORCED_RETRAIN_MAX_ATTEMPTS = 3  # per start, when a model part is missing or library versions changed;
+FORCED_RETRAIN_RETRY_S = 3600  # bounded, because every retrain also moves τ
+MODEL_HEALTH_NOTIFICATION_ID = "hef_model_health"
 MIN_HISTORY_HOURS = 48
 BLOCK_SLOTS = [f"{h:02d}_{h + 3:02d}" for h in range(0, 24, 3)]
 ATTRIBUTION = "HA Energy Forecast — LightGBM + MeteoSwiss/Open-Meteo"
@@ -631,6 +634,8 @@ class EnergyForecast(hass.Hass):
         )
         self._seed_adaptive_cooldown()
         self._lock = threading.Lock()
+        self._reported_health: tuple[str, ...] | None = None  # problems HA was last told about; None = never
+        self._forced_retrain_attempts = 0
 
         self.listen_event(self._retrain_cb, "RELOAD_ENERGY_MODEL")
         self.listen_event(self._rollback_model_cb, "energy_forecast_rollback_model")
@@ -1225,6 +1230,7 @@ class EnergyForecast(hass.Hass):
             _LOGGER.error("Retraining failed: %s\n%s", exc, traceback.format_exc())
         finally:
             self._lock.release()
+        self._report_model_health()
 
     def _rollback_model_cb(self, event_name=None, data=None, kwargs=None) -> None:
         """Restore the previous model snapshot and refresh sensors."""
@@ -1239,6 +1245,34 @@ class EnergyForecast(hass.Hass):
             _LOGGER.error("Model rollback failed: %s", exc)
         finally:
             self._lock.release()
+        self._report_model_health()
+
+    def _report_model_health(self) -> None:
+        """Keep one HA notification in step with what the forecast is missing. Never raises."""
+        try:
+            problems = tuple(self._ml_model.health_problems())
+            if problems == self._reported_health:
+                return
+            if problems:
+                lead = "There is no forecast" if self._ml_model.model is None else "The forecast is running without"
+                result = self.call_service(
+                    "persistent_notification/create",
+                    title="HA Energy Forecast: model incomplete",
+                    message=f"{lead}: {'; '.join(problems)}. The event RELOAD_ENERGY_MODEL starts a retrain.",
+                    notification_id=MODEL_HEALTH_NOTIFICATION_ID,
+                )
+            else:
+                result = self.call_service(
+                    "persistent_notification/dismiss", notification_id=MODEL_HEALTH_NOTIFICATION_ID
+                )
+            # AppDaemon logs most errors instead of raising them, and returns None while HA is disconnected.
+            # Not sent: keep the old state, so the next report sends again (harmless, the id is fixed).
+            if result is None or (isinstance(result, dict) and result.get("success") is False):
+                _LOGGER.debug("Model health notification not sent: %s", result)
+                return
+            self._reported_health = problems
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Model health report failed: %s", exc)
 
     def _last_trained_local(self) -> datetime:
         """self._ml_model.last_trained as naive wall-clock time in the app's time zone.
@@ -1280,8 +1314,16 @@ class EnergyForecast(hass.Hass):
         after a genuine code deploy will run on the previous model until the next
         scheduled/adaptive retrain — an acceptable trade-off given the model changes slowly
         week to week, and RELOAD_ENERGY_MODEL remains available for an explicit forced reload.
+
+        The gap does not apply when a model part could not be loaded or the library versions changed.
         """
         import pandas as pd
+
+        reasons = self._ml_model.retrain_reasons()
+        if reasons:
+            _LOGGER.warning("Startup retrain forced: %s", "; ".join(reasons))
+            self._forced_startup_retrain()
+            return
 
         last_local = self._last_trained_local()
         if last_local != datetime.min:
@@ -1295,6 +1337,26 @@ class EnergyForecast(hass.Hass):
                 )
                 return
         self._retrain_cb(event_name, data, kwargs)
+
+    def _forced_startup_retrain(self, kwargs=None) -> None:
+        """Retrain until nothing calls for it any more, at most FORCED_RETRAIN_MAX_ATTEMPTS times per start.
+
+        An attempt can fail, be skipped for missing history (HA not ready after a host reboot) or find the lock busy.
+        """
+        if not self._ml_model.retrain_reasons():
+            return
+        self._forced_retrain_attempts += 1
+        self._retrain_cb()
+        left = "; ".join(self._ml_model.retrain_reasons())
+        if not left:
+            return
+        if self._forced_retrain_attempts < FORCED_RETRAIN_MAX_ATTEMPTS:
+            _LOGGER.warning(
+                "Forced retrain did not help yet (%s) — trying again in %d s.", left, FORCED_RETRAIN_RETRY_S
+            )
+            self.run_in(self._forced_startup_retrain, FORCED_RETRAIN_RETRY_S)
+        else:
+            _LOGGER.error("Forced retrain gave up after %d attempts: %s", self._forced_retrain_attempts, left)
 
     def _get_scenario_cb(self, namespace: str, domain: str, service: str, kwargs: dict) -> None:
         """AppDaemon service callback: energy_forecast/get_scenario.
@@ -1500,6 +1562,7 @@ class EnergyForecast(hass.Hass):
 
     def _update_cb(self, event_name=None, data=None, kwargs=None) -> None:
         if self._ml_model.model is None:
+            self._report_model_health()
             return
         # No lock: prediction reads self._ml_model.model via atomic Python attribute
         # access (GIL). _retrain_cb replaces it atomically at the end of train().
@@ -1508,6 +1571,7 @@ class EnergyForecast(hass.Hass):
             self._update_sensors()
         except Exception as exc:  # noqa: BLE001
             _LOGGER.error("Sensor update failed: %s", exc, exc_info=True)
+        self._report_model_health()
 
     # ── Physics sensor history fetch (physics-ml-hybrid) ─────────────────────
 
