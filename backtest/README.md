@@ -1,8 +1,8 @@
 # Backtest kit
 
 Replays the real `EnergyForecastModel.train()` / `predict()` under declarative **arms** and compares each arm with a
-`base` arm. Use it to test a feature, transform or train-kwarg change before shipping it. It never touches HA, and
-`scripts/deploy.py` doesn't upload it.
+`base` arm. Use it to test a feature, transform or train-kwarg change before shipping it. It only reads from HA,
+except that the shadow runner reports its failures there. `scripts/deploy.py` doesn't upload it.
 
 Data comes from `data/`, pulled from HA with `scripts/pull_ha_data.py`. The archive weather cache is
 `data/regime_backtest_weather.pkl`.
@@ -232,6 +232,15 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   listing parity failures. Arm code is hashed (`walkforward.py`, `regime_arms.py`, `shadow.py`, `capture_replay.py`,
   `env.py`): any edit there makes the window mixed, so delete `rows/` and let it replay.
 - `backtest/shadow_nightly.sh` pulls new captures and runs this. It takes a lock and keeps 30 logs.
+- `backtest/shadow_guard.py` runs around it. Before the run it compares this env with the versions of the newest predict
+  capture and skips the run if scikit-learn or LightGBM differ (exit 3, see "Library versions"). After the run it
+  reports the exit code to HA if `EM_HA_TOKEN` is set:
+
+  | Exit code | Notification |
+  |---|---|
+  | 0 | dismisses `hef_shadow` |
+  | 1 (capture or pull failed), 3 (versions), 137 (out of memory), other | creates `hef_shadow` |
+  | 2 (base did not reproduce live) | creates `hef_shadow_parity`, which only you dismiss |
 
 ## EM decision rule
 
