@@ -271,8 +271,13 @@ The rule that decides between shadow arms (owner-approved 2026-12-01). It replac
 
 ```bash
 PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m backtest.em_score \
-    data/captures --out data/backtest/shadow [--out data/backtest/shadow_combo] [--since 2026-11-26]
+    data/captures --out data/backtest/shadow [--out data/backtest/shadow_combo] [--since 2026-11-26] \
+    [--origin-since "2026-12-10 20:06"]
 ```
+
+`--since` is the first target day. `--origin-since` (local time, inclusive) also drops runs issued before it. Use it
+after a ship: the 48 h horizon lets runs from before the ship forecast days after it. All rows left after both filters
+must carry one arm code. Rows outside the window do not count.
 
 Why: ha-energy-manager reads hef only as 3 h blocks. Price timing splits a block evenly into hours, and `next_1h`
 is only logged. Its decisions add errors up over two windows:
