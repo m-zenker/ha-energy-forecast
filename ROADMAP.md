@@ -311,7 +311,7 @@ Training subtracts a DHW override delta for every non-cancelled entry in `overri
 
 ### #134 — Wire the Live Outdoor Temperature Into the Forecast (added 2026-12-12)
 
-**Priority:** Low. **Status:** estimated 2026-12-12, not planned.
+**Priority:** Low. **Status:** estimated 2026-12-12. Timing (owner 2026-12-12): a `livetemp` shadow arm after the 12-25 readings (check C-2026-12-25-HEF-134), at least 4 weeks of shadow days, verdict about early February 2027; ship only after v1.0 and the higher-value queue (`droptp_nb`, keep-NaN-lag flip, `noss` / `hint`).
 
 **Source:** 2026-12-12 bias investigation. `_retrain` passes `outdoor_df=None` (since v1.0.0), so `outdoor_temp_live` / `temp_bias` are never trained. The bias-fade blend (`_build_prediction_temp_df`, `SENSOR_FULL_TRUST_HOURS` / `SENSOR_BLEND_HOURS`) therefore never runs: replaying capture `20261212T200105Z` with `live_temp` −5 / +5 / None changes the 48 h forecast by exactly 0.0. The configured sensor is also the wrong one. Kermi reads +3.2 °C warm against MeteoSwiss station KOP (`swissweather` integration), Netatmo outdoor +1.0 °C, and Open-Meteo training temperatures sit within 0.1 °C of KOP (`memory/reference_outdoor_temp_sources.md`).
 
