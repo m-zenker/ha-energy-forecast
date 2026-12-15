@@ -197,7 +197,7 @@ def guardrails(table: pd.DataFrame, win: pd.DataFrame, arm: str, days: Sequence,
     tn = t[t.index.get_level_values("day").isin(newest_days)]
     out["mae3_newest"] = rel(tn.xs(arm, level="arm")["mae3"], tn.xs("base", level="arm")["mae3"]) if len(tn) else np.nan
     checks = [out[k] <= TOL[k] for k in TOL if np.isfinite(out[k])]
-    out["pass"] = bool(all(checks) and not out["new_trade"])
+    out["pass"] = bool(all(checks))  # new_trade is report-only (amendment B, owner 2026-12-15)
     return out
 
 

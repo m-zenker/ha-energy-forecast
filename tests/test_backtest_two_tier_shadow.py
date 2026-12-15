@@ -148,3 +148,26 @@ def test_epochs_mechanical(monkeypatch):
         (pd.Timestamp("2027-01-05"), "v4"),
     ]
     assert tts.epochs(deploys) == [pd.Timestamp("2026-12-10"), pd.Timestamp("2027-01-05")]
+
+
+def test_sign_flip_with_smaller_window_bias_passes_guardrails():
+    days = list(pd.date_range("2026-12-16", periods=10, freq="D"))
+    idx = lambda a: pd.MultiIndex.from_product([[a], days], names=["arm", "day"])  # noqa: E731
+    table = pd.concat(
+        [
+            pd.DataFrame({"mae3": 1.0, "bias": 2.0, "cold": True}, index=idx("base")),
+            pd.DataFrame({"mae3": 0.9, "bias": 1.0, "cold": True}, index=idx("C")),
+        ]
+    )
+    win = pd.concat(
+        [
+            pd.DataFrame({"bias_day": 0.5, "bias_night": 1.8}, index=idx("base")),
+            pd.DataFrame({"bias_day": -0.3, "bias_night": 1.3}, index=idx("C")),  # day flips sign, |bias| shrinks
+        ]
+    )
+    g = tts.guardrails(table, win, "C", days, days)
+    assert g["new_trade"] is True  # still reported
+    assert g["pass"]
+    worse = win.copy()
+    worse.loc[("C", slice(None)), "bias_night"] = 1.9  # night |bias| +5.6 % > 2.0 % tolerance
+    assert not tts.guardrails(table, worse, "C", days, days)["pass"]
