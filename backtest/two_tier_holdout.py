@@ -76,6 +76,27 @@ def window_table(x: pd.DataFrame) -> pd.DataFrame:
     return t.rename(columns={"d": "bias_day", "n": "bias_night"})
 
 
+def window_guardrail(win: pd.DataFrame, arm: str, ref: str = "base", floor_arm: str = "jit") -> dict:
+    """Guardrail 3: no new opposite-sign day/night pair, and each window's mean |bias| change vs *ref* within that
+    window's own *floor_arm* change (the pre-registered "beyond floor" for the same metric)."""
+
+    def mean_abs(name: str, k: str) -> float:
+        return float(win.xs(name, level="arm")[k].abs().mean())
+
+    def d_pct(name: str, k: str) -> float:
+        return 100 * (mean_abs(name, k) / mean_abs(ref, k) - 1)
+
+    keys = ("bias_day", "bias_night")
+    wa, wr = win.xs(arm, level="arm").mean(), win.xs(ref, level="arm").mean()
+    trade = bool(
+        np.sign(wa["bias_day"]) * np.sign(wa["bias_night"]) < 0 <= np.sign(wr["bias_day"]) * np.sign(wr["bias_night"])
+    )
+    floors = {k: abs(d_pct(floor_arm, k)) for k in keys}
+    d_abs = {k: d_pct(arm, k) for k in keys}
+    ok = not trade and all(d_abs[k] <= floors[k] for k in keys)
+    return {"arm": wa.to_dict(), "base": wr.to_dict(), "d_abs_pct": d_abs, "floors": floors, "pass": bool(ok)}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     import holidays as hd
 
@@ -117,24 +138,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     for arm in FINALISTS:
         p3 = pct(table, arm, "mae3")
         cold = pct(cold_days, arm, "abs_bias")
-        wa, wr = win.xs(arm, level="arm").mean(), win.xs("base", level="arm").mean()
-        trade = (
-            np.sign(wa["bias_day"]) * np.sign(wa["bias_night"])
-            < 0
-            <= np.sign(wr["bias_day"]) * np.sign(wr["bias_night"])
-        )
-        d_abs = {
-            k: 100 * (win.xs(arm, level="arm")[k].abs().mean() / win.xs("base", level="arm")[k].abs().mean() - 1)
-            for k in ("bias_day", "bias_night")
-        }
+        wg = window_guardrail(win, arm)
         g1 = not np.isfinite(cold["pct"]) or cold["pct"] <= floors["cold_abs_bias"]
         g2 = p3["pct"] <= floors["mae3"]  # holdout A is entirely current season
-        g3 = (not trade) and all(v <= floors["abs_bias"] for v in d_abs.values())
+        g3 = wg["pass"]
         passed = bool(p3["pct"] <= 2.0 and p3["lo"] < 5.0 and g1 and g2 and g3)
         res["arms"][arm] = {
             "mae3": p3,
             "cold_abs_bias": cold,
-            "windows": {"arm": wa.to_dict(), "base": wr.to_dict(), "d_abs_pct": d_abs},
+            "windows": wg,
             "cold_gate": ws.cold_gate(summ.loc[arm]),
             "guardrails": {"g1": bool(g1), "g2": bool(g2), "g3": bool(g3)},
             "pass": passed,

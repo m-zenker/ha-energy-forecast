@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from backtest.two_tier_holdout import apply_c_to_wf, window_table
 
@@ -71,3 +72,22 @@ def test_window_table_day_night():
     w = window_table(x)
     assert w.loc[("a", pd.Timestamp("2026-02-11")), "bias_day"] == 9.0
     assert w.loc[("a", pd.Timestamp("2026-02-11")), "bias_night"] == 0.0
+
+
+def test_window_guardrail_uses_each_windows_own_jit_floor():
+    from backtest.two_tier_holdout import window_guardrail
+
+    days = pd.date_range("2026-11-16", periods=10, freq="D")
+
+    def arm(name, day_b, night_b):
+        idx = pd.MultiIndex.from_product([[name], days], names=["arm", "day"])
+        return pd.DataFrame({"bias_day": day_b, "bias_night": night_b}, index=idx)
+
+    # jit: day |bias| +20 %, night +0.5 % → night floor 0.5 %; daily-|bias| floor would be irrelevant
+    win = pd.concat([arm("base", 1.0, 1.0), arm("jit", 1.2, 1.005), arm("C", 1.0, 1.015)])
+    g = window_guardrail(win, "C")
+    assert g["floors"]["bias_night"] == pytest.approx(0.5)
+    assert g["d_abs_pct"]["bias_night"] == pytest.approx(1.5)
+    assert not g["pass"]
+    win_ok = pd.concat([arm("base", 1.0, 1.0), arm("jit", 1.2, 1.005), arm("C", 1.1, 0.99)])
+    assert window_guardrail(win_ok, "C")["pass"]
