@@ -32,6 +32,7 @@ from . import (
 )
 from .arms import feature_drop
 from .capture_frame import SERVE_PAST, CaptureFrame, predict, train
+from .experiments.two_tier import SHORT_LAGS, b0_lag_patch
 
 # isort: split
 from energy_forecast import model as ef_model
@@ -69,6 +70,7 @@ ARMS: dict[str, WfArm] = {
         WfArm("weekly_gap", every_days=7, live_frame=True),
         # #123 item 1 through the live constant (C-2026-12-02-HEF-3); s1 = the EM rule's seed noise arm
         WfArm("keeplag", patch=lambda: _keeplag_on()),
+        WfArm("B0", drop=SHORT_LAGS, patch=b0_lag_patch),  # two-tier programme: no short lags
         WfArm("s1", patch=lambda: env.lgbm_seed(1)),
         WfArm("keeplag_s1", patch=lambda: _compose(_keeplag_on, lambda: env.lgbm_seed(1))()),
     )
