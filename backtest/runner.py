@@ -105,6 +105,7 @@ def _row(arm, fold, day, origin, cold, a: pd.Series, p: pd.Series, n: pd.Series 
         naive_mae3=naive_mae3,
         bias=float(err.sum() * 24 / m.sum()),
         pred=p.where(m).to_numpy(dtype=float),
+        pred_raw=p.to_numpy(dtype=float),  # unmasked: reconciliation needs the full-day sum
         ts0=day,
     )
 

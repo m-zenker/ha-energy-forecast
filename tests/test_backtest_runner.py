@@ -191,3 +191,16 @@ def test_arm_patch_wraps_train_and_gets_fold_and_weather(synth):
     rows = run_arm(Arm("p", patch=patch), synth.fold, synth.inputs, synth.weather, DEFAULTS, origins=(6,))
     assert seen[0] == ("f", len(synth.weather)) and seen[1:] == ["enter", "exit"]
     assert len(rows) > 0
+
+
+def test_row_keeps_unmasked_pred_raw():
+    from backtest.runner import _row
+
+    idx = pd.date_range("2026-01-10", periods=24, freq="h")
+    a = pd.Series(1.0, index=idx)
+    a.iloc[[3, 7]] = np.nan
+    p = pd.Series(np.arange(24, dtype=float) / 10, index=idx)
+    row = _row(Arm("base"), SimpleNamespace(name="f"), idx[0], 18, False, a, p)
+    assert np.isnan(row["pred"]).sum() == 2
+    assert np.isfinite(row["pred_raw"]).all()
+    np.testing.assert_allclose(row["pred_raw"], p.to_numpy())
