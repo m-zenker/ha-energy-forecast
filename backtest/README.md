@@ -242,6 +242,25 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   | 1 (capture or pull failed), 3 (versions), 137 (out of memory), other | creates `hef_shadow` |
   | 2 (base did not reproduce live) | creates `hef_shadow_parity`, which only you dismiss |
 
+## Two-tier programme (daily anchor C, short-lag-free B0)
+
+Pre-registered in `backtest/experiments/two_tier_prereg.md`. Dev runs stop at 2026-11-15; holdout A
+(2026-11-16 → 12-13) is scored once, only for finalists.
+
+```bash
+/home/jovyan/my_envs/ha-energy-forecast/bin/python -m backtest two_tier --no-fetch --seeds 1 2 \
+    --out data/backtest/two_tier_dev.pkl
+/home/jovyan/my_envs/ha-energy-forecast/bin/python -m backtest.two_tier_score data/backtest/two_tier_dev.pkl \
+    --out data/analysis/two-tier-sim/
+```
+
+- C arms are post-processing on the base rows (`pred_raw`, unmasked): `backtest/daily_anchor.py` fits a ridge
+  degree-day model per fold (`live`: 90-day half-life, `drift`: 30-heating-day half-life) and reconciles each full
+  heating day toward `0.5·daily + 0.5·Σhourly` (`prop` scales every hour, `heat` adds to cold hours only).
+- `B0` drops `lag_1h/2h/6h/12h` (feature drop + `LAG_HOURS` patch; the walk-forward has the same `WfArm`).
+- The scorer prints segment tables (ALL / COLD / WARM / current season / ≤ 6 °C / 6–10 °C) and writes the
+  pre-registered verdicts and holdout-B power (`two_tier_dev_verdicts.json`).
+
 ## Library versions
 
 The live add-on, the replay env (`ha-energy-forecast-live`), the test env and CI use the same scikit-learn and LightGBM
