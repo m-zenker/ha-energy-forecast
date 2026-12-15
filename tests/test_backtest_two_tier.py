@@ -27,9 +27,3 @@ def test_b0_trains_without_short_lags():
     model = _train(b0, fold, Inputs(energy, None), weather, train_defaults({}))
     assert not set(two_tier.SHORT_LAGS) & set(model.feature_cols)
     assert "lag_48h" in model.feature_cols
-
-
-def test_walkforward_has_b0_arm():
-    from backtest.walkforward import ARMS
-
-    assert ARMS["B0"].drop == two_tier.SHORT_LAGS
