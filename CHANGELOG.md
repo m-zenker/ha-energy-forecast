@@ -10,6 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `backtest/experiments/chronos_baseline.py` — offline benchmark that compares the LightGBM forecast with pretrained forecasting models used without any training on this house (Chronos-2 with weather and calendar inputs, Chronos-Bolt on consumption history only). It reuses the forecast times of two earlier backtest windows and scores all arms with the existing backtest scorers. The models run in a separate Python env with PyTorch, so neither project env gains a dependency. The steps are documented in `backtest/README.md`. Backtest tooling, nothing to deploy.
+
 - `backtest/shadow_guard.py`, `backtest/shadow_nightly.sh` — the shadow runner now compares its scikit-learn and LightGBM versions with those of the newest live capture and skips the run if they differ, because its results would not match live. It also reports failed runs as a Home Assistant notification when `EM_HA_TOKEN` is set. Backtest tooling, nothing to deploy.
 
 - `backtest/experiments/origin_known_fills.py` — backtest tool for the new handling of not-yet-known consumption (see Changed). It runs the walk-forward with the change on and off, scores the two against each other, and can show which of the two reproduces a captured live forecast. It does not touch the running app.

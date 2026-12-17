@@ -375,3 +375,22 @@ naming the days it could not classify. Run it from the repo root or a worktree r
 
 After a ship/reject decision made on these folds, score the next ≥ 14 new days once, as a holdout, before treating
 the result as settled.
+
+## Zero-shot Chronos baseline
+
+How far is the tuned LightGBM ahead of a generic pretrained forecaster (Chronos-2 with weather and calendar
+covariates, Chronos-Bolt on load history only)? Reuses the origins and `base` rows of two finished walk-forward
+windows (2026-01-07..04-01 with noise arm `s1`, 2026-11-08..12-15 with `jit`). torch lives in its own env
+(`/home/jovyan/my_envs/hef-chronos`: CPU torch + `chronos-forecasting`), so the steps hop envs:
+
+```bash
+LIVE=/home/jovyan/my_envs/ha-energy-forecast-live/bin/python; X="-m backtest.experiments.chronos_baseline"
+PYTHONPATH=apps:. $LIVE $X export data/captures --out data/backtest/chronos \
+    --rows data/backtest/rescore_on_fills_0108_0331/base/wf_base_0108_0331.pkl \
+           data/backtest/wf_two_tier_holdoutA/wf_base_1109_1213.pkl
+PYTHONPATH=. /home/jovyan/my_envs/hef-chronos/bin/python $X run data/backtest/chronos
+PYTHONPATH=apps:. $LIVE $X score data/backtest/chronos data/captures
+```
+
+`score` prints the `wf_score` summary, `paired` mae3 / daily_abs against `base` and the em_score report, plus an
+`ens` arm (hourly mean of `base` and `chronos2`). The pre-registered reading is in the module docstring.
