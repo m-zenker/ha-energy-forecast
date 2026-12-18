@@ -1,6 +1,6 @@
 # Plan: publish forecast history on the hourly sensor (2026-12-18)
 
-Base: `train/next`. Size: S. Status: DRAFT, independently reviewed 2026-12-18 (findings applied below), not approved (no `OWNER-APPROVED` line, policy §4). Risk tags: UI (new sensor attribute), BEHAVIOUR none, CONFIG-STEP none. hef deploys before the EM dashboard change that reads it (EM `docs/superpowers/plans/2026-12-18-apex-forecast-charts.md`).
+Base: `train/next`. Size: S. Status: approved. OWNER-APPROVED docs/superpowers/plans/2026-12-18-forecast-history-attribute.md 2026-12-18 (independently reviewed, findings applied below). Risk tags: UI (new sensor attribute), BEHAVIOUR none, CONFIG-STEP none. hef deploys before the EM dashboard change that reads it (EM `docs/superpowers/plans/2026-12-18-apex-forecast-charts.md`).
 
 ## Why
 The EM dashboard consumption chart should show, for past hours, what happened and what was forecast. The stored actuals are **baseline consumption on the training-target basis** (sub-meters and wallbox EV kWh subtracted, `_scoring_actuals` energy_forecast.py:3937-3961; EV-excluded hours are evicted, so they are `null`), not what the house drew in total. The forecast is the **first stored forecast for that hour, at most 25 h ahead** (`_accumulate_pred_history` :4196-4216, keep-first), the same stored value `mae_7d`/`mae_30d` score (`accuracy.paired_errors`, `_compute_live_mae`). No single HA sensor can provide either, so hef publishes them. The EM chart must label the actual "Basisverbrauch (ohne EV, Geräte)".
