@@ -2605,6 +2605,12 @@ class EnergyForecast(hass.Hass):
             aggregated.update(_accuracy_windows(self._pred_history, self._actuals_history, now_ts))
         except Exception as exc:  # never let the new metrics stop the forecast publish
             _LOGGER.warning("Accuracy metrics failed: %s", exc)
+        try:
+            aggregated["forecast_history"] = _forecast_history(
+                self._pred_history, self._actuals_history, now_ts, self._timezone, self._actuals_on_target_basis
+            )
+        except Exception as exc:  # history must never stop the forecast publish
+            _LOGGER.warning("Forecast history failed: %s", exc)
         aggregated["is_anomaly"] = is_anomaly
         aggregated["anomaly_residual"] = anomaly_residual
         aggregated["anomaly_std"] = anomaly_std
@@ -3048,6 +3054,10 @@ class EnergyForecast(hass.Hass):
                 "last_trained": base_attrs["last_trained"],
                 "forecast": hourly_records,
             }
+            forecast_history = data.get("forecast_history")
+            if forecast_history is not None:
+                hourly_attrs["history"] = forecast_history["records"]
+                hourly_attrs["history_basis"] = forecast_history["basis"]
             if self._mqtt_discovery:
                 self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
                 self._mqtt_publish_sensor_attributes("energy_forecast_hourly", hourly_attrs)
@@ -4030,6 +4040,38 @@ def _hourly_records(p_times: Any, p_vals: Any, timezone: str) -> list[dict[str, 
         kwh = round(float(value), 3) if math.isfinite(value) else 0.0
         records.append({"start": start.isoformat(), "kwh": kwh})
     return records
+
+
+def _forecast_history(
+    pred_history: dict, actuals_history: dict, now_ts: Any, timezone: str, on_target_basis: bool
+) -> dict[str, Any]:
+    """Last 48 complete hours of stored day-ahead forecast vs actual, as ``{"records", "basis"}``.
+
+    ``forecast_day_ahead`` is the first stored forecast for the hour (keep-first, at most 25 h ahead, as scored by
+    mae_7d); ``actual`` is the baseline (training-target basis) consumption, null for EV-excluded hours. While the
+    actuals are still on the legacy gross basis every ``actual`` is null and ``basis`` is ``"raw"``. Hours are
+    paired like ``accuracy.paired_errors`` and never padded or zero-filled. ``start`` follows the ``_hourly_records``
+    DST rule: the spring-forward hour is dropped and the single naive autumn 02:00 maps to its first (DST) occurrence.
+    """
+    import pandas as pd
+
+    end = now_ts.floor("1h")
+    pred = accuracy._hourly_series(pred_history)
+    actual = accuracy._hourly_series(actuals_history) if on_target_basis else pd.Series(dtype=float)
+    hours = pred.index.union(actual.index).sort_values()
+    hours = hours[(hours >= end - pd.Timedelta(hours=48)) & (hours < end)]
+    starts = pd.DatetimeIndex(hours).tz_localize(timezone, nonexistent="NaT", ambiguous=True)
+
+    def _val(series: Any, hour: Any) -> float | None:
+        v = series.get(hour)
+        return None if v is None or not math.isfinite(v) else round(float(v), 3)
+
+    records = [
+        {"start": start.isoformat(), "forecast_day_ahead": _val(pred, hour), "actual": _val(actual, hour)}
+        for hour, start in zip(hours, starts, strict=True)
+        if not pd.isna(start)
+    ]
+    return {"records": records, "basis": "target" if on_target_basis else "raw"}
 
 
 def _blend_today_totals(
