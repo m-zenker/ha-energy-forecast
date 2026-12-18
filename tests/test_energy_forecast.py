@@ -32,6 +32,7 @@ from energy_forecast.energy_forecast import (
     _ev_mae_excluded_hours,
     _ev_sensor_kwh_by_hour,
     _fit_band_calibration,
+    _forecast_history,
     _hourly_records,
     _log_band_status,
     _subtract_sub_sensors,
@@ -5894,6 +5895,27 @@ class TestUpdateSensorsActualsBasis:
         assert len(msgs) == 1 and "kaboom" in msgs[0]
         assert stub.set_state_calls, "forecast publish must still happen"
 
+    def test_history_failure_logs_warning_and_does_not_propagate(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        import energy_forecast.energy_forecast as ef_mod
+
+        def boom(*a, **kw):
+            raise RuntimeError("histboom")
+
+        monkeypatch.setattr(ef_mod, "_forecast_history", boom)
+        stub = self._setup(monkeypatch, tmp_path)
+        stub._actuals_on_target_basis = True
+        stub._actuals_history = {}
+        self._serve(47, 1, {"sensor.sub_a": 1.0})
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            ef_mod.EnergyForecast._update_sensors(stub)  # must not raise
+        msgs = [r.getMessage() for r in caplog.records if "Forecast history failed" in r.getMessage()]
+        assert len(msgs) == 1 and "histboom" in msgs[0]
+        assert stub.set_state_calls, "forecast publish must still happen"
+
 
 class TestRetrainEvCachePathBug:
     """Regression test for GitHub discussion #15 (2026-07-10): configuring
@@ -6509,3 +6531,134 @@ class TestUpdateSensorsWeatherOutage:
             EnergyForecast._update_sensors(stub)  # degraded again -> INFO
         levels = [r.levelno for r in caplog.records if "No usable weather forecast" in r.getMessage()]
         assert levels == [logging.WARNING, logging.WARNING, logging.INFO]
+
+
+# ── Forecast history attribute on the hourly sensor ──────────────────────────
+
+
+class TestForecastHistory:
+    NOW = pd.Timestamp("2026-12-10 12:30")
+
+    @staticmethod
+    def _h(ts: str) -> pd.Timestamp:
+        return pd.Timestamp(ts)
+
+    def _hist(self, pred, actual, now=None, basis=True):
+        return _forecast_history(pred, actual, now or self.NOW, "Europe/Zurich", basis)
+
+    def test_pairs_forecast_and_actual_with_offsets(self):
+        h = self._h("2026-12-10 10:00")
+        out = self._hist({h: 1.23456}, {h: 2.0})
+        assert out["basis"] == "target"
+        assert out["records"] == [{"start": "2026-12-10T10:00:00+01:00", "forecast_day_ahead": 1.235, "actual": 2.0}]
+
+    def test_hour_with_actual_but_no_pred_has_null_forecast(self):
+        h = self._h("2026-12-10 10:00")
+        rec = self._hist({}, {h: 2.0})["records"]
+        assert rec == [{"start": "2026-12-10T10:00:00+01:00", "forecast_day_ahead": None, "actual": 2.0}]
+
+    def test_ev_excluded_hour_has_null_actual_but_forecast(self):
+        h = self._h("2026-12-10 10:00")
+        rec = self._hist({h: 1.0}, {})["records"]
+        assert rec == [{"start": "2026-12-10T10:00:00+01:00", "forecast_day_ahead": 1.0, "actual": None}]
+
+    def test_nan_becomes_none(self):
+        h = self._h("2026-12-10 10:00")
+        rec = self._hist({h: float("nan")}, {h: float("nan")})["records"]
+        assert rec[0]["forecast_day_ahead"] is None and rec[0]["actual"] is None
+
+    def test_keeps_stored_value_via_sub_hour_keys_last_wins_like_accuracy(self):
+        h = self._h("2026-12-10 10:00")
+        rec = self._hist({h: 1.0}, {h + pd.Timedelta(minutes=30): 3.0})["records"]
+        assert rec[0]["actual"] == 3.0 and rec[0]["forecast_day_ahead"] == 1.0
+
+    def test_window_is_last_48_complete_hours_exclusive_of_current(self):
+        pred = {pd.Timestamp("2026-12-08 00:00") + pd.Timedelta(hours=i): float(i) for i in range(80)}
+        recs = self._hist(pred, {})["records"]
+        assert len(recs) == 48
+        assert recs[0]["start"] == "2026-12-08T12:00:00+01:00"
+        assert recs[-1]["start"] == "2026-12-10T11:00:00+01:00"  # 12:00 (current hour) excluded
+
+    def test_fewer_than_48_not_padded(self):
+        pred = {self._h("2026-12-10 09:00") + pd.Timedelta(hours=i): 1.0 for i in range(3)}
+        assert len(self._hist(pred, {})["records"]) == 3
+
+    def test_empty_histories_give_empty_list(self):
+        assert self._hist({}, {})["records"] == []
+
+    def test_raw_basis_nulls_all_actuals(self):
+        h = self._h("2026-12-10 10:00")
+        out = self._hist({h: 1.0}, {h: 2.0}, basis=False)
+        assert out["basis"] == "raw"
+        assert out["records"][0]["actual"] is None and out["records"][0]["forecast_day_ahead"] == 1.0
+
+    def test_spring_forward_hour_dropped_and_offsets_change(self):
+        now = pd.Timestamp("2026-03-29 08:30")
+        hrs = [pd.Timestamp("2026-03-29 00:00") + pd.Timedelta(hours=i) for i in range(8)]  # includes naive 02:00
+        recs = self._hist({h: 1.0 for h in hrs}, {}, now=now)["records"]
+        starts = [r["start"] for r in recs]
+        assert len(recs) == 7
+        assert not any("T02:00" in s for s in starts)
+        assert "2026-03-29T01:00:00+01:00" in starts
+        assert "2026-03-29T03:00:00+02:00" in starts
+
+    def test_autumn_fall_back_hour_collapses_to_one_dst_record(self):
+        now = pd.Timestamp("2026-10-25 06:30")
+        hrs = [pd.Timestamp("2026-10-25 00:00") + pd.Timedelta(hours=i) for i in range(6)]  # naive 02:00 once
+        starts = [r["start"] for r in self._hist({h: 1.0 for h in hrs}, {}, now=now)["records"]]
+        assert starts.count("2026-10-25T02:00:00+02:00") == 1
+        assert "2026-10-25T02:00:00+01:00" not in starts
+        assert "2026-10-25T03:00:00+01:00" in starts
+
+    def test_48_hour_payload_well_under_attribute_limit(self):
+        import json
+
+        pred = {pd.Timestamp("2026-12-08 00:00") + pd.Timedelta(hours=i): 1.2345678 for i in range(80)}
+        act = {k: 2.3456789 for k in pred}
+        out = self._hist(pred, act)
+        attrs = {"forecast": _hourly_records(*_arrays("2026-12-10 12:00", 48), "Europe/Zurich")}
+        attrs["history"] = out["records"]
+        assert len(json.dumps(attrs)) < 12_000
+
+
+class TestPublishHourlyHistory:
+    @staticmethod
+    def _data():
+        data = _hourly_publish_data()
+        data["forecast_history"] = {
+            "records": [{"start": "2026-12-08T13:00:00+01:00", "forecast_day_ahead": 0.5, "actual": None}],
+            "basis": "target",
+        }
+        return data
+
+    def test_native_adds_history_and_basis(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        data = self._data()
+        EnergyForecast._publish(fake, data)
+        attrs = fake._states["sensor.energy_forecast_hourly"]["attributes"]
+        assert attrs["history"] == data["forecast_history"]["records"]
+        assert attrs["history_basis"] == "target"
+        assert attrs["forecast"] == data["hourly_records"]
+
+    def test_mqtt_adds_history_and_basis(self):
+        import json
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=True)
+        data = self._data()
+        EnergyForecast._publish(fake, data)
+        by_topic = {p["topic"]: p["payload"] for p in fake._publishes}
+        attrs = json.loads(by_topic["homeassistant/energy_forecast/sensor/energy_forecast_hourly/attributes"])
+        assert attrs["history"] == data["forecast_history"]["records"]
+        assert attrs["history_basis"] == "target"
+
+    def test_absent_history_adds_no_keys(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        EnergyForecast._publish(fake, _hourly_publish_data())
+        attrs = fake._states["sensor.energy_forecast_hourly"]["attributes"]
+        assert "history" not in attrs and "history_basis" not in attrs
