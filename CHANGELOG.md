@@ -8,6 +8,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `apps/energy_forecast/model.py` — the `lag_24h` / `lag_168h … NaN values — recent_actuals doesn't reach back` WARNING is now logged once per distinct NaN count instead of on every prediction. A burst of `get_scenario` calls (EM's legionella candidate walk scores up to 24 hours back-to-back) previously repeated the identical line 24 times. A changed gap size still warns again. Log-only, no change to predictions.
+
 ### Added
 
 - `apps/energy_forecast/energy_forecast.py` — the hourly forecast sensor (`sensor.ha_energy_forecast_hourly`) now also publishes `history`: the last 48 complete hours as `{start, forecast_day_ahead, actual}` plus `history_basis`. `forecast_day_ahead` is the first stored forecast for that hour (at most 25 h ahead, the value the 7/30-day MAE scores); `actual` is the baseline consumption on the training-target basis (EV and appliance sub-meters subtracted, EV-excluded hours `null`), `null` throughout while the actuals are still on the legacy basis (`history_basis: raw`). Missing hours stay `null` (never zero-filled), the spring-forward hour is dropped, and a failure building the history only logs a warning and never blocks the forecast publish. Additive attribute: the `forecast` attribute and the model are unchanged. Read by the EM dashboard consumption chart (past hours).

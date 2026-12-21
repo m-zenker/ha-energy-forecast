@@ -73,6 +73,9 @@ from .ha_data import residual_ev_rows
 
 _LOGGER = logging.getLogger("energy_forecast")
 
+# lag hours -> (nan_count, horizon) last warned about; see _add_lag_and_rolling_prediction.
+_LAG_NAN_LAST_WARNED: dict[int, tuple[int, int]] = {}
+
 # ── Lag hours used as autoregressive features ─────────────────────────────────
 # All are safe for a 48-hour forecast: target is always ≥1h ahead,
 # so lag_24h for h=+1 points to now-23h — always in the past.
@@ -2334,7 +2337,10 @@ def _add_lag_and_rolling_prediction(future_df: pd.DataFrame, recent_actuals: pd.
         # Only warn for long lags where NaN indicates an actuals coverage gap.
         if lag >= 24:
             nan_count = int(future_df[f"lag_{lag}h"].isna().sum())
-            if nan_count > len(future_df) * 0.5:
+            # Warn once per distinct (nan_count, horizon) per lag: a scenario burst (one
+            # get_scenario call per candidate hour) otherwise repeats the identical line.
+            if nan_count > len(future_df) * 0.5 and _LAG_NAN_LAST_WARNED.get(lag) != (nan_count, len(future_df)):
+                _LAG_NAN_LAST_WARNED[lag] = (nan_count, len(future_df))
                 _LOGGER.warning(
                     "lag_%dh has %d/%d NaN values — recent_actuals doesn't reach "
                     "back %dh; these will be filled with training medians.",
