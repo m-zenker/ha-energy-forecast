@@ -7915,3 +7915,126 @@ class TestModelLoadHealth:
         m._regime_model = clustering.RegimePredictor()
         m._prepare_prediction_X(self._forecast_df(), None, None)
         assert m.health_problems() == []
+
+
+class TestLagNanWarningRateLimit:
+    """A scenario burst (one get_scenario per candidate hour) must not repeat the identical
+    'lag_24h has N/48 NaN values' WARNING; a changed NaN count warns again."""
+
+    @staticmethod
+    def _call(n_actual_hours: int):
+        import pandas as pd
+        from energy_forecast import model as m
+
+        start = pd.Timestamp("2026-12-21 06:00")
+        future = pd.DataFrame({"timestamp": pd.date_range(start, periods=48, freq="h")})
+        past = pd.date_range(start - pd.Timedelta(hours=n_actual_hours), periods=n_actual_hours, freq="h")
+        actuals = pd.DataFrame({"timestamp": past, "gross_kwh": 1.0})
+        return m._add_lag_and_rolling_prediction(future, actuals)
+
+    @staticmethod
+    def _lag_warnings(caplog):
+        return [r for r in caplog.records if r.levelname == "WARNING" and "NaN values" in r.getMessage()]
+
+    def test_repeated_identical_gap_warns_once(self, caplog):
+        import logging
+
+        from energy_forecast import model as m
+
+        m._LAG_NAN_LAST_WARNED.clear()
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            for _ in range(5):
+                self._call(24)
+        warned = self._lag_warnings(caplog)
+        assert len(warned) == len({w.getMessage() for w in warned}) >= 1
+
+    def test_changed_nan_count_warns_again(self, caplog):
+        import logging
+
+        from energy_forecast import model as m
+
+        m._LAG_NAN_LAST_WARNED.clear()
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call(24)
+            first = len(self._lag_warnings(caplog))
+            self._call(24)
+            assert len(self._lag_warnings(caplog)) == first
+            self._call(12)
+            assert len(self._lag_warnings(caplog)) > first
+
+
+class TestLagNanStructuralThreshold:
+    """lag_24h is structurally NaN for 24 of the 48 horizon rows; only a real gap may warn."""
+
+    @pytest.fixture(autouse=True)
+    def _clear_warned(self):
+        from energy_forecast import model as m
+
+        m._LAG_NAN_LAST_WARNED.clear()
+        yield
+        m._LAG_NAN_LAST_WARNED.clear()
+
+    @staticmethod
+    def _actuals(missing_hours: int):
+        start = pd.Timestamp("2026-12-21 06:00")
+        ts = pd.date_range(end=start - pd.Timedelta(hours=1 + missing_hours), periods=400, freq="h")
+        return pd.DataFrame({"timestamp": ts, "gross_kwh": [float(i) for i in range(400)]})
+
+    @classmethod
+    def _call_gap(cls, missing_hours: int, n_future: int = 48):
+        from energy_forecast import model as m
+
+        start = pd.Timestamp("2026-12-21 06:00")
+        future = pd.DataFrame({"timestamp": pd.date_range(start, periods=n_future, freq="h")})
+        return m._add_lag_and_rolling_prediction(future, cls._actuals(missing_hours))
+
+    @staticmethod
+    def _warned(caplog, lag_name):
+        return [r for r in caplog.records if r.levelname == "WARNING" and lag_name in r.getMessage()]
+
+    def test_one_missing_hour_is_silent(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call_gap(1)
+        assert not [r for r in caplog.records if r.levelname == "WARNING" and "NaN values" in r.getMessage()]
+
+    def test_gap_at_threshold_silent_above_warns(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call_gap(12)
+            assert self._warned(caplog, "lag_24h") == []
+            self._call_gap(13)
+        assert len(self._warned(caplog, "lag_24h")) == 1
+
+    def test_real_gap_warns_once(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            for _ in range(3):
+                self._call_gap(24)
+        assert len(self._warned(caplog, "lag_24h")) == 1
+        assert len(self._warned(caplog, "lag_48h")) == 0  # excess 24 is not above the old 24 threshold
+
+    def test_lag_48_gap_below_old_threshold_silent(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call_gap(20)
+        assert self._warned(caplog, "lag_48h") == []
+        assert len(self._warned(caplog, "lag_24h")) == 1
+
+    def test_short_horizon_no_warning_no_exception(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call_gap(0, n_future=12)
+        assert not [r for r in caplog.records if r.levelname == "WARNING" and "NaN values" in r.getMessage()]
+
+    def test_lag_columns_unchanged(self):
+        out = self._call_gap(5)
+        actuals = self._actuals(5)
+        series = actuals.set_index(pd.to_datetime(actuals["timestamp"]))["gross_kwh"].sort_index()
+        expected = series.reindex(out["timestamp"] - pd.Timedelta(hours=24)).values
+        np.testing.assert_array_equal(out["lag_24h"].values, expected)

@@ -73,6 +73,9 @@ from .ha_data import residual_ev_rows
 
 _LOGGER = logging.getLogger("energy_forecast")
 
+# lag hours -> (nan_count, horizon) last warned about; see _add_lag_and_rolling_prediction.
+_LAG_NAN_LAST_WARNED: dict[int, tuple[int, int]] = {}
+
 # ── Lag hours used as autoregressive features ─────────────────────────────────
 # All are safe for a 48-hour forecast: target is always ≥1h ahead,
 # so lag_24h for h=+1 points to now-23h — always in the past.
@@ -2329,19 +2332,27 @@ def _add_lag_and_rolling_prediction(future_df: pd.DataFrame, recent_actuals: pd.
         lag_td = pd.Timedelta(hours=lag)
         lag_times = future_df["timestamp"] - lag_td
         future_df[f"lag_{lag}h"] = actuals.reindex(lag_times).values
-        # Short-horizon lags (lag < 48h) are expected to be NaN for most future
-        # hours — only the first `lag` hours can look up a real past value.
-        # Only warn for long lags where NaN indicates an actuals coverage gap.
+        # Structural NaN: the row at index i looks up t0 + i - lag, which lies at or after
+        # the current hour for i >= lag, so max(0, n - lag) rows are NaN by construction
+        # (24 of 48 for lag_24h). Only NaNs beyond that point to a coverage gap in
+        # recent_actuals; warn when more than half of the remaining rows are missing.
         if lag >= 24:
+            n_rows = len(future_df)
             nan_count = int(future_df[f"lag_{lag}h"].isna().sum())
-            if nan_count > len(future_df) * 0.5:
+            structural = max(0, n_rows - lag)
+            excess = nan_count - structural
+            # Warn once per distinct (nan_count, horizon) per lag: a scenario burst (one
+            # get_scenario call per candidate hour) otherwise repeats the identical line.
+            if excess > 0.5 * (n_rows - structural) and _LAG_NAN_LAST_WARNED.get(lag) != (nan_count, n_rows):
+                _LAG_NAN_LAST_WARNED[lag] = (nan_count, n_rows)
                 _LOGGER.warning(
-                    "lag_%dh has %d/%d NaN values — recent_actuals doesn't reach "
-                    "back %dh; these will be filled with training medians.",
+                    "lag_%dh has %d/%d NaN values (%d expected from the horizon) — recent_actuals "
+                    "is missing %d hour(s) of history; these will be filled with training medians.",
                     lag,
                     nan_count,
-                    len(future_df),
-                    lag,
+                    n_rows,
+                    structural,
+                    excess,
                 )
 
     # ── Rolling stats — sliding window projection ────────────────────────────
