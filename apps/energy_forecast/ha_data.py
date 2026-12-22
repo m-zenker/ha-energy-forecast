@@ -174,7 +174,7 @@ def load_excluded_ranges(
         return []
 
     try:
-        raw = pd.read_csv(path, dtype=str)
+        raw = pd.read_csv(path, dtype=str, index_col=False)  # an extra comma must not shift the columns
     except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         _warn_once(
             logger,
@@ -1272,7 +1272,9 @@ def fetch_climate_history(
         cols = ["timestamp", "current_temperature", "temperature"]
         if "heating_power_request" in raw_ha.columns:
             cols.append("heating_power_request")
-        ha_df = raw_ha[cols].rename(columns={"current_temperature": "current_temp", "temperature": "setpoint"})
+        ha_df = raw_ha.reindex(columns=cols).rename(
+            columns={"current_temperature": "current_temp", "temperature": "setpoint"}
+        )
         df_new = _hourly_climate(ha_df)
     else:
         df_new = pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
@@ -1327,7 +1329,9 @@ def fetch_recent_climate(
         cols = ["timestamp", "current_temperature", "temperature"]
         if "heating_power_request" in raw_ha.columns:
             cols.append("heating_power_request")
-        ha_df = raw_ha[cols].rename(columns={"current_temperature": "current_temp", "temperature": "setpoint"})
+        ha_df = raw_ha.reindex(columns=cols).rename(
+            columns={"current_temperature": "current_temp", "temperature": "setpoint"}
+        )
         df_new = _hourly_climate(ha_df)
     else:
         df_new = pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
@@ -1346,6 +1350,15 @@ def fetch_recent_climate(
         _LOGGER.error(f"Failed to save climate cache {cache_path.name}: {e}")
 
     return combined
+
+
+def _full_hour(ts: pd.Timestamp) -> pd.Timestamp:
+    """Start of the hour of a tz-aware local time. Unlike floor("1h"), works in the repeated clock-change hour."""
+    import pandas as pd
+
+    return ts - pd.Timedelta(
+        minutes=ts.minute, seconds=ts.second, microseconds=ts.microsecond, nanoseconds=ts.nanosecond
+    )
 
 
 def fetch_boolean_entity_history(
@@ -1397,12 +1410,14 @@ def fetch_boolean_entity_history(
         _LOGGER.warning(f"No usable history for away entity {entity_id} — is_away will be 0.")
         return pd.DataFrame(columns=["timestamp", "is_away"])
 
-    events_df = pd.DataFrame(events).sort_values("timestamp").reset_index(drop=True)
+    # Attribute-only updates (GPS, battery) repeat last_changed: keep the last state.
+    events_df = pd.DataFrame(events).sort_values("timestamp", kind="stable")
+    events_df = events_df.drop_duplicates("timestamp", keep="last").reset_index(drop=True)
     ev_ser = events_df.set_index("timestamp")["state"]
 
     # Hourly grid: span from first to last event
-    start = ev_ser.index[0].floor("1h")
-    end = ev_ser.index[-1].floor("1h")
+    start = _full_hour(ev_ser.index[0])
+    end = _full_hour(ev_ser.index[-1])
     hourly = pd.date_range(start, end, freq="1h", tz=timezone)
 
     # Forward-fill state changes onto the grid; hours before first event default to "off"
@@ -1479,12 +1494,14 @@ def fetch_presence_history(
             _LOGGER.warning(f"No usable history for presence entity {entity_id}.")
             continue
 
-        events_df = pd.DataFrame(events).sort_values("timestamp").reset_index(drop=True)
+        # Attribute-only updates (GPS, battery) repeat last_changed: keep the last state.
+        events_df = pd.DataFrame(events).sort_values("timestamp", kind="stable")
+        events_df = events_df.drop_duplicates("timestamp", keep="last").reset_index(drop=True)
         ev_ser = events_df.set_index("timestamp")["state"]
 
         # Hourly grid
-        start = ev_ser.index[0].floor("1h")
-        end = ev_ser.index[-1].floor("1h")
+        start = _full_hour(ev_ser.index[0])
+        end = _full_hour(ev_ser.index[-1])
         hourly = pd.date_range(start, end, freq="1h", tz=timezone)
 
         # Forward-fill state changes; hours before first event default to "not_home"

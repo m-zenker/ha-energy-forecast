@@ -173,7 +173,7 @@ class EnergyHistoryBackfill(hass.Hass):
         if CACHE_PATH.exists():
             try:
                 df_cache = pd.read_csv(CACHE_PATH)
-                ts = pd.to_datetime(df_cache["timestamp"])
+                ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
                 if ts.dt.tz is not None:
                     ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
                 df_cache["timestamp"] = ts
