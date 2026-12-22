@@ -515,10 +515,14 @@ class EnergyForecast(hass.Hass):
         self._heating_temp_on_cfg: float | None = float(_temp_on) if _temp_on is not None else None
         self._heating_temp_off_cfg: float | None = float(_temp_off) if _temp_off is not None else None
         self._heating_thresholds_path = Path(__file__).parent / "models" / "heating_thresholds.json"
+        _saved = heating_season.load_thresholds(self._heating_thresholds_path)
+        if _saved is not None and _saved.source == "config":
+            # Saved while an override was set; the override counts only while it is in apps.yaml.
+            _saved = heating_season.default_thresholds(_saved.label_source)
         self._heating_thresholds = heating_season.resolve_thresholds(
             self._heating_temp_on_cfg,
             self._heating_temp_off_cfg,
-            heating_season.load_thresholds(self._heating_thresholds_path) or heating_season.default_thresholds(),
+            _saved or heating_season.default_thresholds(),
         )
         self._heating_setpoint_on: float = float(self.args.get("heating_setpoint_on", 20.0))
         self._heating_setpoint_off: float = float(self.args.get("heating_setpoint_off", 12.0))
@@ -539,7 +543,16 @@ class EnergyForecast(hass.Hass):
             "heating_curve_points": [[-20, 55.5], [-5, 46.0], [5, 39.5], [20, 25.0]],
             "room_thermostats": [],
         }
-        self._physics_config: dict = {**default_physics_config, **physics_raw}
+        # A key left blank in YAML arrives as None and keeps its default.
+        self._physics_config: dict = {
+            **default_physics_config,
+            **{k: v for k, v in physics_raw.items() if v is not None},
+        }
+        if isinstance(self._physics_config["cop_formula"], dict):
+            self._physics_config["cop_formula"] = {
+                **default_physics_config["cop_formula"],
+                **{k: v for k, v in self._physics_config["cop_formula"].items() if v is not None},
+            }
 
         room_therm_raw = self._physics_config.get("room_thermostats") or []
         self._room_thermostats: list[dict] = []
@@ -822,6 +835,7 @@ class EnergyForecast(hass.Hass):
         try:
             if self._mqtt_discovery:
                 self._mqtt_set_sensor_raw("energy_forecast_setup_status", state)
+                self._mqtt_publish_sensor_attributes("energy_forecast_setup_status", {"missing_packages": missing})
             else:
                 self.set_state(
                     "sensor.energy_forecast_setup_status",
@@ -1089,6 +1103,9 @@ class EnergyForecast(hass.Hass):
             "mdi:check-circle",
             None,
             None,
+            json_attributes_topic=(
+                f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/energy_forecast_setup_status/attributes"
+            ),
         )
         # Forecast totals
         for key, label in [
@@ -2813,7 +2830,7 @@ class EnergyForecast(hass.Hass):
         import pandas as pd
 
         cv_mae = self._ml_model.last_cv_mae
-        if cv_mae is None:
+        if cv_mae is None or self._adaptive_retrain_threshold == 0:  # 0 = disabled
             return
         # Use configured local time (tz-naive) consistent with pipeline timestamps.
         # datetime.now() would use system time, which is UTC in Docker/HA and
