@@ -2908,6 +2908,8 @@ class EnergyForecast(hass.Hass):
         for day in ("today", "tomorrow"):
             for slot in BLOCK_SLOTS:
                 legacy_ids.append(f"sensor.energy_forecast_{day}_{slot}")
+                legacy_ids.append(f"sensor.energy_forecast_{day}_{slot}_10th_pct")
+                legacy_ids.append(f"sensor.energy_forecast_{day}_{slot}_90th_pct")
         # Scenario block sensors
         for slot in BLOCK_SLOTS:
             legacy_ids.append(f"sensor.energy_forecast_scenario_today_{slot}")
