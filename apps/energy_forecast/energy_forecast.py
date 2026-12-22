@@ -3059,8 +3059,9 @@ class EnergyForecast(hass.Hass):
                 hourly_attrs["history"] = forecast_history["records"]
                 hourly_attrs["history_basis"] = forecast_history["basis"]
             if self._mqtt_discovery:
-                self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
+                # Records first: automations trigger on the state and read the records at once.
                 self._mqtt_publish_sensor_attributes("energy_forecast_hourly", hourly_attrs)
+                self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
             else:
                 self.set_state(
                     "sensor.energy_forecast_hourly",
