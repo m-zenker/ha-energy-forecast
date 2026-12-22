@@ -33,6 +33,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `apps/energy_forecast/weather.py` — an SRG-SSR answer without hourly rows now falls back to Open-Meteo cleanly; before, no forecast was published when Open-Meteo was down too.
+
+- `apps/energy_forecast/weather.py` — an SRG-SSR hour without a temperature now falls back to Open-Meteo instead of counting as 0 °C or stopping the update.
+
+- `apps/energy_forecast/weather.py` — null sunshine values from Open-Meteo no longer stop the weather fetch; they are filled with the median.
+
+- `apps/energy_forecast/weather.py` — the archive request is also retried when the connection breaks during the download.
+
 - `backtest/em_score.py` — the EM-rule shadow scorer no longer refuses a window only because older shadow rows outside it were made by an earlier version of the arm code. It now applies `--since` first and checks that the rows left share one arm code. Before, every reading since 2026-12-03 stopped with `rows come from different arm code`. New option `--origin-since` (local time, inclusive) also leaves out forecast runs issued before a given time. Use it after a ship: runs from before the ship look 48 h ahead and would otherwise be scored as if they came from the new code. Backtest tooling, nothing to deploy.
 
 - `apps/energy_forecast/model.py`, `apps/energy_forecast/clustering.py`, `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/capture.py` — **a part of the saved model that cannot be loaded is no longer ignored.** Packages that are not pinned can change on any restart, and a new scikit-learn version may not read the old model files. Until now the daily-pattern part could go missing this way without a log line, and the forecast ran without it until the next retrain. For the main model the same error would have stopped the app from starting.
