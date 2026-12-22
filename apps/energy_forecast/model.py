@@ -1129,7 +1129,7 @@ class EnergyForecastModel:
                 # hold the most recent reading flat across the forecast horizon — same "recent" pattern
                 # used for dhw_recent/climate_recent elsewhere in this method
                 latest_val = float(heating_buffer_temp_recent.sort_values("timestamp")["heating_buffer_temp"].iloc[-1])
-            heating_buffer_temp_series = pd.Series(latest_val, index=pd.DatetimeIndex(forecast_df["timestamp"]))
+            heating_buffer_temp_series = pd.Series(latest_val, index=future_hours)
 
         feat_df = _engineer_features(
             future_df,
