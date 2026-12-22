@@ -835,6 +835,7 @@ class EnergyForecast(hass.Hass):
         try:
             if self._mqtt_discovery:
                 self._mqtt_set_sensor_raw("energy_forecast_setup_status", state)
+                self._mqtt_publish_sensor_attributes("energy_forecast_setup_status", {"missing_packages": missing})
             else:
                 self.set_state(
                     "sensor.energy_forecast_setup_status",
@@ -1102,6 +1103,9 @@ class EnergyForecast(hass.Hass):
             "mdi:check-circle",
             None,
             None,
+            json_attributes_topic=(
+                f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/energy_forecast_setup_status/attributes"
+            ),
         )
         # Forecast totals
         for key, label in [
