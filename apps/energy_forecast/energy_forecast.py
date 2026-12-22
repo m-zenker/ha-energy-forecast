@@ -3537,7 +3537,7 @@ class EnergyForecast(hass.Hass):
                 )
                 ev_vals = np.concatenate(
                     [
-                        np.minimum(ev_rows["kwh"].values, self._ev_charger_kw),
+                        ev_rows["kwh"].values,
                         np.minimum(inferred["gross_kwh"].values, self._ev_charger_kw),
                     ]
                 ).astype(float)
