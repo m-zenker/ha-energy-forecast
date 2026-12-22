@@ -1272,7 +1272,9 @@ def fetch_climate_history(
         cols = ["timestamp", "current_temperature", "temperature"]
         if "heating_power_request" in raw_ha.columns:
             cols.append("heating_power_request")
-        ha_df = raw_ha[cols].rename(columns={"current_temperature": "current_temp", "temperature": "setpoint"})
+        ha_df = raw_ha.reindex(columns=cols).rename(
+            columns={"current_temperature": "current_temp", "temperature": "setpoint"}
+        )
         df_new = _hourly_climate(ha_df)
     else:
         df_new = pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
@@ -1327,7 +1329,9 @@ def fetch_recent_climate(
         cols = ["timestamp", "current_temperature", "temperature"]
         if "heating_power_request" in raw_ha.columns:
             cols.append("heating_power_request")
-        ha_df = raw_ha[cols].rename(columns={"current_temperature": "current_temp", "temperature": "setpoint"})
+        ha_df = raw_ha.reindex(columns=cols).rename(
+            columns={"current_temperature": "current_temp", "temperature": "setpoint"}
+        )
         df_new = _hourly_climate(ha_df)
     else:
         df_new = pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
