@@ -925,6 +925,11 @@ class ThermalPhysicsModel:
                         f"commit_dhw_schedule: comfort_boost target_c {target_c!r} is not numeric — skipping"
                     )
                     continue
+            try:
+                pd.Timestamp(f"{date_str} {int(hour):02d}:00")  # the form the hourly lookup parses
+            except (TypeError, ValueError):
+                _LOGGER.warning(f"commit_dhw_schedule: invalid date or hour in {kind} value {value!r} — skipping")
+                continue
 
             committed[kind] = [date_str, hour] if kind == "legionella" else [date_str, hour, target_c]
             self._replace_or_append_history(history, kind, date_str, hour, float(target_c), now_iso)
