@@ -383,6 +383,26 @@ def _finish_retrain_capture(app, capture_id: str) -> None:
         _LOGGER.warning("capture: retrain reference failed: %s", exc)
 
 
+def _room_area_m2(item: dict, default: float = 20.0) -> float:
+    """Return the area of a room_thermostats entry; the default if it is blank or not a usable number."""
+    raw = item.get("area_m2")
+    if raw is None or raw == "":
+        return default
+    try:
+        area = float(raw)
+    except (TypeError, ValueError):
+        area = math.nan
+    if math.isfinite(area) and area > 0:
+        return area
+    _LOGGER.warning(
+        "room_thermostats: area_m2 %r of %s is not a positive number — using %.0f m²",
+        raw,
+        item["climate_entity"],
+        default,
+    )
+    return default
+
+
 def _notification_outcome(result: Any) -> str:
     """Return "sent", "failed" or "unknown" for the result of a notification service call.
 
@@ -581,7 +601,7 @@ class EnergyForecast(hass.Hass):
                 {
                     "climate_entity": str(item["climate_entity"]),
                     "temp_sensor": str(item["temp_sensor"]),
-                    "area_m2": float(item.get("area_m2", 20.0)),
+                    "area_m2": _room_area_m2(item),
                 }
             )
         self._physics_config["room_thermostats"] = self._room_thermostats

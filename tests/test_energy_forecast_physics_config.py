@@ -1395,3 +1395,17 @@ class TestSetDhwScheduleClearKwarg:
         self._call(app, {"dhw_schedule": {"legionella": None}})
 
         assert app._physics_model._schedule["committed_override"] is None
+
+
+@pytest.mark.parametrize(
+    ("area", "expected", "warnings"),
+    [(None, 20.0, 0), ("", 20.0, 0), ("abc", 20.0, 1), (0, 20.0, 1), (float("nan"), 20.0, 1), ("35", 35.0, 0)],
+)
+def test_room_area_fallback(area, expected, warnings):
+    room = {"climate_entity": "climate.living_room", "temp_sensor": "sensor.living_room", "area_m2": area}
+    app = _make_app({"physics": {"room_thermostats": [room]}})
+    app.initialize()
+    assert app._room_thermostats[0]["area_m2"] == expected
+    texts = [str(call) for call in app.logger.warning.call_args_list if "area_m2" in str(call)]
+    assert len(texts) == warnings
+    assert all("climate.living_room" in text for text in texts)
