@@ -60,6 +60,7 @@ from .const import (
     DEFICIT_RECOVERY_TAU_H,
     DEFICIT_STEADY_MIN_ROWS,
     DEFICIT_STEADY_WINDOW_H,
+    EV_MIN_CHARGE_KWH,
     HEATING_BUFFER_SMOOTH_H,
     HOLDOUT_FRACTION,
     KEEP_NAN_LAG_ROWS,
@@ -3670,7 +3671,7 @@ def _compute_likely_ev_hours(
         return ts.dt.dayofweek * 24 + ts.dt.hour
 
     total_counts = _how(baseline_df).value_counts()
-    ev_counts = _how(ev_df).value_counts()
+    ev_counts = _how(ev_df[ev_df["gross_kwh"] > EV_MIN_CHARGE_KWH]).value_counts()
 
     # Align on the same index; missing slots in ev_counts → 0
     fractions = ev_counts.reindex(total_counts.index, fill_value=0) / total_counts

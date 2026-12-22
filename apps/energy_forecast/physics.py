@@ -16,6 +16,8 @@ from typing import Any, NamedTuple
 import numpy as np
 import pandas as pd
 
+from .const import EV_MIN_CHARGE_KWH
+
 _LOGGER = logging.getLogger("energy_forecast.physics")
 
 _VALID_OVERRIDE_KINDS = ("legionella", "comfort_boost")
@@ -607,7 +609,8 @@ class ThermalPhysicsModel:
             away_ts = set(pd.to_datetime(away_df.loc[away_df["is_away"] > 0, "timestamp"]).dt.floor("1h"))
             df = df[~df["timestamp"].dt.floor("1h").isin(away_ts)]
         if ev_df is not None and not ev_df.empty:
-            ev_ts = set(pd.to_datetime(ev_df["timestamp"]).dt.floor("1h"))
+            charging = ev_df[ev_df["gross_kwh"] > EV_MIN_CHARGE_KWH]  # standby is no charging
+            ev_ts = set(pd.to_datetime(charging["timestamp"]).dt.floor("1h"))
             df = df[~df["timestamp"].dt.floor("1h").isin(ev_ts)]
 
         # Drop rows with NaN gross_kwh before counting usable data

@@ -785,7 +785,9 @@ def split_ev_charging_from_sensor(
     return energy_df, ev_df
 
 
-def ev_sensor_coverage(ev_kwh_df: pd.DataFrame | None) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+def ev_sensor_coverage(
+    ev_kwh_df: pd.DataFrame | None, covered_until: pd.Timestamp | None = None
+) -> tuple[pd.Timestamp, pd.Timestamp] | None:
     """Return the (start, end) hour-range a wallbox kWh cache actually covers.
 
     Both bounds are floored to the hour, matching how split_ev_charging_from_sensor
@@ -797,13 +799,20 @@ def ev_sensor_coverage(ev_kwh_df: pd.DataFrame | None) -> tuple[pd.Timestamp, pd
     whenever the sensor entity was first configured onward — it never backfills
     dates before that. This coverage window is how callers know which part of a
     longer energy_df the sensor can actually speak for.
+
+    An idle wallbox reports no new values, so its last row can be days old.
+    *covered_until* is the last hour for which its state is known; the window
+    then reaches at least that far, and the hours in between count as 0 kWh.
     """
     import pandas as pd
 
     if ev_kwh_df is None or ev_kwh_df.empty:
         return None
     ts = pd.to_datetime(ev_kwh_df["timestamp"]).dt.floor("1h")
-    return ts.min(), ts.max()
+    end = ts.max()
+    if covered_until is not None:
+        end = max(end, pd.Timestamp(covered_until).floor("1h"))
+    return ts.min(), end
 
 
 def split_ev_charging_hybrid(
@@ -811,6 +820,7 @@ def split_ev_charging_hybrid(
     ev_kwh_df: pd.DataFrame,
     threshold_kwh: float,
     charger_kw: float = 9.0,
+    covered_until: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split EV charging using the wallbox sensor where it has coverage, threshold
     detection everywhere else. Same (baseline_df, ev_df) contract as
@@ -823,11 +833,12 @@ def split_ev_charging_hybrid(
     pre-wallbox EV sessions from training. This function keeps the sensor as the
     source of truth inside its coverage window (exact per-hour kWh — catches
     variable-power solar-surplus charging the threshold would miss) and falls
-    back to threshold detection for rows outside it.
+    back to threshold detection for rows outside it. See ev_sensor_coverage()
+    for *covered_until*.
     """
     import pandas as pd
 
-    coverage = ev_sensor_coverage(ev_kwh_df)
+    coverage = ev_sensor_coverage(ev_kwh_df, covered_until)
     if coverage is None:
         return split_ev_charging(energy_df, threshold_kwh, charger_kw=charger_kw)
 

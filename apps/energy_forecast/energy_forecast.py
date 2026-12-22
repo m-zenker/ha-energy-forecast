@@ -40,6 +40,7 @@ from .const import (
     CACHE_PATH,
     CAPTURE_DIR,
     EV_CHARGING_THRESHOLD_KWH,
+    EV_MIN_CHARGE_KWH,
     GITHUB_RELEASES_URL,
     INTERVAL_CAL_Q_WARN,
     INTERVAL_CALIBRATION_LIVE,
@@ -647,6 +648,7 @@ class EnergyForecast(hass.Hass):
         )
         self._seed_adaptive_cooldown()
         self._lock = threading.Lock()
+        self._ev_last_known_hour: Any = None  # last hour with a numeric wallbox state (_ev_covered_until)
         self._reported_health: tuple[str, ...] | None = None  # problems HA was last told about; None = never
         self._forced_retrain_attempts = 0
 
@@ -1827,6 +1829,7 @@ class EnergyForecast(hass.Hass):
 
         # ── Subtract EV charging from gross import ────────────────────────────
         _ev_sensor_coverage: tuple | None = None
+        _ev_covered_until = self._ev_covered_until(now_ts) if self._ev_charging_sensor else None
         if self._ev_charging_sensor:
             try:
                 _ev_hist = ha_data.fetch_sub_sensor_history(
@@ -1843,9 +1846,13 @@ class EnergyForecast(hass.Hass):
                     )
                 else:
                     baseline_df, ev_df = ha_data.split_ev_charging_hybrid(
-                        energy_df, _ev_hist_stripped, self._ev_threshold, charger_kw=self._ev_charger_kw
+                        energy_df,
+                        _ev_hist_stripped,
+                        self._ev_threshold,
+                        charger_kw=self._ev_charger_kw,
+                        covered_until=_ev_covered_until,
                     )
-                    _ev_sensor_coverage = ha_data.ev_sensor_coverage(_ev_hist_stripped)
+                    _ev_sensor_coverage = ha_data.ev_sensor_coverage(_ev_hist_stripped, _ev_covered_until)
             except (OSError, ValueError, KeyError) as exc:
                 _LOGGER.warning(
                     "EV sensor %s fetch failed (%s) — falling back to threshold detection",
@@ -1860,11 +1867,12 @@ class EnergyForecast(hass.Hass):
                 energy_df, self._ev_threshold, charger_kw=self._ev_charger_kw
             )
         if len(ev_df):
+            charging = ev_df[ev_df["gross_kwh"] > EV_MIN_CHARGE_KWH]
             _LOGGER.info(
                 "EV filter: %d charging hours detected (%.1f kWh gross). Sessions on: %s",
-                len(ev_df),
-                ev_df["gross_kwh"].sum(),
-                sorted(ev_df["timestamp"].dt.date.unique().tolist()),
+                len(charging),
+                charging["gross_kwh"].sum(),
+                sorted(charging["timestamp"].dt.date.unique().tolist()),
             )
             # Drop ±1h adjacent hours (ramp-up/down) — but only for threshold-detected
             # EV hours. split_ev_charging()'s flat charger_kw subtraction can't tell
@@ -2159,6 +2167,9 @@ class EnergyForecast(hass.Hass):
         # Uses the lightweight fetch (last 2 days only) to stay well within
         # AppDaemon's 10s callback limit. Full 30-day resync happens in _retrain().
         _ev_actuals_df: pd.DataFrame | None = None
+        _ev_covered_until = None
+        if self._ev_charging_sensor:
+            _ev_covered_until = self._ev_covered_until(pd.Timestamp.now(tz=self._timezone).tz_localize(None))
         try:
             full_actuals = ha_data.fetch_recent_energy(
                 self,
@@ -2220,7 +2231,11 @@ class EnergyForecast(hass.Hass):
                     _ev_actuals_df = pd.DataFrame()
                 if not _ev_actuals_df.empty:
                     recent_actuals, ev_detected = ha_data.split_ev_charging_hybrid(
-                        full_actuals, _ev_actuals_df, self._ev_threshold, charger_kw=self._ev_charger_kw
+                        full_actuals,
+                        _ev_actuals_df,
+                        self._ev_threshold,
+                        charger_kw=self._ev_charger_kw,
+                        covered_until=_ev_covered_until,
                     )
                 else:
                     _ev_actuals_df = None
@@ -2591,6 +2606,7 @@ class EnergyForecast(hass.Hass):
             ev_actuals_df=_ev_actuals_df,
             band_cal=band_cal,
             band_status=band_status,
+            ev_covered_until=_ev_covered_until,
         )
         _bands = aggregated["bands"]
         self._last_band_log_key = _log_band_status(_bands, self._last_band_log_key)
@@ -2662,6 +2678,23 @@ class EnergyForecast(hass.Hass):
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("15m cache hourly update failed (non-fatal): %s", exc)
+
+    def _ev_covered_until(self, now_ts: Any) -> Any:
+        """Return the last hour for which the wallbox counter is known, or None.
+
+        An idle wallbox writes no new values. While its state is a number, every
+        hour without a row was an hour without charging. During a dropout the last
+        known hour still counts, so days of known idle time are not judged again.
+        """
+        import pandas as pd
+
+        try:
+            known = math.isfinite(float(self.get_state(self._ev_charging_sensor)))
+        except (TypeError, ValueError):
+            known = False
+        if known:
+            self._ev_last_known_hour = pd.Timestamp(now_ts).floor("1h")
+        return self._ev_last_known_hour
 
     def _read_live_temp(self) -> float | None:
         if not self._outdoor_sensor:
@@ -3406,6 +3439,7 @@ class EnergyForecast(hass.Hass):
         ev_actuals_df: Any = None,
         band_cal: BlockCalibration | None = None,
         band_status: str | None = None,
+        ev_covered_until: Any = None,
     ) -> dict:
         import numpy as np
         import pandas as pd
@@ -3445,7 +3479,11 @@ class EnergyForecast(hass.Hass):
         if full_actuals is not None and not full_actuals.empty:
             if ev_actuals_df is not None and not ev_actuals_df.empty:
                 blended_actuals, ev_detected = ha_data.split_ev_charging_hybrid(
-                    full_actuals, ev_actuals_df, self._ev_threshold, charger_kw=self._ev_charger_kw
+                    full_actuals,
+                    ev_actuals_df,
+                    self._ev_threshold,
+                    charger_kw=self._ev_charger_kw,
+                    covered_until=ev_covered_until,
                 )
             else:
                 blended_actuals, _ = ha_data.split_ev_charging(

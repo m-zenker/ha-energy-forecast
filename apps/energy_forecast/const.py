@@ -17,6 +17,9 @@ COUNTER_RESET_FRACTION = 0.9
 # start at ~7.3 kWh/h — giving no clean gap.  7 kWh/h is a good midpoint.
 # Override per-instance in apps.yaml: ev_charging_threshold_kwh: 7
 EV_CHARGING_THRESHOLD_KWH = 7
+# A wallbox draws a little energy while idle. Only an hour above this counts as charging;
+# energy at or below it is still subtracted from the household.
+EV_MIN_CHARGE_KWH = 0.1
 
 # Model Training
 MIN_TRAINING_ROWS = 100  # Minimum clean rows to proceed with training
