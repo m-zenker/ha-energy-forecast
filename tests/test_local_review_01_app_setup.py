@@ -13,7 +13,7 @@ from energy_forecast.energy_forecast import EnergyForecast
 from energy_forecast.heating_season import HeatingThresholds
 
 from tests.test_energy_forecast import _FakeMqttSelf
-from tests.test_energy_forecast_physics_config import _make_app, _restore_module_loggers  # noqa: F401
+from tests.test_energy_forecast_physics_config import _make_app
 
 
 @pytest.mark.parametrize(("threshold", "expected"), [(0.0, []), (2.0, [1])])

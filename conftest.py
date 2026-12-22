@@ -40,6 +40,20 @@ def _clear_srg_caches():
 
 
 @pytest.fixture(autouse=True)
+def _restore_module_loggers():
+    """initialize() puts the app's logger into every module; in tests that is a MagicMock, which would
+    break caplog assertions in all later tests."""
+    from energy_forecast import capture, clustering, ha_data, heating_season, model, physics, storage, weather
+    from energy_forecast import energy_forecast as ef_mod
+
+    modules = (ef_mod, capture, clustering, ha_data, heating_season, model, physics, storage, weather)
+    loggers = [m._LOGGER for m in modules]
+    yield
+    for module, logger in zip(modules, loggers):
+        module._LOGGER = logger
+
+
+@pytest.fixture(autouse=True)
 def _heating_thresholds_to_tmp(tmp_path, monkeypatch):
     """Tests that run the real initialize()+_retrain() resolve the real apps/.../models path —
     redirect heating_season.save_thresholds into tmp_path so no test writes into the repo."""

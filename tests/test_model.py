@@ -7689,6 +7689,7 @@ class _Unloadable:
 
 def break_part(model_dir: Path, name: str) -> None:
     """Make ``<model_dir>/<name>`` unloadable, with a valid SHA-256 sidecar if it has one."""
+    import hashlib
     import pickle
 
     from energy_forecast.model import _write_hash
@@ -7698,6 +7699,14 @@ def break_part(model_dir: Path, name: str) -> None:
     path.write_bytes(pickle.dumps(_Unloadable()))
     if path.with_suffix(path.suffix + ".sha256").exists():
         _write_hash(path)
+    if name != "meta.pkl":  # keep it listed as a file of this run, so that only the loading fails
+        try:
+            meta = pickle.loads((model_dir / "meta.pkl").read_bytes())
+        except TypeError:
+            return  # the metadata was broken before
+        meta["files"][name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (model_dir / "meta.pkl").write_bytes(pickle.dumps(meta))
+        _write_hash(model_dir / "meta.pkl")
 
 
 def test_version_changes_compares_major_minor_of_model_packages():

@@ -36,7 +36,18 @@ if TYPE_CHECKING:
 
     import pandas as pd
 
-from . import __version__, accuracy, capture, ha_data, heating_season, storage, weather
+from . import (
+    __version__,
+    accuracy,
+    capture,
+    clustering,
+    ha_data,
+    heating_season,
+    model,
+    physics,
+    storage,
+    weather,
+)
 from .const import (
     CACHE_PATH,
     CAPTURE_DIR,
@@ -434,14 +445,8 @@ class EnergyForecast(hass.Hass):
         # appears under "energy_forecast" in HA logs, not the generic "AppDaemon" category.
         global _LOGGER
         _LOGGER = self.logger
-        from . import ha_data as _hd
-        from . import model as _mdl
-        from . import weather as _wth
-
-        _hd._LOGGER = self.logger
-        _mdl._LOGGER = self.logger
-        _wth._LOGGER = self.logger
-        capture._LOGGER = self.logger
+        for module in (capture, clustering, ha_data, heating_season, model, physics, storage, weather):
+            module._LOGGER = self.logger
 
         _LOGGER.info("HA Energy Forecast initialising…")
 

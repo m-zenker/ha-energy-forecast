@@ -52,7 +52,7 @@ if TYPE_CHECKING:
 
     from .physics import ThermalPhysicsModel
 
-from . import capture, clustering
+from . import capture, clustering, storage
 from .const import (
     APPLIANCE_HI_PERCENTILE,
     APPLIANCE_MAX_WINDOW_HOURS,
@@ -182,8 +182,11 @@ def _droppable_features() -> set[str]:
 
 def _write_hash(path: Path) -> None:
     """Write a SHA-256 sidecar file next to *path*."""
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    path.with_suffix(path.suffix + ".sha256").write_text(digest)
+    _write_sidecar(path, hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def _write_sidecar(path: Path, digest: str) -> None:
+    storage.atomic_write(path.with_suffix(path.suffix + ".sha256"), lambda fh: fh.write(digest.encode()))
 
 
 def _verify_hash(path: Path) -> bool:
@@ -200,10 +203,20 @@ def _verify_hash(path: Path) -> bool:
     return actual == expected
 
 
-def _read_pickle(path: Path) -> Any:
-    """Unpickle *path* after its hash check; raises on any failure."""
+def _check_same_run(path: Path, files: dict[str, str] | None) -> None:
+    """Raise ValueError if *files* (from the metadata, None before it had one) does not list this content.
+
+    A stop between two saves, or a failed one, leaves files of two training runs next to each other.
+    """
+    if files is not None and files.get(path.name) != hashlib.sha256(path.read_bytes()).hexdigest():
+        raise ValueError(f"{path.name} is from another training run")
+
+
+def _read_pickle(path: Path, files: dict[str, str] | None = None) -> Any:
+    """Unpickle *path* after its hash check and _check_same_run(); raises on any failure."""
     if not _verify_hash(path):
         raise ValueError(f"integrity check failed for {path.name}")
+    _check_same_run(path, files)
     with open(path, "rb") as fh:
         return pickle.load(fh)
 
@@ -355,6 +368,7 @@ class EnergyForecastModel:
         self._last_regime_info: dict[date, dict] = {}
 
         # Load health: what is missing from the forecast, and which versions trained the model
+        self._files: dict[str, str] = {}  # file name -> SHA-256 of the parts saved by this training run
         self.load_failures: dict[str, str] = {}  # model part -> error, until its file is rewritten
         self.trained_versions: dict[str, str] = {}  # empty for models saved before versions were stored
         self.regime_serve_error: str | None = None  # the last prediction had to do without (part of) the regime model
@@ -502,11 +516,10 @@ class EnergyForecastModel:
         df = _add_sub_sensor_lags_training(df, sub_sensors_dict)
 
         # ── Appliance signature learning (Stage 3) ──────────────────────────
-        self._appliance_signatures = _learn_appliance_signatures(
+        signatures = _learn_appliance_signatures(
             sub_sensors_dict,
             program_histories=program_histories,
         )
-        self._save_signatures()
 
         # ── Thermal time constant calibration (#55) ──────────────────────────
         if climate_dfs and heating_active_df is not None and not heating_active_df.empty:
@@ -551,7 +564,7 @@ class EnergyForecastModel:
                 if smoothed.notna().any():  # < 3 readings in total -> all NaN -> every row would be dropped
                     heating_buffer_temp_series, smooth_h = smoothed, HEATING_BUFFER_SMOOTH_H
 
-        for prefix, sig in self._appliance_signatures.items():
+        for prefix, sig in signatures.items():
             _LOGGER.info(
                 "Appliance signature | %s | cycles=%d | total=%.2f kWh | peak_hour=%d",
                 prefix,
@@ -559,7 +572,7 @@ class EnergyForecastModel:
                 sig["total_kwh"],
                 sig["peak_hour"],
             )
-        if not self._appliance_signatures and sub_sensors_dict:
+        if not signatures and sub_sensors_dict:
             _LOGGER.info("Appliance signatures: no signatures learned (insufficient cycles in history)")
 
         # ── EV session probability: which hour_of_week slots charge regularly ─
@@ -1003,7 +1016,7 @@ class EnergyForecastModel:
         self._canton = canton
         self._country = country
         self._sub_sensor_prefixes = list(sub_sensors_dict.keys()) if sub_sensors_dict else []
-        self._save()
+        self._save(signatures)
 
         mae_str = f"cv_MAE={cv_mae:.4f}" if cv_mae else (f"holdout_MAE={holdout_mae:.4f}" if holdout_mae else "MAE=n/a")
         _LOGGER.info(
@@ -1043,6 +1056,7 @@ class EnergyForecastModel:
             self._calibrate_intervals(X_cal, y_cal_log)
             self._save_quantile_models()
             self._save_interval_correction()
+            self._save_meta()  # again, now that the band files are complete
             _LOGGER.info("Quantile models trained (q10, q90) — prediction intervals available")
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Quantile model training failed: %s — prediction intervals unavailable", exc)
@@ -1661,6 +1675,7 @@ class EnergyForecastModel:
                 self._interval_correction_path,
                 self._model_dir / "clusterer.pkl",
                 self._model_dir / "regime_model.pkl",
+                self._signatures_path,
             ]
             for src in _artifacts:
                 if src.exists():
@@ -1692,76 +1707,93 @@ class EnergyForecastModel:
             if not (snapshot / path.name).exists():
                 path.unlink(missing_ok=True)
 
-    def rollback_model(self) -> bool:
-        """Restore model files from the most recent archive and reload in-memory state.
+    def _newest_usable_snapshot(self) -> Path | None:
+        """Return the newest archive folder whose main model and metadata load and are from one run."""
+        folders = [d for d in self._archive_dir.iterdir() if d.is_dir()] if self._archive_dir.exists() else []
+        if not folders:
+            _LOGGER.warning("rollback_model: no archive available — nothing to restore.")
+        for folder in sorted(folders, reverse=True):
+            name = self._meta_path.name
+            try:
+                files = _read_pickle(folder / name).get("files")
+                name = self._model_path.name
+                _read_pickle(folder / name, files)
+                return folder
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.error(
+                    "rollback_model: %s in archive %s cannot be loaded (%s: %s) — not used.",
+                    name,
+                    folder.name,
+                    type(exc).__name__,
+                    exc,
+                )
+        return None
 
-        Returns True on success, False when no archive exists or its main model cannot be loaded (no-op).
-        Logs a WARNING naming the archive snapshot being restored from.
+    def rollback_model(self) -> bool:
+        """Restore the newest archived model that loads, with its appliance profiles, and reload it.
+
+        Returns False, and changes nothing, when there is none. A snapshot without appliance profiles
+        (made by an older version) keeps the current ones.
         """
         try:
-            if not self._archive_dir.exists():
-                _LOGGER.warning("rollback_model: no archive available — nothing to restore.")
+            snapshot = self._newest_usable_snapshot()
+            if snapshot is None:
                 return False
-            dirs = sorted(d for d in self._archive_dir.iterdir() if d.is_dir())
-            if not dirs:
-                _LOGGER.warning("rollback_model: no archive available — nothing to restore.")
-                return False
-            latest = dirs[-1]
-            for name in (self._model_path.name, self._meta_path.name):
-                try:
-                    _read_pickle(latest / name)
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.error(
-                        "rollback_model: %s in archive %s cannot be loaded (%s: %s) — keeping the current model.",
-                        name,
-                        latest.name,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return False
-            _LOGGER.warning("rollback_model: restoring from archive %s", latest.name)
+            _LOGGER.warning("rollback_model: restoring from archive %s", snapshot.name)
             # Copy everything first: a full disk must not leave a mix of two models or none at all.
             staging = self._model_dir / ".rollback"
             shutil.rmtree(staging, ignore_errors=True)
             try:
                 staging.mkdir()
-                for src in latest.iterdir():
+                for src in snapshot.iterdir():
                     shutil.copy2(src, staging / src.name)
                 for src in list(staging.iterdir()):
                     os.replace(src, self._model_dir / src.name)
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
-            self._remove_files_missing_in(latest)
+            self._remove_files_missing_in(snapshot)
             self._load()
             return True
         except Exception as exc:  # noqa: BLE001
             _LOGGER.error("rollback_model failed: %s", exc)
             return False
 
-    def _save(self) -> None:
+    def _save(self, signatures: dict | None = None) -> None:
+        """Archive the current files, then save this training run; the band files follow later.
+
+        The metadata is written after the parts it lists. Until then they do not match and are not loaded.
+        """
         self._archive_current()
-        with open(self._model_path, "wb") as fh:
-            pickle.dump(self.model, fh)
-        _write_hash(self._model_path)
-        self.load_failures.pop("model", None)  # a failure ends only when its own file is rewritten
+        if signatures is not None:
+            self._appliance_signatures = signatures
+            self._save_signatures()
+        self._files = {}
+        self._save_part("model", self._model_path, self.model)
 
         # Save regime components if present
-        if self._clusterer:
-            with open(self._model_dir / "clusterer.pkl", "wb") as fh:
-                pickle.dump(self._clusterer, fh)
-            self.load_failures.pop("clusterer", None)
-        if self._regime_model:
-            with open(self._model_dir / "regime_model.pkl", "wb") as fh:
-                pickle.dump(self._regime_model, fh)
-            self.load_failures.pop("regime_model", None)
-        elif self._enable_regimes:
-            # Training gave no regime model: an old file (kept in the archive) must not come back on restart
-            (self._model_dir / "regime_model.pkl").unlink(missing_ok=True)
-            self.load_failures.pop("regime_model", None)
+        for part, obj in (("clusterer", self._clusterer), ("regime_model", self._regime_model)):
+            path = self._model_dir / f"{part}.pkl"
+            if obj:
+                self._save_part(part, path, obj, sidecar=False)
+            elif self._enable_regimes:
+                # Training gave none: an old file (kept in the archive) must not come back on restart
+                path.unlink(missing_ok=True)
+                self.load_failures.pop(part, None)
 
+        self._save_meta()
+
+    def _save_part(self, part: str, path: Path, obj: Any, sidecar: bool = True) -> None:
+        digest = storage.write_pickle(obj, path)
+        if sidecar:
+            _write_sidecar(path, digest)
+        self._files[path.name] = digest
+        self.load_failures.pop(part, None)  # a failure ends only when its own file is rewritten
+
+    def _save_meta(self) -> None:
         self.trained_versions = capture.library_versions()
         meta = {
             "library_versions": self.trained_versions,
+            "files": self._files,
             "feature_cols": self.feature_cols,
             "drop_features": list(self._drop_features),
             "last_trained": self.last_trained,
@@ -1786,9 +1818,7 @@ class EnergyForecastModel:
             "weather_tail": self._weather_tail,
             "heating_buffer_smooth_h": self._heating_buffer_smooth_h,
         }
-        with open(self._meta_path, "wb") as fh:
-            pickle.dump(meta, fh)
-        _write_hash(self._meta_path)
+        _write_sidecar(self._meta_path, storage.write_pickle(meta, self._meta_path))
         self.load_failures.pop("meta", None)
 
     def _save_quantile_models(self) -> None:
@@ -1797,16 +1827,14 @@ class EnergyForecastModel:
             ("q90", self._model_q90_path, self._model_q90),
         ]:
             if mdl is not None:
-                with open(path, "wb") as fh:
-                    pickle.dump(mdl, fh)
-                _write_hash(path)
-                self.load_failures.pop(part, None)
+                self._save_part(part, path, mdl)
 
     def _delete_quantile_files(self) -> None:
         """Remove the previous run's quantile files (kept in the archive): they do not fit the new model."""
         for path in (self._model_q10_path, self._model_q90_path):
             for stale in (path, path.with_suffix(path.suffix + ".sha256")):
                 self._unlink_stale(stale)
+            self._files.pop(path.name, None)
         self._unlink_stale(self._interval_correction_path)
 
     @staticmethod
@@ -1816,14 +1844,14 @@ class EnergyForecastModel:
         except OSError as exc:
             _LOGGER.warning("Could not remove outdated %s: %s", path.name, exc)
 
-    def _load_quantile_models(self) -> None:
+    def _load_quantile_models(self, files: dict[str, str] | None = None) -> None:
         for part, path, attr in [
             ("q10", self._model_q10_path, "_model_q10"),
             ("q90", self._model_q90_path, "_model_q90"),
         ]:
             if path.exists():
-                setattr(self, attr, self._load_part(part, path))
-        self._load_interval_correction()
+                setattr(self, attr, self._load_part(part, path, files))
+        self._load_interval_correction(files)
 
     def _calibrate_intervals(self, X_cal: pd.DataFrame, y_cal_log: np.ndarray) -> None:
         """Compute CQR correction scalar from the calibration split and store it.
@@ -1849,16 +1877,24 @@ class EnergyForecastModel:
         _LOGGER.info("CQR correction: q_hat=%.4f (cal_n=%d)", q_hat, n)
 
     def _save_interval_correction(self) -> None:
+        path = self._interval_correction_path
         try:
-            with open(self._interval_correction_path, "w") as fh:
-                json.dump({"correction": self._interval_correction}, fh)
+            storage.write_json({"correction": self._interval_correction}, path)
+            self._files[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.load_failures.pop("interval_correction", None)
         except OSError as exc:
             _LOGGER.warning("Could not save interval correction: %s", exc)
 
-    def _load_interval_correction(self) -> None:
+    def _load_interval_correction(self, files: dict[str, str] | None = None) -> None:
         if not self._interval_correction_path.exists():
             return
         self._interval_correction = 0.0
+        try:
+            _check_same_run(self._interval_correction_path, files)
+        except (OSError, ValueError) as exc:
+            self.load_failures["interval_correction"] = f"{type(exc).__name__}: {exc}"
+            _LOGGER.warning("Interval correction not used: %s", exc)
+            return
         try:
             with open(self._interval_correction_path) as fh:
                 data = json.load(fh)
@@ -1868,8 +1904,7 @@ class EnergyForecastModel:
 
     def _save_signatures(self) -> None:
         try:
-            with open(self._signatures_path, "w") as fh:
-                json.dump(self._appliance_signatures, fh)
+            storage.write_json(self._appliance_signatures, self._signatures_path)
         except OSError as exc:
             _LOGGER.warning("Could not save appliance signatures: %s", exc)
 
@@ -1877,15 +1912,14 @@ class EnergyForecastModel:
         if not self._signatures_path.exists():
             return
         try:
-            with open(self._signatures_path) as fh:
-                raw = json.load(fh)
+            raw = storage.read_json(self._signatures_path, {})
             # JSON serialises dict keys as strings; convert hour_of_day_distribution
             # keys back to int so the in-memory representation is consistent.
             for sig in raw.values():
                 if "hour_of_day_distribution" in sig:
                     sig["hour_of_day_distribution"] = {int(k): v for k, v in sig["hour_of_day_distribution"].items()}
             self._appliance_signatures = raw
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except (storage.StorageUnreadable, AttributeError, TypeError, ValueError) as exc:
             _LOGGER.warning("Could not load appliance signatures: %s", exc)
 
     def _calibrate_tau(
@@ -2195,10 +2229,10 @@ class EnergyForecastModel:
         )
         return tau_result
 
-    def _load_part(self, part: str, path: Path) -> Any | None:
+    def _load_part(self, part: str, path: Path, files: dict[str, str] | None = None) -> Any | None:
         """Unpickle one model file. A failure is recorded in load_failures and logged, never raised."""
         try:
-            return _read_pickle(path)
+            return _read_pickle(path, files)
         except Exception as exc:  # noqa: BLE001  (a library upgrade can raise anything, e.g. TypeError)
             self.load_failures[part] = f"{type(exc).__name__}: {exc}"
             _LOGGER.warning(
@@ -2215,11 +2249,13 @@ class EnergyForecastModel:
         self._clusterer = self._regime_model = None
         self._model_q10 = self._model_q90 = None
         self._interval_correction = 0.0
+        # The metadata comes first: it lists the files of its training run (none before this was added).
+        meta = self._load_part("meta", self._meta_path) if self._meta_path.exists() else None
+        files = meta.get("files") if meta is not None else None
         if self._model_path.exists():
-            self.model = self._load_part("model", self._model_path)
+            self.model = self._load_part("model", self._model_path, files)
 
         if self._meta_path.exists():
-            meta = self._load_part("meta", self._meta_path)
             if meta is None:
                 self.model = None  # must not be served without its own feature list
             else:
@@ -2253,14 +2289,14 @@ class EnergyForecastModel:
             _LOGGER.warning("The model has no metadata file — it is unavailable until the next retrain.")
 
         # Load regime models if they exist
-        c_path = self._model_dir / "clusterer.pkl"
-        if c_path.exists():
-            self._clusterer = self._load_part("clusterer", c_path)
-        r_path = self._model_dir / "regime_model.pkl"
-        if r_path.exists():
-            self._regime_model = self._load_part("regime_model", r_path)
+        for part, attr in (("clusterer", "_clusterer"), ("regime_model", "_regime_model")):
+            path = self._model_dir / f"{part}.pkl"
+            if files is not None and not self._enable_regimes and path.name not in files:
+                continue  # left from a time with regimes; not used
+            if path.exists():
+                setattr(self, attr, self._load_part(part, path, files))
 
-        self._load_quantile_models()
+        self._load_quantile_models(files)
         self._load_signatures()
 
         changes = capture.version_changes(self.trained_versions)

@@ -287,3 +287,14 @@ def test_damaged_update_state_keeps_copy(tmp_path):
 
 def test_physics_has_no_writer_of_its_own():
     assert not hasattr(physics, "_atomic_write_json")
+
+
+@pytest.mark.parametrize("name", ["capture", "clustering", "ha_data", "heating_season", "model", "physics", "storage"])
+def test_messages_of_every_module_reach_the_log_of_the_app(name):
+    import importlib
+
+    from tests.test_energy_forecast_physics_config import _make_app
+
+    app = _make_app({})
+    app.initialize()
+    assert importlib.import_module(f"energy_forecast.{name}")._LOGGER is app.logger

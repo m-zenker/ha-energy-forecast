@@ -134,13 +134,16 @@ def _capture_bytes(d: Path, capture_id: str) -> int:
 
 
 def _attach_model_dir(root: Path, capture_id: str, model_dir: Path, suffix: str, flag: str) -> None:
-    """Copy the model dir's regular files (not archive/) to ``<capture_id><suffix>`` and flag the sidecar."""
+    """Copy the model dir's regular files (not archive/) to ``<capture_id><suffix>`` and flag the sidecar.
+
+    Copies of damaged files and temporary files are not part of the model.
+    """
     d = Path(root) / "retrain"
     side = d / f"{capture_id}{suffix}"
     side.mkdir(parents=True, exist_ok=True)
     if Path(model_dir).is_dir():
         for p in Path(model_dir).iterdir():
-            if p.is_file():
+            if p.is_file() and not p.name.endswith(".tmp") and ".damaged-" not in p.name:
                 shutil.copy2(p, side / p.name)
     update_sidecar(root, "retrain", capture_id, bytes=_capture_bytes(d, capture_id), **{flag: True})
 
