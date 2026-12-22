@@ -1073,7 +1073,9 @@ class EnergyForecastModel:
             _hod_series = _ra.groupby(_ra["timestamp"].dt.hour)["gross_kwh"].mean().reindex(range(24))
             _hod_means = _hod_series.to_numpy()
 
-        future_df = _add_sub_sensor_lags_prediction(future_df, sub_sensors_recent or {})
+        # A sub-sensor the model was trained with but that is missing now gets the same NaN/0 columns as an empty one.
+        sub_sensors_all = {**dict.fromkeys(self._sub_sensor_prefixes), **(sub_sensors_recent or {})}
+        future_df = _add_sub_sensor_lags_prediction(future_df, sub_sensors_all)
 
         outdoor_pred_df: pd.DataFrame | None = None
         if live_temp is not None and "outdoor_temp_live" in self.feature_cols:
@@ -1134,7 +1136,7 @@ class EnergyForecastModel:
                 # hold the most recent reading flat across the forecast horizon — same "recent" pattern
                 # used for dhw_recent/climate_recent elsewhere in this method
                 latest_val = float(heating_buffer_temp_recent.sort_values("timestamp")["heating_buffer_temp"].iloc[-1])
-            heating_buffer_temp_series = pd.Series(latest_val, index=pd.DatetimeIndex(forecast_df["timestamp"]))
+            heating_buffer_temp_series = pd.Series(latest_val, index=future_hours)
 
         feat_df = _engineer_features(
             future_df,
