@@ -132,6 +132,10 @@ def _is_well_formed_override(entry: dict) -> bool:
         return False
     if entry["kind"] not in _VALID_OVERRIDE_KINDS or entry["target_c"] is None:
         return False
+    try:
+        float(entry["target_c"])
+    except (TypeError, ValueError):
+        return False
     return _parse_committed_at(entry) is not None
 
 
