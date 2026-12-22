@@ -6,6 +6,7 @@ when Home Assistant purges its database.
 
 from __future__ import annotations
 
+import csv
 import logging
 import re
 from pathlib import Path
@@ -136,6 +137,27 @@ def _warn_once(logger: logging.Logger, warned: set | None, key: tuple, msg: str,
             warned.add(key)
 
 
+def _read_ranges_csv(path: Path) -> pd.DataFrame:
+    """Read a hand-edited range file as text; surplus commas belong to the last column if that is "reason".
+
+    pandas cannot do this: it raises on the first row that is longer than the header,
+    and one comma in a reason would then switch off every exclusion.
+    """
+    import pandas as pd
+
+    with open(path, encoding="utf-8-sig", newline="") as fh:  # Excel writes a byte order mark
+        rows = [row for row in csv.reader(fh) if row]
+    if not rows:
+        raise ValueError("file is empty")
+    header, width = rows[0], len(rows[0])
+    data = []
+    for row in rows[1:]:
+        if len(row) > width and header[-1] == "reason":
+            row = [*row[: width - 1], ",".join(row[width - 1 :])]
+        data.append((row + [""] * width)[:width])
+    return pd.DataFrame(data, columns=header, dtype=str)
+
+
 def load_excluded_ranges(
     path: Path, timezone: str, logger: logging.Logger, warned: set | None = None
 ) -> list[tuple[pd.Timestamp, pd.Timestamp, str]]:
@@ -174,8 +196,8 @@ def load_excluded_ranges(
         return []
 
     try:
-        raw = pd.read_csv(path, dtype=str, index_col=False)  # an extra comma must not shift the columns
-    except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
+        raw = _read_ranges_csv(path)
+    except (OSError, ValueError, csv.Error) as exc:  # UnicodeDecodeError is a ValueError
         _warn_once(
             logger,
             warned,
