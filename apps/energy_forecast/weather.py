@@ -244,7 +244,7 @@ def fetch_forecast(
             records.append(
                 {
                     "timestamp": hour.get("date_time"),
-                    "temp_c": float(hour.get("TTT_C", 0)),
+                    "temp_c": float(hour["TTT_C"]),  # missing or null: fall back, never invent 0 °C
                     "precipitation_mm": float(hour.get("RRR_MM", 0)),
                     "sunshine_min": float(hour.get("SUN_MIN", 0)),
                     "wind_kmh": float(hour.get("FF_KMH", 0)),
@@ -259,7 +259,7 @@ def fetch_forecast(
         om_df = fetch_open_meteo(lat, lon, timezone=timezone)
         return _tag_source(_supplement_from_open_meteo(srg_df, om_df, timezone=timezone), "srg")
 
-    except (requests.RequestException, KeyError, ValueError) as exc:
+    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 401:
             _srg_token = None  # force re-auth on next call
             _srg_token_expires_at = 0.0
