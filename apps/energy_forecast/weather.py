@@ -100,7 +100,7 @@ def fetch_historical_weather(
             if status is None or (status < 500 and status != 429):
                 raise  # 4xx other than 429 (or no response object) — not transient, fail immediately
             last_exc = exc
-        except (requests.ConnectionError, requests.Timeout) as exc:
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
             last_exc = exc
         if attempt < max_attempts - 1:
             delay = _ARCHIVE_BACKOFF_S[attempt]
