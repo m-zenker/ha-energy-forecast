@@ -4,7 +4,7 @@ Current: **main v0.12.1** (2026-12-07, release of dev alpha-1..7) · **dev v0.12
 
 ---
 
-## Next Steps (as of 2026-12-13)
+## Next Steps (as of 2026-12-22)
 
 Start here. Everything below this section is detail and history.
 
@@ -28,7 +28,7 @@ Start here. Everything below this section is detail and history.
 | 11 | #124 verify override history against the tank before training replay | shipped alpha-42 2026-11-16 (own window, without the #120 flip or #105); deployed; first retrain ran 2026-11-17 18:19 (alpha-43 startup retrain, override_history 34 of 52 replayed; `memory/project_physics_removal_deploy_note.md`) | live check 2026-11-16: 48 → 34 replayed | none |
 | 12 | #121 (rescoped 2026-12-02: block/daily band calibration, phase 1 shadow deployed v0.12.1-alpha-5 2026-12-02, awaiting verdict 2027-01-05 (moved from 2026-12-28 by the #123 ship); plan `docs/superpowers/plans/2026-12-02-121-block-band-calibration.md`), #122, #123, #131 (battery-discharge cache repair, added 2026-12-02; parked 2026-12-03), #133 (morning-setpoint jump, added 2026-12-04; replay tooling + R1 verdict shipped v0.12.1-alpha-7 2026-12-04, noss FAIL on the old code 2026-12-10, re-score on the #123 fills from 2026-12-25, C-2026-12-25-HEF-RESCORE), #134 (wire the live outdoor temperature; estimated 2026-12-12: intraday −1.6 % on 0–5 h 3 h blocks, −8 % on big temperature-miss days, day-ahead no change; low priority, not before v1.0) | — | as capacity allows | #122 deployed v0.12.1-alpha-1 2026-11-23; live check PASS 2026-11-28 (`memory/project_122_override_trim_measurement_2026_11_23.md`) |
 | 13 | Energy insights shadow period (`scripts/analyze_energy_signature.py`, stage 0 closed and stage-1 verdict 2026-12-02: 175/176 right, owner rules applied, 32.9 % of days). Weekly run by PM (policy A.9: `pull_ha_data.py`, then `--fetch-tail --fetch-ha-stats --digest 7`); owner checks the digest against reality | PM weekly / owner | from 2026-12-02, every weekly sweep until the app ships | none |
-| 14 | Energy insights app MVP spec (`apps/energy_insights/`, one sensor, all verdict-approved families; vision `docs/superpowers/specs/2026-12-01-energy-insights-vision.md`). Later: #4 heating need per degree-day and year-over-year comparisons revisit in **autumn 2027** (need a second winter; heating meter since 2026-03-18, battery break 2026-07-26) | owner + plan | **not before 2026-12-20** (after v1.0; new sensors must not restart the v1.0 clock); #4/YoY revisit 2027-10 | step 13 shadow period; v1.0 |
+| 14 | Energy insights app MVP spec (`apps/energy_insights/`, one sensor, all verdict-approved families; vision `docs/superpowers/specs/2026-12-01-energy-insights-vision.md`). Later: #4 heating need per degree-day and year-over-year comparisons revisit in **autumn 2027** (need a second winter; heating meter since 2026-03-18, battery break 2026-07-26) | owner + plan | **not before 2027-01-20** (after v1.0; new sensors must not restart the v1.0 clock); #4/YoY revisit 2027-10 | step 13 shadow period; v1.0 |
 | 15 | Model load health and version pins (found 2026-12-10: a restart installed scikit-learn 1.10.0, `regime_model.pkl` no longer loaded and `regime_kwh` was served as 0 for a day without a log line). The app logs and repairs unloadable model parts and notifies; the shadow runner checks versions and reports failures | `/pm evening` (forecast-neutral while the regime label is non-null); owner: `EM_HA_TOKEN` for the `hef-shadow` stack, pins in the add-on | **deployed v0.12.2-alpha-4 2026-12-11**, +1 h/dawn check C-2026-12-11-HEF-7 PASS 2026-12-12; pins PASS 2026-12-14, shadow-stack token set; open: shadow alert test (owner deferred) | none |
 
 **Rules that apply to all of it.**
@@ -205,7 +205,7 @@ Walk-forward on a retrain capture: truncate the captured live inputs at each cut
 
 ### #121 — Block and Daily Band Calibration (rescoped 2026-12-02)
 
-**Priority:** Medium. **Status:** phase 1 deployed v0.12.1-alpha-5 2026-12-02 (shadow; `INTERVAL_CALIBRATION_LIVE = False`; live log `status=warming_up` 22:08Z), awaiting shadow verdict; plan `docs/superpowers/plans/2026-12-02-121-block-band-calibration.md`. Shadow verdict after ≥ 14 days with status `shadow` (due 2026-12-28 = deploy + 26 days: ~11-day warm-up until 10 days of bands are stored), PM check `C-121-HEF-1`. Week gate amended before any data: weeks with ≥ 4 scored days. Findings: `memory/project_121_interval_recalibration_2026_12_02.md`; scripts `data/backtest/interval_121_2026_12_02/`.
+**Priority:** Medium. **Status:** phase 1 deployed v0.12.1-alpha-5 2026-12-02 (shadow; `INTERVAL_CALIBRATION_LIVE = False`; live log `status=warming_up` 22:08Z), awaiting shadow verdict; plan `docs/superpowers/plans/2026-12-02-121-block-band-calibration.md`. Shadow verdict after ≥ 14 days with status `shadow` (due 2027-01-05, moved from 2026-12-28 by the #123 ship), PM check `C-121-HEF-1`. Week gate amended before any data: weeks with ≥ 4 scored days. Findings: `memory/project_121_interval_recalibration_2026_12_02.md`; scripts `data/backtest/interval_121_2026_12_02/`.
 
 **Rescoped from "hourly calibration" to the block and daily bands.** The hourly quantile models are roughly right (recalibrating them gains about 2 % interval score). The real problem is aggregation: block and daily bands are sums of hourly P10 / P90, and quantiles do not add. On walk-forward rows (winter Jan–Mar, Oct, Nov) plus 9 shadow days that match live, 3 h blocks cover 92–97 % in the heating season (P10 undershot 0.5–1 %, P90 exceeded 2–6 %; target 10 % each), and daily bands cover 100 % at 26–42 kWh width. EM reads the block bands (SOC predictor kwh10/kwh90, appliance scheduler, EV planner, price-timing load P90), so too-wide bands make it hold back surplus.
 
@@ -278,7 +278,7 @@ Training subtracts a DHW override delta for every non-cancelled entry in `overri
 2. Decide the general model: e.g. split the cycle at an optional heat-pump DHW ceiling (heat pump at COP below it, auxiliary heater at COP 1 above it, heater power bounding the duration), or learn per-install cycle energy from past verified cycles (#124's tank check already identifies them). Prefer learned/derived values over new required config; any new key is optional with a default that reproduces today's behaviour.
 3. Apply the same model to serving (override correction, see #122) and training (override replay), so the two stay consistent.
 
-**Constraints.** Forecast-changing → own deploy window. A new optional `physics:` key extends the config schema: check against the v1.0 gate (schema unchanged for 4 weeks after v0.12.0; earliest v1.0 2026-12-20) before shipping. Measure on captures first, like #122.
+**Constraints.** Forecast-changing → own deploy window. A new optional `physics:` key extends the config schema: check against the v1.0 gate (schema unchanged for 4 weeks after v0.12.0; v1.0 gate review 2027-01-20) before shipping. Measure on captures first, like #122.
 
 ### #132 — Weather-Provider Outage: Reuse the Last Good Forecast Frame
 
