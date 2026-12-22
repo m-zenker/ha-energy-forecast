@@ -172,3 +172,79 @@ def test_partly_unavailable_room_is_kept(tmp_path, reader):
     app = _climate_app({"current_temperature": 20.0, "temperature": 21.0}, {"friendly_name": "Room"})
     result = reader(app, "climate.room", tmp_path / "climate_room.csv")
     assert result["current_temp"].tolist() == [20.0, 20.0]  # a missing hour carries the last reading
+
+
+# ── R3: older AppDaemon versions return no result for a notification ─────────
+
+
+def _daily_checks(monkeypatch, result, days: int) -> int:
+    monkeypatch.setattr("energy_forecast.energy_forecast.__version__", "0.12.1")
+    saved: dict = {}
+    calls: list = []
+
+    def call_service(service, **kwargs):
+        calls.append(service)
+        return result
+
+    def save(state):
+        saved.clear()
+        saved.update(state)
+
+    app = SimpleNamespace(
+        call_service=call_service, _load_update_check_state=lambda: dict(saved), _save_update_check_state=save
+    )
+    response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"tag_name": "v0.13.0"})
+    with patch("requests.get", return_value=response):
+        for _ in range(days):
+            EnergyForecast._check_for_update_cb(app, {})
+    return len(calls)
+
+
+def test_update_without_result_is_sent_twice_then_silent(monkeypatch):
+    assert _daily_checks(monkeypatch, None, 4) == 2
+
+
+def test_update_failure_retries_every_time(monkeypatch):
+    assert _daily_checks(monkeypatch, {"success": False}, 3) == 3
+
+
+def test_update_success_is_sent_once(monkeypatch):
+    assert _daily_checks(monkeypatch, {"success": True}, 3) == 1
+
+
+def _health_app(result, problems: list[str]):
+    app = _FakeSelf()
+    calls: list = []
+
+    def call_service(service, **kwargs):
+        calls.append(service)
+        return result
+
+    app.call_service = call_service
+    app._ml_model.health_problems.side_effect = lambda: list(problems)
+    return app, calls
+
+
+def test_health_without_result_is_sent_twice_then_silent():
+    app, calls = _health_app(None, ["no bands"])
+    for _ in range(4):
+        EnergyForecast._report_model_health(app)
+    assert len(calls) == 2
+
+
+def test_health_new_problem_is_sent_again():
+    problems = ["no bands"]
+    app, calls = _health_app(None, problems)
+    for _ in range(3):
+        EnergyForecast._report_model_health(app)
+    problems.append("no day types")
+    for _ in range(3):
+        EnergyForecast._report_model_health(app)
+    assert len(calls) == 4
+
+
+def test_health_failure_retries_every_time():
+    app, calls = _health_app({"success": False}, ["no bands"])
+    for _ in range(3):
+        EnergyForecast._report_model_health(app)
+    assert len(calls) == 3

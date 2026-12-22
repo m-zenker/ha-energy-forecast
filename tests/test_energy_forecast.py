@@ -1150,6 +1150,7 @@ class _FakeSelf:
         self._ml_model.retrain_reasons.return_value = []  # a bare MagicMock would be truthy
         self._ml_model.health_problems.return_value = []
         self._reported_health = None
+        self._unconfirmed_health = None
         self._forced_retrain_attempts = 0
         self.scheduled = []  # (callback, delay) of every run_in
         self._band_history = {}

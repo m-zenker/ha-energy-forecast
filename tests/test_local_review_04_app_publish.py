@@ -70,9 +70,8 @@ def test_only_a_newer_release_is_announced(monkeypatch, version, tag, notified):
     assert _update_check(monkeypatch, version, tag).call_service.called is notified
 
 
-@pytest.mark.parametrize("result", [None, {"success": False}])
-def test_update_notification_is_repeated_when_it_was_not_sent(monkeypatch, result):
-    fake = _update_check(monkeypatch, "0.12.1", "v0.13.0", sent=result)
+def test_update_notification_is_repeated_when_it_was_not_sent(monkeypatch):
+    fake = _update_check(monkeypatch, "0.12.1", "v0.13.0", sent={"success": False})
     fake.call_service.assert_called_once()
     fake._save_update_check_state.assert_not_called()
 

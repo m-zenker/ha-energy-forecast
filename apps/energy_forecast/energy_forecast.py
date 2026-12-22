@@ -383,6 +383,20 @@ def _finish_retrain_capture(app, capture_id: str) -> None:
         _LOGGER.warning("capture: retrain reference failed: %s", exc)
 
 
+def _notification_outcome(result: Any) -> str:
+    """Return "sent", "failed" or "unknown" for the result of a notification service call.
+
+    Current AppDaemon versions return a dict with "success", and None while Home Assistant
+    is disconnected. Older versions always return None, so the caller sends such a message
+    a second time and then treats it as sent.
+    """
+    if result is None:
+        return "unknown"
+    if isinstance(result, dict) and result.get("success") is False:
+        return "failed"
+    return "sent"
+
+
 class EnergyForecast(hass.Hass):
     """AppDaemon app that forecasts household energy consumption."""
 
@@ -649,6 +663,7 @@ class EnergyForecast(hass.Hass):
         self._seed_adaptive_cooldown()
         self._lock = threading.Lock()
         self._ev_last_known_hour: Any = None  # last hour with a numeric wallbox state (_ev_covered_until)
+        self._unconfirmed_health: tuple[str, ...] | None = None  # sent once without a result from AppDaemon
         self._reported_health: tuple[str, ...] | None = None  # problems HA was last told about; None = never
         self._forced_retrain_attempts = 0
 
@@ -1284,12 +1299,15 @@ class EnergyForecast(hass.Hass):
                 result = self.call_service(
                     "persistent_notification/dismiss", notification_id=MODEL_HEALTH_NOTIFICATION_ID
                 )
-            # AppDaemon logs most errors instead of raising them, and returns None while HA is disconnected.
             # Not sent: keep the old state, so the next report sends again (harmless, the id is fixed).
-            if result is None or (isinstance(result, dict) and result.get("success") is False):
-                _LOGGER.debug("Model health notification not sent: %s", result)
+            outcome = _notification_outcome(result)
+            if outcome == "failed" or (outcome == "unknown" and self._unconfirmed_health != problems):
+                _LOGGER.debug("Model health notification not confirmed: %s", result)
+                if outcome == "unknown":
+                    self._unconfirmed_health = problems
                 return
             self._reported_health = problems
+            self._unconfirmed_health = None
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Model health report failed: %s", exc)
 
@@ -3669,8 +3687,12 @@ class EnergyForecast(hass.Hass):
             message=f"A new version ({tag}) is available. You are running {__version__}.",
             notification_id="hef_update_available",
         )
-        # Not sent (see _report_model_health): try again at the next daily check.
-        if result is None or (isinstance(result, dict) and result.get("success") is False):
+        # See _notification_outcome: not sent → again at the next daily check; no result → once more.
+        outcome = _notification_outcome(result)
+        if outcome == "failed":
+            return
+        if outcome == "unknown" and state.get("unconfirmed_tag") != tag:
+            self._save_update_check_state({**state, "unconfirmed_tag": tag})
             return
         self._save_update_check_state({"last_notified_tag": tag})
 
