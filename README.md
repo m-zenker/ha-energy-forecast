@@ -92,6 +92,7 @@ In HA go to **Settings → Add-ons → Add-on Store**, install **AppDaemon**, th
     ├── heating_season.py
     ├── model.py
     ├── physics.py
+    ├── storage.py
     ├── clustering.py
     ├── weather.py
     ├── const.py
@@ -300,6 +301,7 @@ Unpinned packages can change on any restart. The app retrains at startup when sc
                ├── heating_season.py
                ├── model.py
                ├── physics.py
+               ├── storage.py
                ├── clustering.py
                ├── weather.py
                ├── const.py
