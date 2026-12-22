@@ -762,7 +762,8 @@ class EnergyForecastModel:
         sub_sensor_cols = [c for c in sub_sensor_cols if c in df.columns]
 
         base_features = [c for c in _FEATURES_BASE if c not in all_lag_cols] + active_lag_cols + sub_sensor_cols
-        if heating_buffer_temp_series is not None:
+        # All NaN = no reading overlaps the training rows; the dropna below would remove every row.
+        if heating_buffer_temp_series is not None and df["heating_buffer_temp"].notna().any():
             base_features = [*base_features, "heating_buffer_temp"]
         if drop_features:
             base_features = [c for c in base_features if c not in drop_features]
