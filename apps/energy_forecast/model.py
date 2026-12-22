@@ -641,7 +641,7 @@ class EnergyForecastModel:
 
         # ── Daily Regime Clustering (Stage 4) ───────────────────────────────
         # Built in local variables: they replace the ones in use together with the model, so a
-        # retrain that is skipped or fails leaves the running forecast as it was.
+        # retrain that is skipped or fails keeps the day types and fill values in use.
         new_regime_mode = "hard"
         new_oof_acc: float | None = None
         new_oof_majority: float | None = None

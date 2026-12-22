@@ -14,7 +14,17 @@ from energy_forecast.energy_forecast import EnergyForecast
 from energy_forecast.model import EnergyForecastModel, _compute_likely_ev_hours
 from energy_forecast.physics import ThermalPhysicsModel
 
-from tests.test_energy_forecast import _FakeSelf
+from tests.test_energy_forecast import (
+    TestFifteenMinCache as _RetrainDeps,
+)
+from tests.test_energy_forecast import (
+    TestUpdateSensorsExcludedRanges as _UpdateDeps,
+)
+from tests.test_energy_forecast import (
+    _FakeRetrain,
+    _FakeSelf,
+    _FakeUpdateSensors,
+)
 from tests.test_local_review_06_model_train import _forecast, _frames
 
 TODAY = pd.Timestamp("2026-01-15")
@@ -474,3 +484,140 @@ def test_commit_with_an_infinite_hour_is_skipped(tmp_path):
     pm = _physics(tmp_path, None)
     pm.commit_dhw_schedule({"legionella": ("2026-01-15", float("inf"))})
     assert pm.schedule["committed_override"] is None
+
+
+# ── Branch review: the wallbox rule through the whole update and retrain ─────
+
+
+def _idle_wallbox_history():
+    """Thirty days; the wallbox reported last ten days ago; one heavy household hour three hours ago."""
+    now = pd.Timestamp.now(tz="Europe/Zurich").tz_localize(None).floor("1h")
+    ts = pd.date_range(now - pd.Timedelta(days=30), now - pd.Timedelta(hours=1), freq="1h")
+    energy = pd.DataFrame({"timestamp": ts, "gross_kwh": 1.0})
+    energy.loc[len(energy) - 3, "gross_kwh"] = 7.5
+    wallbox = pd.DataFrame({"timestamp": ts[: 20 * 24], "kwh": 0.01})  # standby power only
+    return now, energy, wallbox
+
+
+def _with_real_wallbox_rule(stub, state="123.4"):
+    stub._ev_charging_sensor = "sensor.wallbox"
+    stub._ev_last_known_hour = None
+    stub.get_state = lambda entity_id, **kwargs: state if entity_id == "sensor.wallbox" else None
+    stub._ev_charging_cache_path = lambda: stub._cache_path.parent / "ev.csv"
+    stub._ev_covered_until = lambda *args, **kwargs: EnergyForecast._ev_covered_until(stub, *args, **kwargs)
+    return stub
+
+
+def _heavy_hours(df) -> list[float]:
+    return df.loc[df["gross_kwh"] > 2, "gross_kwh"].tolist()
+
+
+def test_retrain_keeps_heavy_household_hour(tmp_path, monkeypatch, caplog):
+    now, energy, wallbox = _idle_wallbox_history()
+    split = ha_data.split_ev_charging
+    _RetrainDeps()._patch_retrain_deps(monkeypatch)
+    monkeypatch.setattr(ha_data, "split_ev_charging", split)
+    monkeypatch.setattr(ha_data, "fetch_energy_history", lambda *a, **k: energy.copy())
+    monkeypatch.setattr(ha_data, "fetch_sub_sensor_history", lambda *a, **k: wallbox.copy())
+    stub = _with_real_wallbox_rule(_FakeRetrain(tmp_path / "energy_history.csv"))
+    caplog.set_level("INFO")
+    EnergyForecast._retrain(stub)
+    kwargs = stub._ml_model.train.call_args.kwargs
+    assert _heavy_hours(kwargs["energy_df"]) == [7.5]
+    assert len(kwargs["energy_df"]) == len(energy)  # no neighbours of an inferred charging hour dropped
+    assert set(kwargs["ev_df"]["ev_source"]) == {"sensor"}
+    assert "EV filter: 0 charging hours" in caplog.text
+
+
+@pytest.mark.parametrize(("failed", "expected"), [(False, [7.5]), (True, [])])
+def test_update_keeps_heavy_household_hour(tmp_path, monkeypatch, failed, expected):
+    """Only if the wallbox request worked: without an answer, nobody knows whether the car was charging."""
+    now, energy, wallbox = _idle_wallbox_history()
+    wallbox.attrs["request_failed"] = failed
+    split = ha_data.split_ev_charging
+    _UpdateDeps()._patch_update_sensors_deps(monkeypatch, energy, tmp_path)
+    monkeypatch.setattr(ha_data, "split_ev_charging", split)
+    monkeypatch.setattr(ha_data, "fetch_recent_sub_sensor", lambda *a, **k: wallbox)
+    stub = _with_real_wallbox_rule(_FakeUpdateSensors(tmp_path / "energy_history.csv"))
+    seen = {}
+    real = stub._aggregate
+
+    def aggregate(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    stub._aggregate = aggregate
+    EnergyForecast._update_sensors(stub)
+    assert _heavy_hours(stub._cached_recent_actuals) == expected
+    assert seen["ev_covered_until"] == (None if failed else now)
+
+
+def test_retrain_log_describes_weather_errors(tmp_path, monkeypatch, caplog):
+    import requests
+    from energy_forecast import weather
+
+    _RetrainDeps()._patch_retrain_deps(monkeypatch)
+
+    def failed(*args, **kwargs):
+        raise requests.ConnectionError("for url: https://weather.example/?latitude=12.3456")
+
+    monkeypatch.setattr(weather, "fetch_historical_weather", failed)
+    EnergyForecast._retrain(_FakeRetrain(tmp_path / "energy_history.csv"))
+    assert "Historical weather fetch failed" in caplog.text
+    assert "12.3456" not in caplog.text
+
+
+@pytest.mark.parametrize("fetch", [ha_data.fetch_sub_sensor_history, ha_data.fetch_recent_sub_sensor])
+@pytest.mark.parametrize(("answer", "failed"), [(TimeoutError(), True), ([[]], False)])
+def test_failed_request_differs_from_no_new_values(tmp_path, fetch, answer, failed):
+    path = tmp_path / "ev.csv"
+    pd.DataFrame({"timestamp": ["2026-01-01 10:00:00"], "kwh": [0.5]}).to_csv(path, index=False)
+
+    def get_history(**kwargs):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    df = fetch(SimpleNamespace(get_history=get_history), "sensor.wallbox", path)
+    assert len(df) == 1
+    assert df.attrs["request_failed"] is failed
+
+
+# ── Branch review: health notification without a result ──────────────────────
+
+
+def test_short_problem_is_dismissed_without_result():
+    problems: list[str] = []
+    app, calls = _health_app(None, problems)
+    for state in ([], [], ["no bands"], [], [], []):
+        problems[:] = state
+        EnergyForecast._report_model_health(app)
+    assert calls[-1] == "persistent_notification/dismiss"
+    n = len(calls)
+    EnergyForecast._report_model_health(app)
+    assert len(calls) == n
+
+
+def test_short_recovery_does_not_hide_the_problem():
+    problems: list[str] = []
+    app, calls = _health_app(None, problems)
+    for state in (["no bands"], ["no bands"], [], ["no bands"], ["no bands"]):
+        problems[:] = state
+        EnergyForecast._report_model_health(app)
+    assert calls[-1] == "persistent_notification/create"
+
+
+# ── Branch review: excluded ranges and coordinates ───────────────────────────
+
+
+def test_unclosed_quote_does_not_swallow_the_next_ranges(tmp_path):
+    ranges = _ranges(
+        tmp_path,
+        'start,end,reason\n2026-01-01,2026-01-02,"frost\n2026-02-01,2026-02-02,"a" b, c\n2026-03-01,2026-03-02,x\n',
+    )
+    assert [r[0].month for r in ranges] == [1, 2, 3]
+
+
+def test_line_with_only_spaces_is_skipped(tmp_path, caplog):
+    assert len(_ranges(tmp_path, "start,end,reason\n   \n2026-01-01,2026-01-02,frost\n")) == 1
+    assert not caplog.records

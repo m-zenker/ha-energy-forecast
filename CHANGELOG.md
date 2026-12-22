@@ -57,7 +57,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `apps/energy_forecast/energy_forecast.py` — `ev_today` and `ev_yesterday` now show the full energy measured by the wallbox. Before, each hour was capped at `ev_charger_kw`.
 
-- `apps/energy_forecast/energy_forecast.py` — the daily update check announces only releases newer than the installed version, and tries again the next day if the notification could not be sent. If AppDaemon returns no result, it is sent once and not repeated.
+- `apps/energy_forecast/energy_forecast.py` — the daily update check announces only releases newer than the installed version, and tries again the next day if the notification could not be sent. If AppDaemon returns no result, it is sent at most twice.
 
 - `apps/energy_forecast/energy_forecast.py` — in MQTT mode, the hourly records are now published before the sensor state, so automations triggered by the state read the new records.
 

@@ -383,6 +383,14 @@ def _finish_retrain_capture(app, capture_id: str) -> None:
         _LOGGER.warning("capture: retrain reference failed: %s", exc)
 
 
+def _coordinate(args: dict, name: str) -> float:
+    """Return args[name] as a number; the error does not repeat the value, it ends up in the log."""
+    try:
+        return float(args[name])
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number with a decimal point") from None
+
+
 def _room_area_m2(item: dict, default: float = 20.0) -> float:
     """Return the area of a room_thermostats entry; the default if it is blank or not a usable number."""
     raw = item.get("area_m2")
@@ -439,8 +447,8 @@ class EnergyForecast(hass.Hass):
         self._energy_sensor: str = self.args["energy_sensor"]
         self._outdoor_sensor: str | None = self.args.get("outdoor_temp_sensor")
         self._plz: str = str(self.args.get("plz", ""))
-        self._lat: float = float(self.args["latitude"])
-        self._lon: float = float(self.args["longitude"])
+        self._lat: float = _coordinate(self.args, "latitude")
+        self._lon: float = _coordinate(self.args, "longitude")
         self._weight_halflife: float = float(self.args.get("weight_halflife_days", 90))
         self._ev_threshold: float = float(self.args.get("ev_charging_threshold_kwh", EV_CHARGING_THRESHOLD_KWH))
         # Fixed charger power in kW — subtracted from charging hours so the
@@ -1302,8 +1310,8 @@ class EnergyForecast(hass.Hass):
         """Keep one HA notification in step with what the forecast is missing. Never raises."""
         try:
             problems = tuple(self._ml_model.health_problems())
-            if problems == self._reported_health:
-                return
+            if problems == self._reported_health and self._unconfirmed_health is None:
+                return  # an unconfirmed send may have changed what HA shows, so the old state is sent again
             if problems:
                 lead = "There is no forecast" if self._ml_model.model is None else "The forecast is running without"
                 result = self.call_service(
@@ -1864,12 +1872,12 @@ class EnergyForecast(hass.Hass):
 
         # ── Subtract EV charging from gross import ────────────────────────────
         _ev_sensor_coverage: tuple | None = None
-        _ev_covered_until = self._ev_covered_until(now_ts) if self._ev_charging_sensor else None
         if self._ev_charging_sensor:
             try:
                 _ev_hist = ha_data.fetch_sub_sensor_history(
                     self, self._ev_charging_sensor, self._ev_charging_cache_path(), timezone=self._timezone
                 )
+                _ev_covered_until = self._ev_covered_until(now_ts, _ev_hist.attrs.get("request_failed", False))
                 _ev_hist_stripped = _strip_tz(_ev_hist, self._timezone)
                 if _ev_hist_stripped.empty:
                     _LOGGER.warning(
@@ -2203,8 +2211,6 @@ class EnergyForecast(hass.Hass):
         # AppDaemon's 10s callback limit. Full 30-day resync happens in _retrain().
         _ev_actuals_df: pd.DataFrame | None = None
         _ev_covered_until = None
-        if self._ev_charging_sensor:
-            _ev_covered_until = self._ev_covered_until(pd.Timestamp.now(tz=self._timezone).tz_localize(None))
         try:
             full_actuals = ha_data.fetch_recent_energy(
                 self,
@@ -2255,6 +2261,10 @@ class EnergyForecast(hass.Hass):
                 try:
                     _ev_recent = ha_data.fetch_recent_sub_sensor(
                         self, self._ev_charging_sensor, self._ev_charging_cache_path(), timezone=self._timezone
+                    )
+                    _ev_covered_until = self._ev_covered_until(
+                        pd.Timestamp.now(tz=self._timezone).tz_localize(None),
+                        _ev_recent.attrs.get("request_failed", False),
                     )
                     _ev_actuals_df = _strip_tz(_ev_recent, self._timezone)
                 except (OSError, ValueError, KeyError) as exc:
@@ -2714,12 +2724,13 @@ class EnergyForecast(hass.Hass):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("15m cache hourly update failed (non-fatal): %s", exc)
 
-    def _ev_covered_until(self, now_ts: Any) -> Any:
+    def _ev_covered_until(self, now_ts: Any, request_failed: bool = False) -> Any:
         """Return the last hour for which the wallbox counter is known, or None.
 
         An idle wallbox writes no new values. While its state is a number, every
-        hour without a row was an hour without charging. During a dropout the last
-        known hour still counts, so days of known idle time are not judged again.
+        hour without a row was an hour without charging, unless the history request
+        failed. During a dropout the last known hour still counts, so days of known
+        idle time are not judged again.
         """
         import pandas as pd
 
@@ -2727,7 +2738,7 @@ class EnergyForecast(hass.Hass):
             known = math.isfinite(float(self.get_state(self._ev_charging_sensor)))
         except (TypeError, ValueError):
             known = False
-        if known:
+        if known and not request_failed:
             self._ev_last_known_hour = pd.Timestamp(now_ts).floor("1h")
         return self._ev_last_known_hour
 

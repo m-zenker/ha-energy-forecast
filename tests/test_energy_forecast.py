@@ -1160,7 +1160,7 @@ class _FakeSelf:
         self._baseline_mode = False
         self._sub_energy_sensors = []
 
-    def _ev_covered_until(self, now_ts):
+    def _ev_covered_until(self, now_ts, request_failed=False):
         return None
 
     def log(self, msg, level="INFO"):  # AppDaemon log stub
@@ -5049,7 +5049,7 @@ class _FakeRetrain:
         self._ev_threshold = 7.0
         self._ev_charger_kw = 9.0
         self._ev_charging_sensor = None
-        self._ev_covered_until = lambda now_ts: None
+        self._ev_covered_until = lambda *args, **kwargs: None
         self._solar_sensor = None
         self._grid_export_sensor = None
         self._battery_charge_sensor = None
@@ -5400,7 +5400,7 @@ class _FakeUpdateSensors:
         self._ev_threshold = 7.0
         self._ev_charger_kw = 9.0
         self._ev_charging_sensor = None
-        self._ev_covered_until = lambda now_ts: None
+        self._ev_covered_until = lambda *args, **kwargs: None
         self._solar_sensor = None
         self._grid_export_sensor = None
         self._battery_charge_sensor = None
