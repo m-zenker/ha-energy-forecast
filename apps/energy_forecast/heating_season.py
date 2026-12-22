@@ -15,13 +15,14 @@ Days with fewer than MIN_DAY_HOURS hourly values never decide; they carry the pr
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from . import storage
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -211,13 +212,16 @@ def project_heating_active(
 def save_thresholds(t: HeatingThresholds, path: Path) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(t)))
+        storage.write_json(asdict(t), path)
     except OSError as exc:
         _LOGGER.warning("Could not persist heating thresholds to %s: %s", path, exc)
 
 
 def load_thresholds(path: Path) -> HeatingThresholds | None:
     try:
-        return HeatingThresholds(**json.loads(path.read_text()))
-    except (OSError, ValueError, TypeError):
+        return HeatingThresholds(**storage.read_json(path, {}))
+    except TypeError:  # no file, or fields of another version
+        return None
+    except storage.StorageUnreadable as exc:
+        _LOGGER.warning("Heating thresholds not loaded: %s", exc)
         return None

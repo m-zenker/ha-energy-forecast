@@ -1160,12 +1160,13 @@ class TestTrainWithPhysics:
         assert "heating_sub_meter_df" not in mock_calibrate.call_args.kwargs
 
     def test_calibrate_skipped_when_fresh(self, tmp_path):
-        from energy_forecast.physics import ThermalPhysicsModel, _atomic_write_json, _default_calibration
+        from energy_forecast import storage
+        from energy_forecast.physics import ThermalPhysicsModel, _default_calibration
 
         model_dir = tmp_path / "physics_models"
         model_dir.mkdir(parents=True)
         fresh_calib = {**_default_calibration(), "calibrated_at": pd.Timestamp.now().isoformat()}
-        _atomic_write_json(model_dir / "physics_calibration.json", fresh_calib)
+        storage.write_json(fresh_calib, model_dir / "physics_calibration.json")
         pm = ThermalPhysicsModel(model_dir, self._physics_config())
         assert pm.calibration_stale is False
         with patch.object(pm, "calibrate") as mock_calibrate:

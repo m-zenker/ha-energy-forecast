@@ -3539,7 +3539,7 @@ class TestPredHistoryPersistence:
         assert app._pred_history == {}
         assert app._actuals_history == {}
         # Warning should be logged
-        assert any("Failed to load" in r.message for r in caplog.records)
+        assert any("pred_history.json is damaged" in r.message for r in caplog.records)
 
     def test_save_creates_file_atomically(self, tmp_path, monkeypatch):
         """Verify that .tmp file is used (save is atomic)."""
@@ -3557,6 +3557,7 @@ class TestPredHistoryPersistence:
         app._band_history = {}
         app._actuals_history = {now - pd.Timedelta(days=2): 2.0}
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
 
         # Save
         EnergyForecast._save_pred_history(app)
@@ -3589,6 +3590,7 @@ class TestPredHistoryPersistence:
         app._band_history = {}
         app._actuals_history = {}
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
 
         # Mock open to raise OSError
         mock_open = MagicMock()
@@ -3620,6 +3622,7 @@ class TestPredHistoryPersistence:
 
         app, path = self._basis_app(tmp_path, monkeypatch)
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
         EnergyForecast._save_pred_history(app)
         assert json.loads(path.read_text())["actuals_basis"] == "target"
         app._actuals_on_target_basis = False
@@ -3635,6 +3638,7 @@ class TestPredHistoryPersistence:
         recent = (pd.Timestamp.now().floor("1h") - pd.Timedelta(hours=5)).isoformat()
         path.write_text(json.dumps({"pred": {}, "actuals": {recent: 1.0}}))
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
         EnergyForecast._load_pred_history(app)
         assert app._actuals_on_target_basis is False
 
@@ -3652,6 +3656,7 @@ class TestPredHistoryPersistence:
 
         path.unlink()
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
         EnergyForecast._load_pred_history(app)
         assert app._actuals_on_target_basis is True
 
@@ -3664,6 +3669,7 @@ class TestPredHistoryPersistence:
         app._pred_history = {}
         app._actuals_history = {}
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
         now = pd.Timestamp.now().normalize()
         bands = {now - pd.Timedelta(days=1): (0.5, 1.5), now - pd.Timedelta(days=2): (0.0, 2.25)}
         app._band_history = dict(bands)
@@ -5426,6 +5432,7 @@ class _FakeUpdateSensors:
         self._band_history = {}
         self._actuals_history = {}
         self._actuals_on_target_basis = True
+        self._pred_history_unread = False
         self._last_band_log_key = None
         self._actuals_migration_warned = frozenset()
         self._baseline_included_sensors = []

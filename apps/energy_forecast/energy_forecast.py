@@ -23,7 +23,6 @@ import functools
 import json
 import logging
 import math
-import os
 import re
 import threading
 from datetime import date, datetime, time, timedelta
@@ -33,9 +32,11 @@ from typing import TYPE_CHECKING, Any
 import hassapi as hass
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pandas as pd
 
-from . import __version__, accuracy, capture, ha_data, heating_season, weather
+from . import __version__, accuracy, capture, ha_data, heating_season, storage, weather
 from .const import (
     CACHE_PATH,
     CAPTURE_DIR,
@@ -632,6 +633,7 @@ class EnergyForecast(hass.Hass):
         # Served P10/P90 per target hour, kept alongside _pred_history (keep-first, 30d): {ts: (low, high)}
         self._band_history: dict[Any, tuple[float, float]] = {}
         self._actuals_history: dict[Any, float] = {}  # key: pd.Timestamp (floored 1h), rolling 30d actuals
+        self._pred_history_unread: bool = False  # the saved file could not be read yet
         self._actuals_on_target_basis: bool = True  # False until legacy gross actuals are migrated (#117)
         self._last_band_log_key: tuple | None = None  # dedupe: (status, n_days) last logged at INFO
         self._actuals_migration_warned: frozenset = frozenset()  # dedupe: missing-prefix set already warned about
@@ -3725,61 +3727,67 @@ class EnergyForecast(hass.Hass):
         self._save_update_check_state({"last_notified_tag": tag})
 
     def _load_pred_history(self) -> None:
-        """Load prediction and actuals history from JSON file.
+        """Merge the saved accuracy history of the last 30 days into memory; values in memory win.
 
-        Format: {"pred": {"<ISO ts>": float, ...}, "actuals": {"<ISO ts>": float, ...}}
-        Applies 30-day pruning immediately and uses keep-first semantics (loaded entries
-        do not overwrite anything already in memory). On startup, memory dicts are empty,
-        so all loaded entries are accepted. Handles missing or corrupt files gracefully.
+        Format: {"pred": {"<ISO ts>": float}, "actuals": {...}, "bands": {"<ISO ts>": [lo, hi]}}.
+        Entries that cannot be used are skipped and a copy of the file is kept. If the file cannot be
+        read at all, _save_pred_history() tries again before it writes.
         """
         import pandas as pd
 
-        if not PRED_HISTORY_PATH.exists():
-            return  # No saved history yet, start fresh
         try:
-            with open(PRED_HISTORY_PATH) as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, KeyError, ValueError, OSError) as exc:
-            _LOGGER.warning("Failed to load pred_history: %s", exc)
+            data = storage.read_json(PRED_HISTORY_PATH, {})
+        except storage.StorageUnreadable as exc:
+            self._pred_history_unread = True
+            _LOGGER.warning("Accuracy history not loaded, trying again with the next update: %s", exc)
+            return
+        self._pred_history_unread = False
+        if not data:
             return
 
-        self._actuals_on_target_basis = data.get("actuals_basis") == "target"
+        on_target_basis = data.get("actuals_basis") == "target"
+        if not self._actuals_history:
+            self._actuals_on_target_basis = on_target_basis
+        # Gross and target-corrected actuals must not share one history; those in memory are current.
+        same_basis = on_target_basis == self._actuals_on_target_basis
 
-        try:
-            now = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
-            cutoff = now.floor("1h") - pd.Timedelta(days=30)
+        cutoff = pd.Timestamp.now(tz=self._timezone).tz_localize(None).floor("1h") - pd.Timedelta(days=30)
+        skipped = 0
 
-            # Load and prune prediction history
-            for ts_str, kwh in data.get("pred", {}).items():
-                ts = pd.Timestamp(ts_str)
-                if ts >= cutoff and ts not in self._pred_history:
-                    self._pred_history[ts] = float(kwh)
+        def merge(key: str, history: dict, convert: Callable[[Any], Any]) -> None:
+            nonlocal skipped
+            saved = data.get(key) or {}
+            if not isinstance(saved, dict):
+                skipped += 1
+                return
+            for ts_str, value in saved.items():
+                try:
+                    ts, converted = pd.Timestamp(ts_str), convert(value)
+                    if ts >= cutoff and ts not in history:
+                        history[ts] = converted
+                except (ValueError, TypeError, IndexError, KeyError):
+                    skipped += 1
 
-            # Load and prune actuals history
-            for ts_str, kwh in data.get("actuals", {}).items():
-                ts = pd.Timestamp(ts_str)
-                if ts >= cutoff and ts not in self._actuals_history:
-                    self._actuals_history[ts] = float(kwh)
-
-            # Band history (absent in files written before #121)
-            for ts_str, band in (data.get("bands") or {}).items():
-                ts = pd.Timestamp(ts_str)
-                if ts >= cutoff and ts not in self._band_history:
-                    self._band_history[ts] = (float(band[0]), float(band[1]))
-
-            n_pred = len(self._pred_history)
-            n_actuals = len(self._actuals_history)
-            _LOGGER.info("Loaded pred_history: %d predictions, %d actuals", n_pred, n_actuals)
-        except (ValueError, TypeError, IndexError) as exc:
-            _LOGGER.warning("Failed to parse pred_history data: %s", exc)
+        merge("pred", self._pred_history, float)
+        if same_basis:
+            merge("actuals", self._actuals_history, float)
+        merge("bands", self._band_history, lambda band: (float(band[0]), float(band[1])))
+        if skipped:
+            _LOGGER.warning("Accuracy history: %d unusable entries skipped", skipped)
+            try:
+                storage.keep_damaged_copy(PRED_HISTORY_PATH)
+            except OSError as exc:
+                _LOGGER.warning("No copy of the damaged accuracy history could be kept: %s", exc)
+        _LOGGER.info(
+            "Loaded pred_history: %d predictions, %d actuals", len(self._pred_history), len(self._actuals_history)
+        )
 
     def _save_pred_history(self) -> None:
-        """Serialize prediction and actuals history to JSON file.
-
-        Writes atomically (to .tmp, then os.replace) to avoid corruption on crash.
-        Catches OSError and logs warning — save failure should never break forecast cycle.
-        """
-
+        """Save prediction and actuals history; a failure is logged and never breaks the forecast cycle."""
+        if self._pred_history_unread:
+            self._load_pred_history()
+            if self._pred_history_unread:
+                return  # do not replace a file whose content is unknown
         try:
             data = {
                 "pred": {ts.isoformat(): float(kwh) for ts, kwh in self._pred_history.items()},
@@ -3787,10 +3795,7 @@ class EnergyForecast(hass.Hass):
                 "bands": {ts.isoformat(): [float(lo), float(hi)] for ts, (lo, hi) in self._band_history.items()},
                 "actuals_basis": "target" if self._actuals_on_target_basis else "gross",
             }
-            tmp_path = PRED_HISTORY_PATH.with_suffix(".json.tmp")
-            with open(tmp_path, "w") as f:
-                json.dump(data, f, default=str)
-            os.replace(tmp_path, PRED_HISTORY_PATH)
+            storage.write_json(data, PRED_HISTORY_PATH)
         except OSError as exc:
             _LOGGER.warning("Failed to save pred_history: %s", exc)
 
@@ -3798,33 +3803,17 @@ class EnergyForecast(hass.Hass):
         return self._cache_path.parent / "update_check_state.json"
 
     def _load_update_check_state(self) -> dict[str, str]:
-        """Load the update-check dedup state (`{"last_notified_tag": ...}`).
-
-        Missing or corrupt file is treated as "no prior notification" — logged
-        at WARNING, never raises.
-        """
-        path = self._update_check_state_path()
-        if not path.exists():
-            return {}
+        """Load the update-check state (`{"last_notified_tag": ...}`); empty if it cannot be used."""
         try:
-            with open(path) as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            return storage.read_json(self._update_check_state_path(), {})
+        except storage.StorageUnreadable as exc:
             _LOGGER.warning("Failed to load update_check_state: %s", exc)
             return {}
 
     def _save_update_check_state(self, state: dict[str, str]) -> None:
-        """Serialize update-check dedup state atomically (tmp file + os.replace).
-
-        Save failure is logged at WARNING and never raises — worst case, the
-        same version is re-notified on the next daily run.
-        """
-        path = self._update_check_state_path()
+        """Save the update-check state. On failure the same version is announced again the next day."""
         try:
-            tmp_path = path.with_suffix(".json.tmp")
-            with open(tmp_path, "w") as f:
-                json.dump(state, f)
-            os.replace(tmp_path, path)
+            storage.write_json(state, self._update_check_state_path())
         except OSError as exc:
             _LOGGER.warning("Failed to save update_check_state: %s", exc)
 

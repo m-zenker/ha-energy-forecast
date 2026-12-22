@@ -5,10 +5,10 @@ See docs/superpowers/specs/2026-06-22-physics-ml-hybrid-design.md for the design
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
-import json
 import logging
-import os
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -16,6 +16,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import pandas as pd
 
+from . import storage
 from .const import EV_MIN_CHARGE_KWH
 
 _LOGGER = logging.getLogger("energy_forecast.physics")
@@ -82,27 +83,6 @@ def _default_schedule() -> dict[str, Any]:
         "committed_override": None,
         "override_history": [],
     }
-
-
-def _atomic_write_json(path: Path, data: dict) -> None:
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp_path, "w") as fh:
-        json.dump(data, fh, indent=2, default=str)
-    os.replace(tmp_path, path)
-
-
-def _read_json_or_default(path: Path, default: dict) -> dict:
-    if not path.exists():
-        return dict(default)
-    try:
-        with open(path) as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            raise ValueError("root is not an object")
-        return data
-    except (OSError, json.JSONDecodeError, ValueError) as e:
-        _LOGGER.warning(f"Failed to read {path.name}: {e} — using defaults")
-        return dict(default)
 
 
 class OverrideVerification(NamedTuple):
@@ -245,18 +225,71 @@ class ThermalPhysicsModel:
         self._schedule_path = model_dir / "physics_schedule.json"
         self._config = config
 
-        calib_defaults = _default_calibration()
-        self._calib = {**calib_defaults, **_read_json_or_default(self._calibration_path, calib_defaults)}
-        schedule_defaults = _default_schedule()
-        self._schedule = {**schedule_defaults, **_read_json_or_default(self._schedule_path, schedule_defaults)}
-        # #94: older schedule files carry a stale dhw_tank_volume_l copy; the config value is the
-        # volume of record, so drop it here and the next atomic write cleans the file.
-        self._schedule.pop("dhw_tank_volume_l", None)
-        self._schedule["committed_override"] = self._usable_committed(self._schedule["committed_override"])
+        self._schedule_lock = threading.RLock()  # held while the schedule is changed and saved
+        self._calib = _default_calibration()
+        self._schedule = _default_schedule()
+        self._load_calibration()
+        self._load_schedule()
 
         self._tau_hours: float | None = None  # set externally by Plan B from EnergyForecastModel._tau_hours
 
-    def _usable_committed(self, committed: Any) -> dict | None:
+    # Set while a saved file could not be read. It is then not written, and read again before the next save.
+    _calib_unread = False
+    _schedule_unread = False
+    _pending_commits: tuple[tuple[dict, str], ...] = ()  # (override, time) committed in the meantime
+
+    def __getstate__(self) -> dict:
+        """State for deepcopy and pickle: without the lock, and with a schedule no commit is changing."""
+        with self._schedule_lock:
+            state = {**self.__dict__, "_schedule": copy.deepcopy(self._schedule)}
+        del state["_schedule_lock"]
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._schedule_lock = threading.RLock()
+
+    def _load_calibration(self) -> None:
+        try:
+            saved = storage.read_json(self._calibration_path, {})
+        except storage.StorageUnreadable as exc:
+            self._calib_unread = True
+            _LOGGER.warning(f"Physics calibration not loaded, defaults are used until it can be read: {exc}")
+            return
+        self._calib_unread = False
+        self._calib = {**self._calib, **saved}
+
+    def _load_schedule(self) -> None:
+        """Load the saved schedule, then repeat the commits made while it could not be read."""
+        with self._schedule_lock:
+            try:
+                saved = storage.read_json(self._schedule_path, {})
+            except storage.StorageUnreadable as exc:
+                log = _LOGGER.debug if self._schedule_unread else _LOGGER.warning
+                log(f"DHW schedule not loaded, trying again with the next use: {exc}")
+                self._schedule_unread = True
+                return
+            schedule = {**_default_schedule(), **saved}
+            # #94: older schedule files carry a stale dhw_tank_volume_l copy; the config value is the
+            # volume of record, so drop it here and the next atomic write cleans the file.
+            schedule.pop("dhw_tank_volume_l", None)
+            schedule["committed_override"] = self._usable_committed(
+                schedule["committed_override"], schedule["T_legionella"]
+            )
+            for override, committed_at in self._pending_commits:
+                self._apply_commit(schedule, override, committed_at)
+            self._schedule = schedule
+            self._schedule_unread = False
+            self._pending_commits = ()
+
+    def _save_schedule(self) -> None:
+        if self._schedule_unread:
+            _LOGGER.warning("DHW schedule not saved: the saved file cannot be read. It is saved with a later change.")
+            return
+        storage.write_json(self._schedule, self._schedule_path, indent=2)
+
+    @staticmethod
+    def _usable_committed(committed: Any, t_legionella: float) -> dict | None:
         """Return the saved override without entries the hourly lookup cannot use.
 
         Older versions saved them unchecked, and one such entry stops every update.
@@ -275,7 +308,7 @@ class ThermalPhysicsModel:
                 kind in _VALID_OVERRIDE_KINDS
                 and isinstance(value, list)
                 and len(value) == length
-                and _usable_override(value[0], value[1], self._schedule["T_legionella"] if length == 2 else value[2])
+                and _usable_override(value[0], value[1], t_legionella if length == 2 else value[2])
             ):
                 kept[kind] = value
             else:
@@ -284,6 +317,8 @@ class ThermalPhysicsModel:
 
     @property
     def schedule(self) -> dict:
+        if self._schedule_unread:
+            self._load_schedule()
         return self._schedule
 
     def _initial_t_tank_for_window(self, dhw_df: pd.DataFrame | None, timestamps: pd.DatetimeIndex) -> float:
@@ -559,7 +594,7 @@ class ThermalPhysicsModel:
         baseline_kwh, baseline_t_tank, _ = self._dhw_kwh_series(
             timestamps, t_ambient, initial_t_tank, override_lookup=None
         )
-        committed = self._schedule.get("committed_override")
+        committed = self.schedule.get("committed_override")
         if not committed:
             return pd.Series(0.0, index=timestamps)
 
@@ -906,6 +941,8 @@ class ThermalPhysicsModel:
         away_df: pd.DataFrame | None = None,
     ) -> None:
         try:
+            if self._calib_unread:
+                self._load_calibration()
             q_base_el = self._calibrate_base_load(energy_df, away_df, ev_df, holdout_cutoff)
             if q_base_el is not None:
                 self._calib["Q_base_el"] = q_base_el
@@ -919,16 +956,21 @@ class ThermalPhysicsModel:
                 self._calib["UA_dhw"] = ua_dhw
 
             self._calib["calibrated_at"] = pd.Timestamp.now().isoformat()
-            _atomic_write_json(self._calibration_path, self._calib)
+            if not self._calib_unread:
+                storage.write_json(self._calib, self._calibration_path, indent=2)
 
-            if dhw_df is not None and not dhw_df.empty:
-                inferred = self._infer_dhw_schedule(dhw_df)
-                if inferred is not None:
-                    if self._check_legionella_stability(inferred["legionella_dow"], inferred["legionella_hour"]):
+            with self._schedule_lock:
+                if self._schedule_unread:
+                    self._load_schedule()
+                if dhw_df is not None and not dhw_df.empty:
+                    inferred = self._infer_dhw_schedule(dhw_df)
+                    if inferred is not None:
+                        if not self._check_legionella_stability(
+                            inferred["legionella_dow"], inferred["legionella_hour"]
+                        ):
+                            inferred = {k: v for k, v in inferred.items() if not k.startswith("legionella")}
                         self._schedule.update(inferred)
-                    else:
-                        self._schedule.update({k: v for k, v in inferred.items() if not k.startswith("legionella")})
-            _atomic_write_json(self._schedule_path, self._schedule)
+                self._save_schedule()
         except Exception as e:
             _LOGGER.warning(f"Physics calibration failed: {e} — retaining previous/default parameters")
 
@@ -937,11 +979,22 @@ class ThermalPhysicsModel:
         This is net-new code — the previous implementation was a flat replace. Never
         raises: a malformed entry logs a WARNING and is skipped, never corrupting the
         rest of the merge (R1 write-time validation contract)."""
-        if self._schedule.get("committed_override") is None:
-            self._schedule["committed_override"] = {}
-        committed = self._schedule["committed_override"]
-        history = self._schedule.setdefault("override_history", [])
-        now_iso = dt.datetime.now(dt.UTC).isoformat()
+        committed_at = dt.datetime.now(dt.UTC).isoformat()
+        with self._schedule_lock:
+            if self._schedule_unread:
+                self._load_schedule()
+            self._apply_commit(self._schedule, override, committed_at)
+            if self._schedule_unread:
+                self._pending_commits = (*self._pending_commits, (copy.deepcopy(override), committed_at))
+            self._save_schedule()
+        _LOGGER.info(f"DHW schedule committed: {override}")
+
+    def _apply_commit(self, schedule: dict, override: dict, now_iso: str) -> None:
+        """Merge *override* into committed_override and override_history of *schedule*."""
+        if schedule.get("committed_override") is None:
+            schedule["committed_override"] = {}
+        committed = schedule["committed_override"]
+        history = schedule.setdefault("override_history", [])
 
         for kind, value in override.items():
             if value is None:
@@ -957,7 +1010,7 @@ class ThermalPhysicsModel:
                     _LOGGER.warning(f"commit_dhw_schedule: malformed legionella value {value!r} — skipping")
                     continue
                 date_str, hour = value
-                target_c = self._schedule["T_legionella"]
+                target_c = schedule["T_legionella"]
             else:  # comfort_boost
                 if not (isinstance(value, list | tuple) and len(value) == 3):
                     _LOGGER.warning(f"commit_dhw_schedule: malformed comfort_boost value {value!r} — skipping")
@@ -976,9 +1029,7 @@ class ThermalPhysicsModel:
             self._replace_or_append_history(history, kind, date_str, hour, float(target_c), now_iso)
 
         if not committed:
-            self._schedule["committed_override"] = None
-        _atomic_write_json(self._schedule_path, self._schedule)
-        _LOGGER.info(f"DHW schedule committed: {override}")
+            schedule["committed_override"] = None
 
     @staticmethod
     def _mark_history_cancelled(history: list[dict], kind: str, date_str: str, hour: int) -> None:
