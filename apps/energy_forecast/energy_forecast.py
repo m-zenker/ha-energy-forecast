@@ -539,7 +539,16 @@ class EnergyForecast(hass.Hass):
             "heating_curve_points": [[-20, 55.5], [-5, 46.0], [5, 39.5], [20, 25.0]],
             "room_thermostats": [],
         }
-        self._physics_config: dict = {**default_physics_config, **physics_raw}
+        # A key left blank in YAML arrives as None and keeps its default.
+        self._physics_config: dict = {
+            **default_physics_config,
+            **{k: v for k, v in physics_raw.items() if v is not None},
+        }
+        if isinstance(self._physics_config["cop_formula"], dict):
+            self._physics_config["cop_formula"] = {
+                **default_physics_config["cop_formula"],
+                **{k: v for k, v in self._physics_config["cop_formula"].items() if v is not None},
+            }
 
         room_therm_raw = self._physics_config.get("room_thermostats") or []
         self._room_thermostats: list[dict] = []
