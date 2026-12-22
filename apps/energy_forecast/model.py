@@ -36,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import pickle
 import shutil
 import statistics
@@ -1719,9 +1720,18 @@ class EnergyForecastModel:
                     )
                     return False
             _LOGGER.warning("rollback_model: restoring from archive %s", latest.name)
+            # Copy everything first: a full disk must not leave a mix of two models or none at all.
+            staging = self._model_dir / ".rollback"
+            shutil.rmtree(staging, ignore_errors=True)
+            try:
+                staging.mkdir()
+                for src in latest.iterdir():
+                    shutil.copy2(src, staging / src.name)
+                for src in list(staging.iterdir()):
+                    os.replace(src, self._model_dir / src.name)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
             self._remove_files_missing_in(latest)
-            for src in latest.iterdir():
-                shutil.copy2(src, self._model_dir / src.name)
             self._load()
             return True
         except Exception as exc:  # noqa: BLE001

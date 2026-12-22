@@ -334,3 +334,143 @@ def test_retrain_without_regimes_keeps_the_stored_objects(tmp_path):
     assert m._enable_regimes is False
     assert m._clusterer is clusterer
     assert m._regime_model is regime_model
+
+
+# ── R6: a rollback must not lose the current model when copying fails ────────
+
+
+def _model_files(folder) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+
+
+def _two_trainings(tmp_path):
+    energy, weather = _frames()
+    m = EnergyForecastModel(tmp_path)
+    m.train(energy, weather, None, weight_halflife_days=0)
+    m.train(energy, weather, None, enable_regimes=True, regime_count=2, weight_halflife_days=0)
+    return m
+
+
+def test_rollback_copy_error_keeps_current_model(tmp_path, monkeypatch):
+    m = _two_trainings(tmp_path)
+    before, model = _model_files(tmp_path), m.model
+    real_copy, copied = model_mod.shutil.copy2, []
+
+    def disk_full(src, dst):
+        if copied:
+            raise OSError("No space left on device")
+        copied.append(src)
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(model_mod.shutil, "copy2", disk_full)
+    assert m.rollback_model() is False
+    assert _model_files(tmp_path) == before
+    assert m.model is model
+    assert not (tmp_path / ".rollback").exists()
+
+
+def test_rollback_still_removes_files_of_the_replaced_model(tmp_path):
+    m = _two_trainings(tmp_path)
+    assert (tmp_path / "regime_model.pkl").exists()
+    (tmp_path / ".rollback").mkdir()  # left over from a crash
+    (tmp_path / ".rollback" / "old.pkl").write_bytes(b"x")
+    assert m.rollback_model() is True
+    assert not (tmp_path / "regime_model.pkl").exists()
+    assert not (tmp_path / "old.pkl").exists()
+    assert not (tmp_path / ".rollback").exists()
+    assert m.health_problems() == []
+
+
+# ── R7: commas in the reason of any excluded range ───────────────────────────
+
+
+def _ranges(tmp_path, text: str | bytes, caplog=None):
+    import logging
+
+    path = tmp_path / "excluded_ranges.csv"
+    path.write_bytes(text if isinstance(text, bytes) else text.encode())
+    return ha_data.load_excluded_ranges(path, "Europe/Zurich", logging.getLogger("energy_forecast"))
+
+
+def test_comma_in_second_reason(tmp_path):
+    ranges = _ranges(
+        tmp_path, "start,end,reason\n2026-01-01,2026-01-02,frost\n2026-02-01,2026-02-02,meter fault, replaced\n"
+    )
+    assert [r[2] for r in ranges] == ["frost", "meter fault, replaced"]
+    assert ranges[1][0] == pd.Timestamp("2026-02-01")
+
+
+def test_quoted_reason(tmp_path):
+    ranges = _ranges(tmp_path, 'start,end,reason\n2026-01-01,2026-01-02,"meter fault, replaced"\n')
+    assert ranges[0][2] == "meter fault, replaced"
+
+
+def test_short_row(tmp_path):
+    ranges = _ranges(tmp_path, "start,end,reason\n2026-01-01,2026-01-02\n")
+    assert [r[2] for r in ranges] == [""]
+
+
+def test_byte_order_mark(tmp_path):
+    assert len(_ranges(tmp_path, b"\xef\xbb\xbfstart,end,reason\n2026-01-01,2026-01-02,frost\n")) == 1
+
+
+def test_blank_line(tmp_path, caplog):
+    assert len(_ranges(tmp_path, "start,end,reason\n\n2026-01-01,2026-01-02,frost\n\n")) == 1
+    assert not caplog.records
+
+
+def test_surplus_field_without_reason_column(tmp_path):
+    assert len(_ranges(tmp_path, "start,end\n2026-01-01,2026-01-02,frost, hail\n")) == 1
+
+
+def test_unreadable_csv_is_no_exclusion(tmp_path, monkeypatch, caplog):
+    import csv
+
+    def broken(*args, **kwargs):
+        raise csv.Error("line contains NUL")
+
+    monkeypatch.setattr(csv, "reader", broken)
+    assert _ranges(tmp_path, "start,end,reason\n2026-01-01,2026-01-02,frost\n") == []
+    assert "unreadable" in caplog.text
+
+
+# ── R9: a hot-water schedule saved by an older version ───────────────────────
+
+
+def _physics(tmp_path, committed) -> ThermalPhysicsModel:
+    import json
+
+    (tmp_path / "physics_schedule.json").write_text(json.dumps({"committed_override": committed}))
+    return ThermalPhysicsModel(tmp_path, {})
+
+
+@pytest.mark.parametrize(
+    "committed",
+    [
+        {"comfort_boost": ["2026-01-15", 99, 55.0]},
+        {"comfort_boost": ["x", 5, 55.0]},
+        {"comfort_boost": ["2026-01-15", 5, None]},
+        {"comfort_boost": ["2026-01-15", 5, "hot"]},
+        {"comfort_boost": ["2026-01-15", float("inf"), 55.0]},
+        {"comfort_boost": "abc"},
+        {"legionella": ["2026-01-15"]},
+        {"legionella": ["2026-01-15", 99]},
+        "abc",
+        ["comfort_boost"],
+    ],
+)
+def test_bad_saved_override_is_dropped(tmp_path, caplog, committed):
+    assert _physics(tmp_path, committed).schedule["committed_override"] is None
+    assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
+
+
+def test_good_saved_override_is_kept_next_to_a_bad_one(tmp_path):
+    good = ["2026-01-15", 5]
+    pm = _physics(tmp_path, {"legionella": good, "comfort_boost": ["2026-01-15", 5, "hot"]})
+    assert pm.schedule["committed_override"] == {"legionella": good}
+
+
+def test_commit_with_an_infinite_hour_is_skipped(tmp_path):
+    pm = _physics(tmp_path, None)
+    pm.commit_dhw_schedule({"legionella": ("2026-01-15", float("inf"))})
+    assert pm.schedule["committed_override"] is None
