@@ -789,6 +789,17 @@ event: RELOAD_ENERGY_MODEL
 
 `energy_history.csv` grows at roughly **50 KB/month**. It is automatically compacted (sorted, deduplicated) on each weekly retrain. To force a full re-fetch from the HA database, delete the file — the next retrain will rebuild it from scratch.
 
+### Damaged files
+
+The app keeps its history, model, and schedule in files that Home Assistant cannot restore. It protects them like this:
+
+- A file is written completely under a temporary name first and then replaces the old one, so a restart or a full disk cannot leave half a file.
+- If a file is damaged, the app keeps using what can still be read. It saves a copy of the damaged file next to it as `<name>.damaged-<date>-<time>` (at most three per file) and shows one Home Assistant notification with the names.
+- If a file cannot be read at all, for example because of a storage error, the app does not write to it and tries again later. A retrain that needs the file is skipped.
+- Model files that come from two different training runs are not used together. The app then starts a new training.
+
+After such a notification, check the free space and the health of the disk. If you can repair a copy, stop AppDaemon, put it back under the original name, and start AppDaemon again. You can delete the copies at any time.
+
 ### Fallback chain
 
 - **Weather API failure**: if the Open-Meteo request fails, the previous forecast is reused until the next successful fetch.

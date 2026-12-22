@@ -82,6 +82,7 @@ STARTUP_RETRAIN_MIN_GAP_HOURS = 6  # skip the unconditional startup retrain if o
 FORCED_RETRAIN_MAX_ATTEMPTS = 3  # per start, when a model part is missing or library versions changed;
 FORCED_RETRAIN_RETRY_S = 3600  # bounded, because every retrain also moves τ
 MODEL_HEALTH_NOTIFICATION_ID = "hef_model_health"
+DAMAGED_FILES_NOTIFICATION_ID = "hef_damaged_files"
 MIN_HISTORY_HOURS = 48
 BLOCK_SLOTS = [f"{h:02d}_{h + 3:02d}" for h in range(0, 24, 3)]
 ATTRIBUTION = "HA Energy Forecast — LightGBM + MeteoSwiss/Open-Meteo"
@@ -700,6 +701,8 @@ class EnergyForecast(hass.Hass):
         self._ev_last_known_hour: Any = None  # last hour with a numeric wallbox state (_ev_covered_until)
         self._unconfirmed_health: tuple[str, ...] | None = None  # sent once without a result from AppDaemon
         self._reported_health: tuple[str, ...] | None = None  # problems HA was last told about; None = never
+        self._damaged_files: list[str] = []  # since the start of the app
+        self._damage_sends_left: int = 0
         self._forced_retrain_attempts = 0
 
         self.listen_event(self._retrain_cb, "RELOAD_ENERGY_MODEL")
@@ -1297,6 +1300,7 @@ class EnergyForecast(hass.Hass):
         finally:
             self._lock.release()
         self._report_model_health()
+        self._report_damaged_files()
 
     def _rollback_model_cb(self, event_name=None, data=None, kwargs=None) -> None:
         """Restore the previous model snapshot and refresh sensors."""
@@ -1312,6 +1316,7 @@ class EnergyForecast(hass.Hass):
         finally:
             self._lock.release()
         self._report_model_health()
+        self._report_damaged_files()
 
     def _report_model_health(self) -> None:
         """Keep one HA notification in step with what the forecast is missing. Never raises."""
@@ -1342,6 +1347,31 @@ class EnergyForecast(hass.Hass):
             self._unconfirmed_health = None
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Model health report failed: %s", exc)
+
+    def _report_damaged_files(self) -> None:
+        """Tell HA once which saved files were damaged, and where their copies are. Never raises."""
+        try:
+            found = storage.take_damage_reports()
+            if found:
+                self._damaged_files += found
+                self._damage_sends_left = 2  # the second only if AppDaemon gives no result
+            if not self._damage_sends_left:
+                return
+            files = "\n".join(f"- {name}" for name in self._damaged_files)
+            result = self.call_service(
+                "persistent_notification/create",
+                title="HA Energy Forecast: damaged files",
+                message="These files were damaged. What could be read is still used, and a copy of each file "
+                f'was kept next to it:\n{files}\nSee "Damaged files" in the README.',
+                notification_id=DAMAGED_FILES_NOTIFICATION_ID,
+            )
+            outcome = _notification_outcome(result)
+            if outcome == "sent":
+                self._damage_sends_left = 0
+            elif outcome == "unknown":
+                self._damage_sends_left -= 1
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Damaged files report failed: %s", exc)
 
     def _last_trained_local(self) -> datetime:
         """self._ml_model.last_trained as naive wall-clock time in the app's time zone.
@@ -1632,6 +1662,7 @@ class EnergyForecast(hass.Hass):
     def _update_cb(self, event_name=None, data=None, kwargs=None) -> None:
         if self._ml_model.model is None:
             self._report_model_health()
+            self._report_damaged_files()
             return
         # No lock: prediction reads self._ml_model.model via atomic Python attribute
         # access (GIL). _retrain_cb replaces it atomically at the end of train().
@@ -1641,6 +1672,7 @@ class EnergyForecast(hass.Hass):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.error("Sensor update failed: %s", exc, exc_info=True)
         self._report_model_health()
+        self._report_damaged_files()
 
     # ── Physics sensor history fetch (physics-ml-hybrid) ─────────────────────
 

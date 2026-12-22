@@ -1136,6 +1136,9 @@ class _FakeSelf:
         self._baseline_mode = False
         self._sub_energy_sensors = []
 
+    def _report_damaged_files(self):
+        pass
+
     def _ev_covered_until(self, now_ts, request_failed=False):
         return None
 

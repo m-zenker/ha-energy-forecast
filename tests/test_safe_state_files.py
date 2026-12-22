@@ -298,3 +298,81 @@ def test_messages_of_every_module_reach_the_log_of_the_app(name):
     app = _make_app({})
     app.initialize()
     assert importlib.import_module(f"energy_forecast.{name}")._LOGGER is app.logger
+
+
+# ── Notification ─────────────────────────────────────────────────────────────
+
+
+def _notifying_app(results):
+    """App stand-in; *results* are the answers of AppDaemon, the last one is repeated."""
+    app, calls = MagicMock(), []
+    app._damaged_files, app._damage_sends_left = [], 0
+
+    def call_service(service, **kwargs):
+        calls.append(kwargs)
+        return results[min(len(calls), len(results)) - 1]
+
+    app.call_service = call_service
+    return app, calls
+
+
+def _damage(path, text="{"):
+    path.write_text(text)
+    storage.read_json(path, {})
+
+
+def test_one_notification_for_several_files(tmp_path):
+    app, calls = _notifying_app([{"success": True}])
+    _damage(tmp_path / "pred_history.json")
+    _damage(tmp_path / "physics_schedule.json")
+    for _ in range(3):
+        EnergyForecast._report_damaged_files(app)
+    assert len(calls) == 1
+    assert calls[0]["notification_id"] == "hef_damaged_files"
+    for name in ("pred_history.json", "physics_schedule.json"):
+        assert f"{name} (copy: {name}.damaged-" in calls[0]["message"]
+
+
+def test_no_notification_without_damage():
+    app, calls = _notifying_app([{"success": True}])
+    EnergyForecast._report_damaged_files(app)
+    assert calls == []
+
+
+def test_second_damage_names_both_files(tmp_path):
+    """The notification has a fixed id, so the new one replaces the old one."""
+    app, calls = _notifying_app([{"success": True}])
+    for name in ("one.json", "two.json"):
+        _damage(tmp_path / name)
+        EnergyForecast._report_damaged_files(app)
+    assert len(calls) == 2
+    assert "one.json" in calls[1]["message"] and "two.json" in calls[1]["message"]
+
+
+@pytest.mark.parametrize(
+    "results, expected",
+    [([{"success": False}, {"success": False}, {"success": True}], 3), ([None], 2)],
+)
+def test_unsent_notification_is_repeated(tmp_path, results, expected):
+    app, calls = _notifying_app(results)
+    _damage(tmp_path / "one.json")
+    for _ in range(6):
+        EnergyForecast._report_damaged_files(app)
+    assert len(calls) == expected
+
+
+def test_failing_service_call_does_not_stop_the_update(tmp_path):
+    app, _ = _notifying_app([None])
+    app.call_service = MagicMock(side_effect=RuntimeError("not connected"))
+    _damage(tmp_path / "one.json")
+    EnergyForecast._report_damaged_files(app)
+    assert app._damage_sends_left == 2
+
+
+@pytest.mark.parametrize("callback", ["_update_cb", "_retrain_cb", "_rollback_model_cb"])
+@pytest.mark.parametrize("model", [None, object()])
+def test_every_callback_reports_damage(callback, model):
+    app = MagicMock()
+    app._ml_model.model = model
+    getattr(EnergyForecast, callback)(app)
+    app._report_damaged_files.assert_called_once_with()

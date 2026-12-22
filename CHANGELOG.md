@@ -33,6 +33,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Saved history is protected.** `apps/energy_forecast/storage.py` (new) — all history, model and state files are now replaced in one step, so a restart or a full disk no longer leaves half a file. A damaged file is no longer overwritten with an empty one: the readable rows are kept, a copy is saved next to it, and one Home Assistant notification names the files. A file that cannot be read at all is not written, and a retrain that needs it is skipped. See "Damaged files" in the README.
+
+- `apps/energy_forecast/energy_history_backfill.py` — imported history is no longer lost when the first training saves the same file at the same time.
+
+- `apps/energy_forecast/model.py` — model files left from two different training runs, for example after a stop during a save, are no longer used together. The app starts a new training instead.
+
+- `apps/energy_forecast/model.py` — a rollback now uses the newest snapshot that loads, not only the last one, and also restores the learned appliance profiles. A skipped retrain no longer replaces these profiles.
+
+- `apps/energy_forecast/physics.py` — two hot-water schedule changes at the same moment are now both saved.
+
+- `apps/energy_forecast/energy_forecast.py` — warnings of the physics, heating season and clustering modules now appear in the log of the app.
+
 - `apps/energy_forecast/energy_forecast.py` — `adaptive_retrain_threshold: 0` now switches early retrains off, as documented. Before, it caused about one retrain a day.
 
 - `apps/energy_forecast/energy_forecast.py` — a blank or only partly filled key under `physics:` now keeps its default. Before, it could make every hourly update fail.
