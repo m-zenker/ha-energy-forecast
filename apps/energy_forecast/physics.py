@@ -220,6 +220,15 @@ def verify_override_history(
     return OverrideVerification(entries, dropped_duplicate, dropped_not_run, capped, unverified)
 
 
+def _usable_override(date_str: Any, hour: Any, target_c: Any) -> bool:
+    """True if the hourly lookup can use this run: a parsable date, an hour from 0 to 23, a finite target."""
+    try:
+        pd.Timestamp(f"{date_str} {int(hour):02d}:00")
+        return 0 <= int(hour) <= 23 and bool(np.isfinite(target_c))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 class ThermalPhysicsModel:
     """DHW tank / override / open-window model (no space-heating model).
 
@@ -243,8 +252,35 @@ class ThermalPhysicsModel:
         # #94: older schedule files carry a stale dhw_tank_volume_l copy; the config value is the
         # volume of record, so drop it here and the next atomic write cleans the file.
         self._schedule.pop("dhw_tank_volume_l", None)
+        self._schedule["committed_override"] = self._usable_committed(self._schedule["committed_override"])
 
         self._tau_hours: float | None = None  # set externally by Plan B from EnergyForecastModel._tau_hours
+
+    def _usable_committed(self, committed: Any) -> dict | None:
+        """Return the saved override without entries the hourly lookup cannot use.
+
+        Older versions saved them unchecked, and one such entry stops every update.
+        """
+        if committed is None:
+            return None
+        if not isinstance(committed, dict):
+            _LOGGER.warning(f"physics_schedule.json: committed_override {committed!r} is unusable — ignored")
+            return None
+        kept = {}
+        for kind, value in committed.items():
+            if value is None:
+                continue
+            length = 2 if kind == "legionella" else 3
+            if (
+                kind in _VALID_OVERRIDE_KINDS
+                and isinstance(value, list)
+                and len(value) == length
+                and _usable_override(value[0], value[1], self._schedule["T_legionella"] if length == 2 else value[2])
+            ):
+                kept[kind] = value
+            else:
+                _LOGGER.warning(f"physics_schedule.json: committed {kind} {value!r} is unusable — ignored")
+        return kept or None
 
     @property
     def schedule(self) -> dict:
@@ -932,18 +968,7 @@ class ThermalPhysicsModel:
                         f"commit_dhw_schedule: comfort_boost target_c {target_c!r} is not numeric — skipping"
                     )
                     continue
-            try:
-                pd.Timestamp(f"{date_str} {int(hour):02d}:00")  # the form the hourly lookup parses
-            except (TypeError, ValueError):
-                _LOGGER.warning(f"commit_dhw_schedule: invalid date or hour in {kind} value {value!r} — skipping")
-                continue
-
-            try:
-                usable = 0 <= int(hour) <= 23 and bool(np.isfinite(target_c))
-                pd.Timestamp(f"{date_str} {int(hour):02d}:00")
-            except (TypeError, ValueError):
-                usable = False
-            if not usable:
+            if not _usable_override(date_str, hour, target_c):
                 _LOGGER.warning(f"commit_dhw_schedule: unusable date, hour or target in {kind} {value!r} — skipping")
                 continue
 
