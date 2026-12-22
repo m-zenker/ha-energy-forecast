@@ -165,3 +165,77 @@ class TestBackfillTimezone:
         with caplog.at_level(logging.WARNING, logger="energy_forecast"):
             _run_backfill("kWh", rows, tmp_path, timezone_arg="Europe/Zurich", ha_timezone="America/New_York")
         assert any("America/New_York" in r.message for r in caplog.records)
+
+
+class TestBackfillAndRetrain:
+    """The import and the first training write the same file seconds apart (11.2)."""
+
+    IMPORTED = pd.date_range("2024-01-01", periods=48, freq="1h")
+
+    def _backfill(self, cache_path, tmp_path):
+        from energy_forecast import energy_history_backfill as module
+
+        (tmp_path / "fake.db").touch()
+        start = int(pd.Timestamp("2023-12-31 22:00", tz="UTC").timestamp())
+        rows = [(start + 3600 * i, float(i)) for i in range(49)]
+        con = MagicMock()
+        con.execute.side_effect = lambda sql, *a: (
+            [(0, "start_ts")] if "PRAGMA" in sql else MagicMock(fetchall=lambda: rows)
+        )
+        args = {"energy_sensor": "sensor.x", "ha_db_path": str(tmp_path / "fake.db"), "timezone": "Europe/Zurich"}
+        with patch.object(module, "CACHE_PATH", cache_path), patch("sqlite3.connect", return_value=con):
+            module.EnergyHistoryBackfill._backfill(_BackfillStub(args))
+
+    def _retrain(self, cache_path, monkeypatch):
+        from energy_forecast import ha_data
+
+        now = pd.Timestamp.now(tz="Europe/Zurich").floor("1h")
+        ts = pd.date_range(now - pd.Timedelta(hours=5), now, freq="1h")
+        raw = pd.DataFrame({"timestamp": ts, "value": range(100, 100 + len(ts))})
+        monkeypatch.setattr(ha_data, "_fetch_history", lambda *a, **k: raw.copy())
+        ha_data.fetch_energy_history(MagicMock(), "sensor.x", cache_path)
+        return len(ts) - 2  # no increment for the first hour, and the open hour is not stored
+
+    def _assert_complete(self, cache_path, fresh_rows):
+        ts = pd.to_datetime(pd.read_csv(cache_path)["timestamp"], format="mixed")
+        assert set(self.IMPORTED) <= set(ts)
+        assert len(ts) == len(self.IMPORTED) + fresh_rows
+
+    def test_one_after_the_other(self, tmp_path, monkeypatch):
+        for name, order in (("a.csv", "import first"), ("b.csv", "retrain first")):
+            path = tmp_path / name
+            if order == "import first":
+                self._backfill(path, tmp_path)
+            fresh = self._retrain(path, monkeypatch)
+            if order == "retrain first":
+                self._backfill(path, tmp_path)
+            self._assert_complete(path, fresh)
+
+    def test_backfill_and_retrain_keep_all_rows(self, tmp_path, monkeypatch):
+        """The retrain saves while the import is between reading and saving."""
+        import threading
+
+        path = tmp_path / "energy_history.csv"
+        pd.DataFrame({"timestamp": ["2024-01-01 00:00:00"], "gross_kwh": [1.0]}).to_csv(path, index=False)
+        result = {}
+        retrain = threading.Thread(target=lambda: result.update(fresh=self._retrain(path, monkeypatch)))
+        real_concat = pd.concat
+
+        def concat(*args, **kwargs):
+            if threading.current_thread() is threading.main_thread() and not result.get("started"):
+                result["started"] = True
+                retrain.start()
+                retrain.join(1)  # with the lock, the retrain waits here instead of saving
+            return real_concat(*args, **kwargs)
+
+        monkeypatch.setattr(pd, "concat", concat)
+        self._backfill(path, tmp_path)
+        retrain.join(30)
+        self._assert_complete(path, result["fresh"])
+
+    def test_damaged_line_keeps_the_other_rows(self, tmp_path):
+        path = tmp_path / "energy_history.csv"
+        path.write_text("timestamp,gross_kwh\n2022-05-01 10:00:00,0.5\ngarbage\n")
+        self._backfill(path, tmp_path)
+        assert "2022-05-01 10:00:00,0.5" in path.read_text()
+        assert len(pd.read_csv(path)) == 49

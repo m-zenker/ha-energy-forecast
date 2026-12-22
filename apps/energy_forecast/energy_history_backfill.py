@@ -42,6 +42,7 @@ from pathlib import Path
 
 import hassapi as hass
 
+from . import storage
 from .const import CACHE_PATH, resolve_timezone
 
 _LOGGER = logging.getLogger("energy_forecast")
@@ -168,33 +169,23 @@ class EnergyHistoryBackfill(hass.Hass):
         df_new = df[["timestamp", "gross_kwh"]].reset_index(drop=True)
         _LOGGER.info("After diff & filtering: %d clean hourly rows.", len(df_new))
 
-        # ── 3. Load existing CSV ──────────────────────────────────────────────
-        df_cache = pd.DataFrame(columns=["timestamp", "gross_kwh"])
-        if CACHE_PATH.exists():
-            try:
-                df_cache = pd.read_csv(CACHE_PATH)
-                ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-                if ts.dt.tz is not None:
-                    ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-                df_cache["timestamp"] = ts
-                _LOGGER.info("Loaded %d existing rows from %s.", len(df_cache), CACHE_PATH.name)
-            except (OSError, pd.errors.ParserError) as exc:
-                _LOGGER.warning("Could not read existing CSV (%s) — will create fresh.", exc)
-
-        # ── 4. Merge — CSV wins on conflicts ──────────────────────────────────
-        combined = (
-            pd.concat([df_new, df_cache])  # cache last → keep="last" favours it
-            .drop_duplicates(subset=["timestamp"], keep="last")
-            .sort_values("timestamp")
-            .dropna(subset=["timestamp", "gross_kwh"])
-            .reset_index(drop=True)
-        )
+        # ── 3. Merge into the existing CSV — its rows win on conflicts ─────────
+        # The first training of the main app writes the same file at about the same time:
+        # read, merge, and replace under the lock that it uses too.
+        with storage.file_lock(CACHE_PATH):
+            df_cache = storage.read_history_csv(CACHE_PATH, ["gross_kwh"], timezone=timezone)
+            _LOGGER.info("Loaded %d existing rows from %s.", len(df_cache), CACHE_PATH.name)
+            combined = (
+                pd.concat([df_new, df_cache] if not df_cache.empty else [df_new])  # cache last → keep="last" favours it
+                .drop_duplicates(subset=["timestamp"], keep="last")
+                .sort_values("timestamp")
+                .dropna(subset=["timestamp", "gross_kwh"])
+                .reset_index(drop=True)
+            )
+            storage.write_csv(combined, CACHE_PATH)
 
         added = len(combined) - len(df_cache)
         date_range = f"{combined['timestamp'].min().date()} → {combined['timestamp'].max().date()}"
-
-        # ── 5. Save ───────────────────────────────────────────────────────────
-        combined.to_csv(CACHE_PATH, index=False)
 
         _LOGGER.info(
             "Saved %d rows to %s (%+d rows added). Range: %s.",
