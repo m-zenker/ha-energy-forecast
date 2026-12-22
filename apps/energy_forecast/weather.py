@@ -45,9 +45,10 @@ def _parse_sunshine_min(sunshine_seconds: list) -> list:
     """Convert Open-Meteo sunshine_duration (seconds) to minutes, clamped to [0, 60].
 
     Values above 60 min/h are physically impossible for hourly slots and indicate
-    API bugs or schema drift; they are clamped and logged as a warning.
+    API bugs or schema drift; they are clamped and logged as a warning. Null values
+    become NaN, so they are imputed by the median later.
     """
-    result = [s / 60.0 for s in sunshine_seconds]
+    result = [float("nan") if s is None else s / 60.0 for s in sunshine_seconds]
     over = [v for v in result if v > 60.0]
     if over:
         _LOGGER.warning(
@@ -56,7 +57,7 @@ def _parse_sunshine_min(sunshine_seconds: list) -> list:
             len(over),
             max(over),
         )
-    return [min(60.0, v) for v in result]
+    return [60.0 if v > 60.0 else v for v in result]
 
 
 def fetch_historical_weather(
