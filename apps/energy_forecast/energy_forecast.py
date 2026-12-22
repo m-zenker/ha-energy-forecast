@@ -3410,7 +3410,9 @@ class EnergyForecast(hass.Hass):
         blended_actuals = full_actuals
         if full_actuals is not None and not full_actuals.empty:
             if ev_actuals_df is not None and not ev_actuals_df.empty:
-                blended_actuals, _ = ha_data.split_ev_charging_from_sensor(full_actuals, ev_actuals_df)
+                blended_actuals, ev_detected = ha_data.split_ev_charging_hybrid(
+                    full_actuals, ev_actuals_df, self._ev_threshold, charger_kw=self._ev_charger_kw
+                )
             else:
                 blended_actuals, _ = ha_data.split_ev_charging(
                     full_actuals, self._ev_threshold, charger_kw=self._ev_charger_kw
@@ -3528,8 +3530,17 @@ class EnergyForecast(hass.Hass):
         if full_actuals is not None and not full_actuals.empty:
             if ev_actuals_df is not None and not ev_actuals_df.empty:
                 ev_rows = ev_actuals_df[ev_actuals_df["kwh"] > 0].copy()
-                ev_times = pd.to_datetime(ev_rows["timestamp"]).values.astype("datetime64[ns]")
-                ev_vals = np.minimum(ev_rows["kwh"].values, self._ev_charger_kw).astype(float)
+                # Hours outside the wallbox history come from threshold detection (charger power, not gross).
+                inferred = ev_detected[ev_detected["ev_source"] == "threshold"]
+                ev_times = pd.to_datetime(pd.concat([ev_rows["timestamp"], inferred["timestamp"]])).values.astype(
+                    "datetime64[ns]"
+                )
+                ev_vals = np.concatenate(
+                    [
+                        np.minimum(ev_rows["kwh"].values, self._ev_charger_kw),
+                        np.minimum(inferred["gross_kwh"].values, self._ev_charger_kw),
+                    ]
+                ).astype(float)
             else:
                 ev_mask = full_actuals["gross_kwh"] > self._ev_threshold
                 ev_rows = full_actuals[ev_mask].copy()
