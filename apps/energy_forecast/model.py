@@ -716,6 +716,8 @@ class EnergyForecastModel:
                 regime_rows = clustering.regime_kwh_from_proba(regime_proba, ts_idx, self._clusterer.centroids)
 
                 regime_kwh_series = pd.Series(regime_rows, index=ts_idx)
+            else:
+                self._regime_model = None  # the previous one belongs to the previous clusters
 
         # ── Store recent weather tail for prediction-time lag gating ────────
         self._weather_tail = weather_df.sort_values("timestamp").tail(400).reset_index(drop=True).copy()
@@ -758,8 +760,12 @@ class EnergyForecastModel:
                 sub_sensor_cols.append(f"{prefix}_active_24h")
                 sub_sensor_cols.append(f"{prefix}_runs_7d")
 
+        # A sub-sensor without any history has no columns at all: train without it.
+        sub_sensor_cols = [c for c in sub_sensor_cols if c in df.columns]
+
         base_features = [c for c in _FEATURES_BASE if c not in all_lag_cols] + active_lag_cols + sub_sensor_cols
-        if heating_buffer_temp_series is not None:
+        # All NaN = no reading overlaps the training rows; the dropna below would remove every row.
+        if heating_buffer_temp_series is not None and df["heating_buffer_temp"].notna().any():
             base_features = [*base_features, "heating_buffer_temp"]
         if drop_features:
             base_features = [c for c in base_features if c not in drop_features]
@@ -1025,6 +1031,7 @@ class EnergyForecastModel:
             _LOGGER.warning("Quantile model training failed: %s — prediction intervals unavailable", exc)
             self._model_q10 = None
             self._model_q90 = None
+            self._delete_quantile_files()
 
     def _prepare_prediction_X(
         self,
@@ -1750,6 +1757,20 @@ class EnergyForecastModel:
                     pickle.dump(mdl, fh)
                 _write_hash(path)
                 self.load_failures.pop(part, None)
+
+    def _delete_quantile_files(self) -> None:
+        """Remove the previous run's quantile files (kept in the archive): they do not fit the new model."""
+        for path in (self._model_q10_path, self._model_q90_path):
+            for stale in (path, path.with_suffix(path.suffix + ".sha256")):
+                self._unlink_stale(stale)
+        self._unlink_stale(self._interval_correction_path)
+
+    @staticmethod
+    def _unlink_stale(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            _LOGGER.warning("Could not remove outdated %s: %s", path.name, exc)
 
     def _load_quantile_models(self) -> None:
         for part, path, attr in [
