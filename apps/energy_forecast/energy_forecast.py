@@ -2813,7 +2813,7 @@ class EnergyForecast(hass.Hass):
         import pandas as pd
 
         cv_mae = self._ml_model.last_cv_mae
-        if cv_mae is None:
+        if cv_mae is None or self._adaptive_retrain_threshold == 0:  # 0 = disabled
             return
         # Use configured local time (tz-naive) consistent with pipeline timestamps.
         # datetime.now() would use system time, which is UTC in Docker/HA and
