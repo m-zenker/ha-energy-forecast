@@ -37,11 +37,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `apps/energy_forecast/energy_forecast.py` — a blank or only partly filled key under `physics:` now keeps its default. Before, it could make every hourly update fail.
 
+- `apps/energy_forecast/energy_forecast.py` — a blank or invalid `area_m2` of a room now counts as the default of 20 m². Before, it stopped the app from starting.
+
 - `apps/energy_forecast/energy_forecast.py` — heating thresholds removed from `apps.yaml` no longer come back after a restart.
 
 - `apps/energy_forecast/energy_forecast.py` — in MQTT mode, the setup status sensor now lists the missing packages in its `missing_packages` attribute.
 
-- `apps/energy_forecast/physics.py` — a hot-water schedule with an invalid date or hour is now skipped with a warning. Before, it was saved and made every hourly update fail, even after a restart.
+- `apps/energy_forecast/physics.py` — a hot-water schedule with an invalid date or hour is now skipped with a warning, also when an older version already saved it. Before, it made every hourly update fail, even after a restart.
 
 - `apps/energy_forecast/energy_forecast.py` — a retrain that is skipped because of too few usable rows no longer resets the 24 h pause between early retrains, and is no longer logged as "Retrained".
 
@@ -51,11 +53,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `apps/energy_forecast/energy_forecast.py` — switching to `mqtt_discovery` now also removes the old P10/P90 sensors of the 3 h blocks.
 
-- `apps/energy_forecast/energy_forecast.py` — `today` and the EV sensors now detect charging by threshold when the wallbox meter has stopped reporting.
+- `apps/energy_forecast/energy_forecast.py` — `today` and the EV sensors now detect charging by threshold when the wallbox meter is unavailable. An idle wallbox counts as 0 kWh, and its standby power (up to 0.1 kWh per hour) does not count as charging.
 
 - `apps/energy_forecast/energy_forecast.py` — `ev_today` and `ev_yesterday` now show the full energy measured by the wallbox. Before, each hour was capped at `ev_charger_kw`.
 
-- `apps/energy_forecast/energy_forecast.py` — the daily update check announces only releases newer than the installed version, and tries again the next day if the notification could not be sent.
+- `apps/energy_forecast/energy_forecast.py` — the daily update check announces only releases newer than the installed version, and tries again the next day if the notification could not be sent. If AppDaemon returns no result, it is sent once and not repeated.
 
 - `apps/energy_forecast/energy_forecast.py` — in MQTT mode, the hourly records are now published before the sensor state, so automations triggered by the state read the new records.
 
@@ -65,6 +67,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `apps/energy_forecast/model.py` — if training the P10/P90 models fails, the previous ones no longer come back after a restart.
 
+- `apps/energy_forecast/model.py` — a retrain that is skipped or fails no longer changes the day types and fill values of the model in use.
+
 - `apps/energy_forecast/model.py` — if clustering fails in a retrain, the previous regime model is dropped. Before, every forecast then reported an error.
 
 - `apps/energy_forecast/model.py` — a sub-meter that cannot be read no longer stops the forecast; its inputs are filled like those of a meter without data.
@@ -73,23 +77,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `apps/energy_forecast/capture.py` — a capture that cannot be written, for example because the disk is full, no longer leaves a partial file behind, and old captures are still cleaned up.
 
-- `apps/energy_forecast/model.py` — a rollback no longer keeps parts of the newer model, such as its P10/P90 models, that the restored one did not have.
+- `apps/energy_forecast/model.py` — a rollback no longer keeps parts of the newer model, such as its P10/P90 models, that the restored one did not have. If the files cannot be copied, for example because the disk is full, the current model stays complete.
 
 - `apps/energy_forecast/model.py` — a model whose metadata file is missing is no longer served with default settings; the app retrains instead.
 
 - `apps/energy_forecast/const.py` — forecasts no longer fail around a clock change when Open-Meteo is unavailable and only SRG data arrives.
 
-- `apps/energy_forecast/model.py` — training no longer stops when the weather service sends no humidity values; the documented default of 70 % is used.
+- `apps/energy_forecast/model.py` — training no longer stops when the weather service sends no humidity values; the documented default of 70 % is used. Forecasts fill missing humidity with the typical value from training.
 
-- `apps/energy_forecast/ha_data.py` — a comma in the reason text of `excluded_ranges.csv` no longer stops forecasts and retraining.
+- `apps/energy_forecast/ha_data.py` — a comma in the reason text of `excluded_ranges.csv` no longer stops forecasts and retraining, in any row and also without quotes.
 
 - `apps/energy_forecast/ha_data.py` — a `device_tracker` or away entity with repeated time stamps no longer stops every retrain.
 
 - `apps/energy_forecast/ha_data.py` — retraining no longer fails when the last presence or away change was in the repeated hour of the October clock change.
 
-- `apps/energy_forecast/ha_data.py` — a thermostat that was unavailable for the whole fetch window keeps its cached history.
+- `apps/energy_forecast/ha_data.py` — a thermostat that was unavailable for the whole fetch window, or that reports no room temperature, keeps its cached history.
 
 - `apps/energy_forecast/energy_history_backfill.py` — the backfill can read an existing history file that contains a midnight row without a time.
+
+- `apps/energy_forecast/weather.py` — failed weather requests no longer write the home coordinates to the log. The start line and the error for an invalid latitude or longitude no longer show the location either.
 
 - `apps/energy_forecast/weather.py` — an SRG-SSR answer without hourly rows now falls back to Open-Meteo cleanly; before, no forecast was published when Open-Meteo was down too.
 
