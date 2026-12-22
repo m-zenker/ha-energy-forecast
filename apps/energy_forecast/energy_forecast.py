@@ -2185,10 +2185,18 @@ class EnergyForecast(hass.Hass):
             # Subtract EV from actuals so lag_24h pointing at a charging hour
             # doesn't inflate tomorrow's baseline prediction.
             if self._ev_charging_sensor:
-                _ev_recent = ha_data.fetch_recent_sub_sensor(
-                    self, self._ev_charging_sensor, self._ev_charging_cache_path(), timezone=self._timezone
-                )
-                _ev_actuals_df = _strip_tz(_ev_recent, self._timezone)
+                try:
+                    _ev_recent = ha_data.fetch_recent_sub_sensor(
+                        self, self._ev_charging_sensor, self._ev_charging_cache_path(), timezone=self._timezone
+                    )
+                    _ev_actuals_df = _strip_tz(_ev_recent, self._timezone)
+                except (OSError, ValueError, KeyError) as exc:
+                    _LOGGER.warning(
+                        "EV sensor %s recent fetch failed (%s) — falling back to threshold detection",
+                        self._ev_charging_sensor,
+                        exc,
+                    )
+                    _ev_actuals_df = pd.DataFrame()
                 if not _ev_actuals_df.empty:
                     recent_actuals, ev_detected = ha_data.split_ev_charging_hybrid(
                         full_actuals, _ev_actuals_df, self._ev_threshold, charger_kw=self._ev_charger_kw
