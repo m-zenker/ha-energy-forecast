@@ -723,6 +723,11 @@ class EnergyForecastModel:
         # ── Store recent weather tail for prediction-time lag gating ────────
         self._weather_tail = weather_df.sort_values("timestamp").tail(400).reset_index(drop=True).copy()
 
+        # Without any humidity the dropna below would remove every row. On a copy, after the tail
+        # is stored: neither the caller's frame nor the tail may hold the invented value.
+        if "humidity" in weather_df.columns and weather_df["humidity"].isna().all():
+            weather_df = weather_df.assign(humidity=70.0)
+
         # ── Weather / outdoor / calendar features ───────────────────────────
         df = _engineer_features(
             df,
@@ -3313,8 +3318,9 @@ def _engineer_features(
     for col in ["cloud_cover_pct", "direct_radiation_wm2"]:
         if col not in df.columns:
             df[col] = np.nan
-    # humidity: default to 70 % RH when missing — avoids all-NaN dropna in training.
-    if "humidity" not in df.columns or df["humidity"].isna().all():
+    # humidity: default to 70 % RH when the column is missing. An all-empty column is train()'s
+    # business; in a forecast it is filled with the trained median like every other gap.
+    if "humidity" not in df.columns:
         df["humidity"] = 70.0
 
     df["heating_degree"] = np.maximum(0, 18.0 - df["temp_c"])

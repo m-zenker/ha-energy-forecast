@@ -10,10 +10,11 @@ import pandas as pd
 import pytest
 from energy_forecast import ha_data
 from energy_forecast.energy_forecast import EnergyForecast
-from energy_forecast.model import _compute_likely_ev_hours
+from energy_forecast.model import EnergyForecastModel, _compute_likely_ev_hours
 from energy_forecast.physics import ThermalPhysicsModel
 
 from tests.test_energy_forecast import _FakeSelf
+from tests.test_local_review_06_model_train import _forecast, _frames
 
 TODAY = pd.Timestamp("2026-01-15")
 
@@ -248,3 +249,28 @@ def test_health_failure_retries_every_time():
     for _ in range(3):
         EnergyForecast._report_model_health(app)
     assert len(calls) == 3
+
+
+# ── R4: the 70 % humidity default belongs to the training only ───────────────
+
+
+def test_missing_humidity_uses_trained_median_when_forecasting(tmp_path):
+    energy, weather = _frames()
+    weather["humidity"] = 55.0
+    m = EnergyForecastModel(tmp_path)
+    m.train(energy, weather, None, weight_halflife_days=0)
+    future = _forecast(weather)
+    future["humidity"] = np.nan
+    X = m._prepare_prediction_X(future, None, None)[1]
+    assert set(X["humidity"]) == {55.0}
+
+
+def test_training_without_humidity_leaves_no_invented_values(tmp_path):
+    energy, weather = _frames()
+    weather["humidity"] = np.nan
+    m = EnergyForecastModel(tmp_path)
+    m.train(energy, weather, None, weight_halflife_days=0)
+    assert m.model is not None
+    assert m._feature_medians["humidity"] == 70.0
+    assert weather["humidity"].isna().all()
+    assert m._weather_tail["humidity"].isna().all()
