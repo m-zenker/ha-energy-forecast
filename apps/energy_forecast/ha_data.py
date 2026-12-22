@@ -1250,6 +1250,31 @@ def _hourly_climate(ha_df: pd.DataFrame) -> pd.DataFrame:
     return hourly
 
 
+def _fresh_climate(raw_ha: pd.DataFrame) -> pd.DataFrame:
+    """Hourly climate rows from raw history; empty if no row has a room temperature.
+
+    A room without any temperature would make the area-weighted indoor average of the
+    whole house empty. Single hours without one stay: the training counts them.
+    """
+    import pandas as pd
+
+    empty = pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
+    if raw_ha.empty:
+        return empty
+    # No .dt.floor here: flooring tz-aware local times raises on the DST fall-back hour;
+    # _hourly_climate's resample("1h") buckets by hour and is DST-safe.
+    raw_ha["timestamp"] = pd.to_datetime(raw_ha["timestamp"])
+    cols = ["timestamp", "current_temperature", "temperature"]
+    if "heating_power_request" in raw_ha.columns:
+        cols.append("heating_power_request")
+    ha_df = raw_ha.reindex(columns=cols).rename(
+        columns={"current_temperature": "current_temp", "temperature": "setpoint"}
+    )
+    if pd.to_numeric(ha_df["current_temp"], errors="coerce").notna().sum() == 0:
+        return empty
+    return _hourly_climate(ha_df)
+
+
 def fetch_climate_history(
     app: hass.Hass,
     entity_id: str,
@@ -1276,19 +1301,11 @@ def fetch_climate_history(
         _LOGGER.warning(f"No history found for climate {entity_id} — skipping.")
         return pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
 
-    if not raw_ha.empty:
-        # No .dt.floor here: flooring tz-aware local times raises on the DST fall-back hour;
-        # _hourly_climate's resample("1h") buckets by hour and is DST-safe.
-        raw_ha["timestamp"] = pd.to_datetime(raw_ha["timestamp"])
-        cols = ["timestamp", "current_temperature", "temperature"]
-        if "heating_power_request" in raw_ha.columns:
-            cols.append("heating_power_request")
-        ha_df = raw_ha.reindex(columns=cols).rename(
-            columns={"current_temperature": "current_temp", "temperature": "setpoint"}
-        )
-        df_new = _hourly_climate(ha_df)
-    else:
-        df_new = pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
+    df_new = _fresh_climate(raw_ha)
+    if df_new.empty:
+        if not raw_ha.empty:
+            _LOGGER.warning(f"No temperature reading for climate {entity_id} — keeping the stored history.")
+        return df_cache
 
     # Multi-column merge
     combined = (
@@ -1333,19 +1350,11 @@ def fetch_recent_climate(
         _LOGGER.warning(f"No recent data for climate {entity_id}.")
         return pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
 
-    if not raw_ha.empty:
-        # No .dt.floor here: flooring tz-aware local times raises on the DST fall-back hour;
-        # _hourly_climate's resample("1h") buckets by hour and is DST-safe.
-        raw_ha["timestamp"] = pd.to_datetime(raw_ha["timestamp"])
-        cols = ["timestamp", "current_temperature", "temperature"]
-        if "heating_power_request" in raw_ha.columns:
-            cols.append("heating_power_request")
-        ha_df = raw_ha.reindex(columns=cols).rename(
-            columns={"current_temperature": "current_temp", "temperature": "setpoint"}
-        )
-        df_new = _hourly_climate(ha_df)
-    else:
-        df_new = pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
+    df_new = _fresh_climate(raw_ha)
+    if df_new.empty:
+        if not raw_ha.empty:
+            _LOGGER.warning(f"No temperature reading for climate {entity_id} — keeping the stored history.")
+        return df_cache
 
     combined = (
         pd.concat([df_cache, df_new])

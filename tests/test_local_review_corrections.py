@@ -121,3 +121,54 @@ def test_standby_is_subtracted_but_not_a_likely_charging_hour():
     baseline, ev = ha_data.split_ev_charging_hybrid(energy, wallbox, 7.0)
     assert baseline["gross_kwh"].iloc[3] == pytest.approx(0.39)
     assert _compute_likely_ev_hours(baseline, ev) == set()
+
+
+# ── R2: one room without readings must not empty the indoor average ──────────
+
+
+def _climate_app(*attributes: dict):
+    """Fake app: one state per given attribute set, one hour apart, the last one an hour ago."""
+    now = pd.Timestamp.now(tz="Europe/Zurich").floor("1h")
+    states = [
+        {
+            "last_updated": (now - pd.Timedelta(hours=len(attributes) - i)).isoformat(),
+            "state": "heat",
+            "attributes": attrs,
+        }
+        for i, attrs in enumerate(attributes)
+    ]
+    return SimpleNamespace(get_history=lambda **kwargs: [states])
+
+
+def _room_cache(tmp_path):
+    path = tmp_path / "climate_room.csv"
+    ts = pd.Timestamp.now(tz="Europe/Zurich").tz_localize(None).floor("1h") - pd.to_timedelta([2, 1, 0], unit="h")
+    pd.DataFrame({"timestamp": ts, "current_temp": [20.0, 20.1, 20.2], "setpoint": 21.0}).to_csv(path, index=False)
+    return path
+
+
+READERS = [ha_data.fetch_climate_history, ha_data.fetch_recent_climate]
+
+
+@pytest.mark.parametrize("reader", READERS)
+@pytest.mark.parametrize("attrs", [{"friendly_name": "Room"}, {"temperature": 21.0}])
+def test_room_without_temperature_keeps_cache(tmp_path, reader, attrs):
+    path = _room_cache(tmp_path)
+    before = path.read_text()
+    result = reader(_climate_app(attrs, attrs), "climate.room", path)
+    assert result["current_temp"].tolist() == [20.0, 20.1, 20.2]
+    assert path.read_text() == before
+
+
+@pytest.mark.parametrize("reader", READERS)
+def test_room_never_read_is_empty(tmp_path, reader):
+    path = tmp_path / "climate_room.csv"
+    assert reader(_climate_app({"temperature": 21.0}), "climate.room", path).empty
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("reader", READERS)
+def test_partly_unavailable_room_is_kept(tmp_path, reader):
+    app = _climate_app({"current_temperature": 20.0, "temperature": 21.0}, {"friendly_name": "Room"})
+    result = reader(app, "climate.room", tmp_path / "climate_room.csv")
+    assert result["current_temp"].tolist() == [20.0, 20.0]  # a missing hour carries the last reading
