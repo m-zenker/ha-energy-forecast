@@ -1409,3 +1409,11 @@ def test_room_area_fallback(area, expected, warnings):
     texts = [str(call) for call in app.logger.warning.call_args_list if "area_m2" in str(call)]
     assert len(texts) == warnings
     assert all("climate.living_room" in text for text in texts)
+
+
+@pytest.mark.parametrize("name", ["latitude", "longitude"])
+def test_unreadable_coordinate_is_not_repeated(name):
+    with pytest.raises(ValueError, match=name) as raised:
+        _make_app({name: "12,3456"}).initialize()
+    assert "12,3456" not in str(raised.value)
+    assert raised.value.__suppress_context__

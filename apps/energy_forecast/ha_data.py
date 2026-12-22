@@ -147,8 +147,10 @@ def _read_ranges_csv(path: Path) -> pd.DataFrame:
     """
     import pandas as pd
 
-    with open(path, encoding="utf-8-sig", newline="") as fh:  # Excel writes a byte order mark
-        rows = [row for row in csv.reader(fh) if row]
+    with open(path, encoding="utf-8-sig") as fh:  # Excel writes a byte order mark
+        lines = [line for line in fh.read().splitlines() if line.strip()]
+    # Line by line: a missing closing quote must not swallow the ranges below it.
+    rows = [next(csv.reader([line])) for line in lines]
     if not rows:
         raise ValueError("file is empty")
     header, width = rows[0], len(rows[0])
@@ -1038,7 +1040,9 @@ def fetch_sub_sensor_history(
         combined = _merge_sub_sensor_frames(df_winner=df_new, df_loser=df_cache)
         return combined, combined
 
-    return _update_cache(cache_path, ["kwh"], merge, timezone, text_cols=("program",), must_read=True)
+    combined = _update_cache(cache_path, ["kwh"], merge, timezone, text_cols=("program",), must_read=True)
+    combined.attrs["request_failed"] = raw_ha.attrs.get("request_failed", False)
+    return combined
 
 
 def fetch_recent_sub_sensor(
@@ -1088,7 +1092,9 @@ def fetch_recent_sub_sensor(
         combined = _merge_sub_sensor_frames(df_winner=df_new, df_loser=df_cache)
         return combined, combined
 
-    return _update_cache(cache_path, ["kwh"], merge, timezone, text_cols=("program",))
+    combined = _update_cache(cache_path, ["kwh"], merge, timezone, text_cols=("program",))
+    combined.attrs["request_failed"] = raw_ha.attrs.get("request_failed", False)
+    return combined
 
 
 def fetch_generic_sensor_history(
@@ -1567,6 +1573,9 @@ def _fetch_history(
     """
     import pandas as pd
 
+    failed = pd.DataFrame()
+    failed.attrs["request_failed"] = True  # unlike an empty answer: a meter without new values
+
     if days <= _HISTORY_CHUNK_DAYS:
         windows: list[tuple[pd.Timestamp, pd.Timestamp] | None] = [None]
     else:
@@ -1597,7 +1606,7 @@ def _fetch_history(
                 )
         except Exception as exc:
             _LOGGER.error(f"get_history failed for {entity_id}: {exc}")
-            return pd.DataFrame()
+            return failed
 
         states = _history_states(raw, entity_id)
         if states is None:
@@ -1606,7 +1615,7 @@ def _fetch_history(
                 f"get_history returned no usable response for {entity_id} ({span}) — likely an "
                 "AppDaemon/HA timeout; see the AppDaemon log. History fetch discarded."
             )
-            return pd.DataFrame()
+            return failed
 
         for state in states:
             try:
