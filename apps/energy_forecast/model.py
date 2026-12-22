@@ -3313,7 +3313,7 @@ def _engineer_features(
         if col not in df.columns:
             df[col] = np.nan
     # humidity: default to 70 % RH when missing — avoids all-NaN dropna in training.
-    if "humidity" not in df.columns:
+    if "humidity" not in df.columns or df["humidity"].isna().all():
         df["humidity"] = 70.0
 
     df["heating_degree"] = np.maximum(0, 18.0 - df["temp_c"])

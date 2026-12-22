@@ -71,7 +71,10 @@ def strip_tz(df: Any, timezone: str = "Europe/Zurich") -> Any:
     import pandas as pd
 
     if "timestamp" in df.columns:
-        ts = pd.to_datetime(df["timestamp"])
+        try:
+            ts = pd.to_datetime(df["timestamp"])
+        except ValueError:  # mixed UTC offsets (+01:00 / +02:00) across a clock change
+            ts = pd.to_datetime(df["timestamp"], utc=True)
         if ts.dt.tz is not None:
             ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
         df = df.copy()
