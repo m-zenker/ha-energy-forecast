@@ -74,6 +74,7 @@ def write_capture(
     now_utc: pd.Timestamp,
 ) -> str | None:
     """Write payload + sidecar atomically; return the capture_id, or None on failure."""
+    tmp: Path | None = None
     try:
         root = Path(root)
         capture_id = now_utc.strftime("%Y%m%dT%H%M%S%fZ")
@@ -99,6 +100,13 @@ def write_capture(
             raise
     except Exception as exc:
         _LOGGER.warning("capture: write failed (%s): %s", kind, exc)
+        # A full disk is the likely cause: drop the partial file and still apply the limits.
+        try:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+        except OSError:
+            pass  # prune() removes it later
+        prune(root, now_utc)
         return None
     prune(root, now_utc, protect=capture_id)
     return capture_id
