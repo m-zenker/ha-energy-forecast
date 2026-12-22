@@ -3584,7 +3584,7 @@ class EnergyForecast(hass.Hass):
 
         tag = str(raw_tag).removeprefix("v")
 
-        if tag == __version__:
+        if not _is_newer_release(tag, __version__):
             return  # already up to date — no dedup check, no state read/write
 
         state = self._load_update_check_state()
@@ -4083,6 +4083,24 @@ def _forecast_history(
         if not pd.isna(start)
     ]
     return {"records": records, "basis": "target" if on_target_basis else "raw"}
+
+
+def _is_newer_release(tag: str, current: str) -> bool:
+    """True if release *tag* is newer than *current*. A pre-release is older than its release."""
+
+    def _key(version: str) -> tuple[list[int], bool] | None:
+        m = re.match(r"\d+(?:\.\d+)*", version)
+        if m is None:
+            return None
+        numbers = [int(n) for n in m.group().split(".")]
+        while numbers and numbers[-1] == 0:
+            numbers.pop()
+        return numbers, m.end() == len(version)
+
+    tag_key, current_key = _key(tag), _key(current)
+    if tag_key is None or current_key is None:
+        return tag != current
+    return tag_key > current_key
 
 
 def _blend_today_totals(
