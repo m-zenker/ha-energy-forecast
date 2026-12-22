@@ -1143,7 +1143,7 @@ class TestTrainWithPhysics:
                 "direct_radiation_wm2": [100.0] * n,
             }
         )
-        ev_df = pd.DataFrame({"timestamp": ts[:5]})
+        ev_df = pd.DataFrame({"timestamp": ts[:5], "gross_kwh": 9.0})
 
         m = EnergyForecastModel(tmp_path / "model", timezone="Europe/Zurich")
         with patch.object(pm, "calibrate") as mock_calibrate:

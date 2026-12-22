@@ -563,7 +563,6 @@ class EnergyForecastModel:
 
         # ── EV session probability: which hour_of_week slots charge regularly ─
         likely_ev_hours = _compute_likely_ev_hours(energy_df, residual_ev_rows(ev_df))
-        self._likely_ev_hours = likely_ev_hours
 
         # ── Sample weighting for decay (Stage 1.5) ──────────────────────────
         # Calculate hourly weights for all rows in energy_df
@@ -640,11 +639,12 @@ class EnergyForecastModel:
                 hourly_weights = hourly_weights * _down_weight_migration
 
         # ── Daily Regime Clustering (Stage 4) ───────────────────────────────
-        self._enable_regimes = enable_regimes
-        self._regime_count = regime_count
-        self._regime_mode = "hard"
-        self._regime_oof_acc = None
-        self._regime_oof_majority = None
+        # Built in local variables: they replace the ones in use together with the model, so a
+        # retrain that is skipped or fails leaves the running forecast as it was.
+        new_regime_mode = "hard"
+        new_oof_acc: float | None = None
+        new_oof_majority: float | None = None
+        clusterer, regime_model = self._clusterer, self._regime_model  # kept when regimes are off
         regime_kwh_series = None
 
         if enable_regimes:
@@ -669,9 +669,9 @@ class EnergyForecastModel:
                     sample_weight=daily_weights,
                     ev_day_dates=ev_day_dates,
                 )
-            self._clusterer = clustering.DailyProfileClusterer(n_clusters=_actual_k)
-            self._regime_count = _actual_k
-            labels = self._clusterer.fit(_strip_partial_last_day(energy_df), ev_day_dates=ev_day_dates)
+            clusterer = clustering.DailyProfileClusterer(n_clusters=_actual_k)
+            regime_count = _actual_k
+            labels = clusterer.fit(_strip_partial_last_day(energy_df), ev_day_dates=ev_day_dates)
 
             if labels is not None and not labels.empty:
                 # ── Train Regime Predictor ──
@@ -687,9 +687,9 @@ class EnergyForecastModel:
                     )
                 )
 
-                n_clusters = self._clusterer.centroids.shape[0]
-                self._regime_model = clustering.RegimePredictor()
-                oof = self._regime_model.fit(
+                n_clusters = clusterer.centroids.shape[0]
+                regime_model = clustering.RegimePredictor()
+                oof = regime_model.fit(
                     daily_features, labels, sample_weight=daily_weights, n_clusters=n_clusters, oof_cv=regime_oof_cv
                 )
 
@@ -703,22 +703,22 @@ class EnergyForecastModel:
                     if n_missing:
                         _LOGGER.info("soft_oof regime_kwh: %d labelled days without weather features get 0", n_missing)
                     regime_proba = regime_proba.fillna(0.0)
-                    self._regime_mode = "soft_oof"
+                    new_regime_mode = "soft_oof"
                     _y = labels.reindex(oof.index)
-                    self._regime_oof_acc = float((oof.to_numpy().argmax(axis=1) == _y.to_numpy()).mean())
-                    self._regime_oof_majority = float(_y.value_counts(normalize=True).max())
+                    new_oof_acc = float((oof.to_numpy().argmax(axis=1) == _y.to_numpy()).mean())
+                    new_oof_majority = float(_y.value_counts(normalize=True).max())
                     _LOGGER.info(
                         "Regime classifier out-of-fold accuracy %.2f (majority class %.2f)",
-                        self._regime_oof_acc,
-                        self._regime_oof_majority,
+                        new_oof_acc,
+                        new_oof_majority,
                     )
                 else:
                     regime_proba = clustering.one_hot(labels, n_clusters)
-                regime_rows = clustering.regime_kwh_from_proba(regime_proba, ts_idx, self._clusterer.centroids)
+                regime_rows = clustering.regime_kwh_from_proba(regime_proba, ts_idx, clusterer.centroids)
 
                 regime_kwh_series = pd.Series(regime_rows, index=ts_idx)
             else:
-                self._regime_model = None  # the previous one belongs to the previous clusters
+                regime_model = None  # the previous one belongs to the previous clusters
 
         # ── Store recent weather tail for prediction-time lag gating ────────
         self._weather_tail = weather_df.sort_values("timestamp").tail(400).reset_index(drop=True).copy()
@@ -800,7 +800,7 @@ class EnergyForecastModel:
             return
 
         # ── Store medians for NaN-filling at predict time ───────────────────
-        self._feature_medians = {col: float(df[col].median()) for col in feature_cols if col in df.columns}
+        feature_medians = {col: float(df[col].median()) for col in feature_cols if col in df.columns}
 
         # Per-hour-of-week medians for lag and rolling columns (#31).
         # These columns vary significantly by HOW (e.g. lag_24h at Monday 08:00
@@ -819,9 +819,9 @@ class EnergyForecastModel:
             how_med = (
                 df.groupby("hour_of_week")[how_cols].median().to_dict(orient="index")  # {how: {col: median}}
             )
-            self._feature_medians_by_how = how_med
+            feature_medians_by_how = how_med
         else:
-            self._feature_medians_by_how = {}
+            feature_medians_by_how = {}
 
         X = df[feature_cols].astype(float)  # coerce int32/extension types → float64 (sklearn/lgb compat)
         y = df["gross_kwh"].to_numpy(dtype=float)
@@ -982,6 +982,16 @@ class EnergyForecastModel:
 
         self.model = model
         self.feature_cols = feature_cols
+        self._feature_medians = feature_medians
+        self._feature_medians_by_how = feature_medians_by_how
+        self._likely_ev_hours = likely_ev_hours
+        self._enable_regimes = enable_regimes
+        self._regime_count = regime_count
+        self._regime_mode = new_regime_mode
+        self._regime_oof_acc = new_oof_acc
+        self._regime_oof_majority = new_oof_majority
+        self._clusterer = clusterer
+        self._regime_model = regime_model
         self._drop_features = drop_features
         self._heating_buffer_smooth_h = smooth_h
         self.last_trained = datetime.now()

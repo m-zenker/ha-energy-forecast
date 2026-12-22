@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from energy_forecast import ha_data
+from energy_forecast import model as model_mod
 from energy_forecast.energy_forecast import EnergyForecast
 from energy_forecast.model import EnergyForecastModel, _compute_likely_ev_hours
 from energy_forecast.physics import ThermalPhysicsModel
@@ -274,3 +275,62 @@ def test_training_without_humidity_leaves_no_invented_values(tmp_path):
     assert m._feature_medians["humidity"] == 70.0
     assert weather["humidity"].isna().all()
     assert m._weather_tail["humidity"].isna().all()
+
+
+# ── R5: a retrain that yields no model must not change the one in use ────────
+
+_IN_USE = (
+    "model",
+    "_clusterer",
+    "_regime_model",
+    "_enable_regimes",
+    "_regime_count",
+    "_regime_mode",
+    "_regime_oof_acc",
+    "_regime_oof_majority",
+    "_likely_ev_hours",
+    "_feature_medians",
+    "_feature_medians_by_how",
+)
+
+
+def _trained_with_regimes(tmp_path):
+    energy, weather = _frames()
+    m = EnergyForecastModel(tmp_path)
+    m.train(energy, weather, None, enable_regimes=True, regime_count=2, weight_halflife_days=0)
+    assert m._regime_model is not None
+    return m, energy, weather
+
+
+def _in_use(m) -> dict:
+    return {name: getattr(m, name) for name in _IN_USE}
+
+
+def test_skipped_retrain_keeps_regime_model(tmp_path, monkeypatch):
+    m, energy, weather = _trained_with_regimes(tmp_path)
+    before = _in_use(m)
+    monkeypatch.setattr(model_mod, "MIN_TRAINING_ROWS", 10_000)
+    m.train(energy, weather, None, enable_regimes=True, regime_count=3, weight_halflife_days=0)
+    assert all(getattr(m, name) is value for name, value in before.items())
+
+
+def test_failed_fit_keeps_regime_model(tmp_path, monkeypatch):
+    m, energy, weather = _trained_with_regimes(tmp_path)
+    before = _in_use(m)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("fit failed")
+
+    monkeypatch.setattr(model_mod, "_build_model", broken)
+    with pytest.raises(RuntimeError):
+        m.train(energy, weather, None, enable_regimes=True, regime_count=3, weight_halflife_days=0)
+    assert all(getattr(m, name) is value for name, value in before.items())
+
+
+def test_retrain_without_regimes_keeps_the_stored_objects(tmp_path):
+    m, energy, weather = _trained_with_regimes(tmp_path)
+    clusterer, regime_model = m._clusterer, m._regime_model
+    m.train(energy, weather, None, enable_regimes=False, weight_halflife_days=0)
+    assert m._enable_regimes is False
+    assert m._clusterer is clusterer
+    assert m._regime_model is regime_model
