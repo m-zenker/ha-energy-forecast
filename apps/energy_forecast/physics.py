@@ -132,6 +132,10 @@ def _is_well_formed_override(entry: dict) -> bool:
         return False
     if entry["kind"] not in _VALID_OVERRIDE_KINDS or entry["target_c"] is None:
         return False
+    try:
+        float(entry["target_c"])
+    except (TypeError, ValueError):
+        return False
     return _parse_committed_at(entry) is not None
 
 
@@ -929,6 +933,15 @@ class ThermalPhysicsModel:
                 pd.Timestamp(f"{date_str} {int(hour):02d}:00")  # the form the hourly lookup parses
             except (TypeError, ValueError):
                 _LOGGER.warning(f"commit_dhw_schedule: invalid date or hour in {kind} value {value!r} — skipping")
+                continue
+
+            try:
+                usable = 0 <= int(hour) <= 23 and bool(np.isfinite(target_c))
+                pd.Timestamp(f"{date_str} {int(hour):02d}:00")
+            except (TypeError, ValueError):
+                usable = False
+            if not usable:
+                _LOGGER.warning(f"commit_dhw_schedule: unusable date, hour or target in {kind} {value!r} — skipping")
                 continue
 
             committed[kind] = [date_str, hour] if kind == "legionella" else [date_str, hour, target_c]
