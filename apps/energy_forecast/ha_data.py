@@ -174,7 +174,7 @@ def load_excluded_ranges(
         return []
 
     try:
-        raw = pd.read_csv(path, dtype=str)
+        raw = pd.read_csv(path, dtype=str, index_col=False)  # an extra comma must not shift the columns
     except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         _warn_once(
             logger,
