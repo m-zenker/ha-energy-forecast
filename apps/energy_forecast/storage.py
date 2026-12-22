@@ -33,6 +33,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _MAX_DAMAGED_COPIES = 3
 _LEFTOVER_AGE_S = 3600
+LOCK_TIMEOUT_S = 30.0
 _FSYNC_UNSUPPORTED = {errno.EINVAL, errno.ENOTSUP, errno.ENOSYS}
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T].+)?")
 _OFFSET_RE = re.compile(r"\d{2}:\d{2}.*(?:Z|[+-]\d{2}:?\d{2})$")
@@ -271,14 +272,14 @@ def take_damage_reports() -> list[str]:
 
 
 @contextlib.contextmanager
-def file_lock(path: Path, timeout_s: float = 30) -> Iterator[None]:
+def file_lock(path: Path, timeout_s: float | None = None) -> Iterator[None]:
     """Hold the lock of *path* while it is read, merged, and replaced. Never nest two of them.
 
     All writers are threads of one process, so no lock file is needed.
     """
     with _locks_guard:
         lock = _locks.setdefault(os.path.realpath(path), threading.Lock())
-    if not lock.acquire(timeout=timeout_s):
+    if not lock.acquire(timeout=LOCK_TIMEOUT_S if timeout_s is None else timeout_s):
         raise StorageLocked(f"{Path(path).name} is locked by another thread")
     try:
         yield

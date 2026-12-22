@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import logging
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     import hassapi as hass
     import pandas as pd
 
+from . import storage
 from .const import (
     CACHE_PATH,
     CACHE_PATH_15M,
@@ -454,6 +456,66 @@ def _raw_to_kwh_diff(
     return diff[keep].copy()
 
 
+def _update_cache(
+    cache_path: Path,
+    value_cols: list[str],
+    merge: Callable[[pd.DataFrame], tuple[pd.DataFrame, pd.DataFrame | None]],
+    timezone: str,
+    optional_cols: tuple[str, ...] = (),
+    text_cols: tuple[str, ...] = (),
+    must_read: bool = False,
+) -> pd.DataFrame:
+    """Read the cache, merge fresh rows into it, save it, and return the merged rows.
+
+    *merge* gets the cached rows and returns the rows to return and the rows to save (None: nothing new).
+    Request the fresh rows before: the file is locked from the read to the save. A file that cannot be
+    read is not written, and only the fresh rows are returned; with *must_read*, StorageUnreadable is
+    raised instead, for data that a retrain must not lack.
+    """
+    import pandas as pd
+
+    def read() -> tuple[pd.DataFrame, bool]:
+        """Return the cached rows and whether the file may be written."""
+        readable = True
+        try:
+            cached = storage.read_history_csv(cache_path, [*value_cols, *optional_cols], text_cols, timezone)
+            if not cached.empty:
+                return cached, True
+        except storage.StorageUnreadable as exc:
+            if must_read:
+                raise
+            _LOGGER.warning("%s — using only recent data; nothing is saved to this file.", exc)
+            readable = False
+        return pd.DataFrame(columns=["timestamp", *value_cols]), readable
+
+    try:
+        with storage.file_lock(cache_path):
+            cached, writable = read()
+            result, rows = merge(cached)
+            if rows is not None and writable:
+                try:
+                    storage.write_csv(rows, cache_path)
+                except OSError as exc:
+                    _LOGGER.error("Failed to save %s: %s", cache_path.name, exc)
+            return result
+    except storage.StorageLocked as exc:
+        _LOGGER.warning("%s — new rows are saved with the next update.", exc)
+    return merge(read()[0])[0]
+
+
+def _with_new_rows(cached: pd.DataFrame, combined: pd.DataFrame) -> pd.DataFrame | None:
+    """Return the whole cache plus the rows of *combined* it does not have; None if there are none.
+
+    Rows already in the cache stay as they are: only the full resync of a retrain corrects them.
+    """
+    import pandas as pd
+
+    new_rows = combined[~combined["timestamp"].isin(set(cached["timestamp"]))]
+    if new_rows.empty:
+        return None
+    return new_rows if cached.empty else pd.concat([cached, new_rows], ignore_index=True)
+
+
 def fetch_energy_history(
     app: hass.Hass,
     entity_id: str,
@@ -464,25 +526,8 @@ def fetch_energy_history(
     """Pull grid-import history, merging local CSV with fresh HA data."""
     import pandas as pd
 
-    # 1. Load existing cache if it exists
-    df_cache = pd.DataFrame(columns=["timestamp", "gross_kwh"])
-    if cache_path.exists():
-        try:
-            df_cache = pd.read_csv(cache_path)
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            # CSV may contain tz-aware strings — normalise to naive local time
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-            _LOGGER.info(f"Loaded {len(df_cache)} records from local cache.")
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning(f"Failed to load cache: {e}")
-
-    # 2. Fetch fresh data from HA
+    # 1. Fetch fresh data from HA
     raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone)
-
-    if raw_ha.empty and df_cache.empty:
-        raise ValueError(f"No history found in HA or Cache for {entity_id}")
 
     if raw_ha.empty:
         _LOGGER.warning(
@@ -490,7 +535,7 @@ def fetch_energy_history(
             "Rows written since the last successful resync stay uncorrected; forecasts may be degraded."
         )
 
-    # 3. Process HA data into hourly gross kWh
+    # 2. Process HA data into hourly gross kWh
     df_new = _raw_to_kwh_diff(
         raw_ha,
         "1h",
@@ -500,27 +545,24 @@ def fetch_energy_history(
         end_time=pd.Timestamp.now(tz=timezone),
     )
 
-    # 4. Merge — fresh HA data wins on timestamp conflicts
-    combined = _merge_energy_frames(df_winner=df_new, df_loser=df_cache)
-    _check_dst_duplicates(combined, _LOGGER)
-    combined = combined.drop_duplicates(subset=["timestamp"], keep="first")
-    validate_energy_cache(combined, _LOGGER)
+    def merge(df_cache: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        if raw_ha.empty and df_cache.empty:
+            raise ValueError(f"No history found in HA or Cache for {entity_id}")
 
-    # 5. Strip the current (still-open) hourly bucket BEFORE writing (GitHub #24).
-    # A partial-hour row in the CSV is never corrected by fetch_recent_energy's
-    # append-only path, so it must not enter the cache at all.
-    completed_cutoff = pd.Timestamp.now(tz=timezone).tz_localize(None).floor("1h")
-    combined = combined[combined["timestamp"] < completed_cutoff]
+        # 3. Merge — fresh HA data wins on timestamp conflicts
+        combined = _merge_energy_frames(df_winner=df_new, df_loser=df_cache)
+        _check_dst_duplicates(combined, _LOGGER)
+        combined = combined.drop_duplicates(subset=["timestamp"], keep="first")
+        validate_energy_cache(combined, _LOGGER)
 
-    # 6. Compact and save back to CSV (full sort + dedup rewrite; runs weekly).
-    # This also corrects stale values in the append-only path's rows (HA-wins merge).
-    try:
-        combined.to_csv(cache_path, index=False)
-        _LOGGER.info(f"Cache compacted. Total history: {len(combined)} hours.")
-    except OSError as e:
-        _LOGGER.error(f"Failed to save cache: {e}")
+        # 4. Strip the current (still-open) hourly bucket BEFORE writing (GitHub #24).
+        # A partial-hour row in the CSV is never corrected by fetch_recent_energy's
+        # append-only path, so it must not enter the cache at all.
+        completed_cutoff = pd.Timestamp.now(tz=timezone).tz_localize(None).floor("1h")
+        combined = combined[combined["timestamp"] < completed_cutoff]
+        return combined, combined
 
-    return combined
+    return _update_cache(cache_path, ["gross_kwh"], merge, timezone, must_read=True)
 
 
 _FETCH_RECENT_TAIL_ROWS = 400  # 336 h max lag + buffer; limits memory use in hourly updates
@@ -540,41 +582,16 @@ def fetch_recent_energy(
     returns the last _FETCH_RECENT_TAIL_ROWS rows for lag-feature use.
     Keeps _update_cb well within AppDaemon's 10s callback limit.
 
-    Only the tail of the CSV is read into memory (deque-based), reducing
-    memory from O(all rows) to O(_FETCH_RECENT_TAIL_ROWS) per hourly call.
     _retrain() continues to call fetch_energy_history() for a full
     30-day resync once a week.
     """
-    import collections
-    import io
-
     import pandas as pd
 
-    # 1. Load only the tail of the cache — enough rows to cover all lag features.
-    #    deque(fh, maxlen=N) reads the file sequentially but keeps only the last N
-    #    lines in memory, reducing peak memory from O(all rows) to O(N).
-    df_cache = pd.DataFrame(columns=["timestamp", "gross_kwh"])
-    if cache_path.exists():
-        try:
-            with open(cache_path) as fh:
-                header_line = fh.readline()
-                tail_lines = list(collections.deque(fh, maxlen=_FETCH_RECENT_TAIL_ROWS))
-            df_cache = pd.read_csv(io.StringIO(header_line + "".join(tail_lines)))
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning(f"Failed to load cache: {e}")
-
-    # 2. Fetch only the last 2 days from HA — enough to cover `hours`
+    # 1. Fetch only the last 2 days from HA — enough to cover `hours`
     #    plus a small overlap buffer for the diff() boundary.
     raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone)
 
-    if raw_ha.empty and df_cache.empty:
-        raise ValueError(f"No history found in HA or Cache for {entity_id}")
-
-    # 3. Process into hourly kWh and keep only the recent window
+    # 2. Process into hourly kWh and keep only the recent window
     df_new = _raw_to_kwh_diff(
         raw_ha,
         "1h",
@@ -584,32 +601,27 @@ def fetch_recent_energy(
         end_time=pd.Timestamp.now(tz=timezone),
     )
 
-    # 4. Merge — fresh HA data wins on timestamp conflicts (for return value)
-    combined = _merge_energy_frames(df_winner=df_new, df_loser=df_cache)
-    _check_dst_duplicates(combined, _LOGGER)
-    combined = combined.drop_duplicates(subset=["timestamp"], keep="first")
+    def merge(cached: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        df_cache = cached.tail(_FETCH_RECENT_TAIL_ROWS)  # enough rows to cover all lag features
+        if raw_ha.empty and df_cache.empty:
+            raise ValueError(f"No history found in HA or Cache for {entity_id}")
 
-    # 5. Strip the current (still-open) hourly bucket BEFORE appending (GitHub #24).
-    # The append below skips timestamps already in the CSV, so a partial row written
-    # here would never be corrected by later hourly runs.
-    completed_cutoff = pd.Timestamp.now(tz=timezone).tz_localize(None).floor("1h")
-    combined = combined[combined["timestamp"] < completed_cutoff]
+        # 3. Merge — fresh HA data wins on timestamp conflicts (for return value)
+        combined = _merge_energy_frames(df_winner=df_new, df_loser=df_cache)
+        _check_dst_duplicates(combined, _LOGGER)
+        combined = combined.drop_duplicates(subset=["timestamp"], keep="first")
 
-    # 6. Append only genuinely new timestamps to CSV — avoids full rewrite each hour.
-    # Timestamps already in the cache are not re-written; HA-wins corrections for
-    # existing rows are applied by the next weekly fetch_energy_history compaction.
-    existing_ts = set(df_cache["timestamp"]) if not df_cache.empty else set()
-    new_rows = combined[~combined["timestamp"].isin(existing_ts)]
-    if not new_rows.empty:
-        try:
-            # Determine header inside the same except block to avoid a TOCTOU race:
-            # another process could delete/truncate the file between stat() and to_csv().
-            write_header = not cache_path.exists() or cache_path.stat().st_size == 0
-            new_rows.to_csv(cache_path, mode="a", header=write_header, index=False)
-        except OSError as e:
-            _LOGGER.error(f"Failed to save cache: {e}")
+        # 4. Strip the current (still-open) hourly bucket BEFORE saving (GitHub #24).
+        # Timestamps already in the CSV are skipped below, so a partial row written
+        # here would never be corrected by later hourly runs.
+        completed_cutoff = pd.Timestamp.now(tz=timezone).tz_localize(None).floor("1h")
+        combined = combined[combined["timestamp"] < completed_cutoff]
 
-    return combined
+        # 5. Save only genuinely new timestamps. HA-wins corrections for existing rows
+        # are applied by the next fetch_energy_history compaction.
+        return combined, _with_new_rows(cached, combined)
+
+    return _update_cache(cache_path, ["gross_kwh"], merge, timezone)
 
 
 def fetch_energy_history_15m(
@@ -627,21 +639,7 @@ def fetch_energy_history_15m(
     """
     import pandas as pd
 
-    df_cache = pd.DataFrame(columns=["timestamp", "gross_kwh"])
-    if cache_path.exists():
-        try:
-            df_cache = pd.read_csv(cache_path)
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning("fetch_energy_history_15m: failed to load cache: %s", e)
-
     raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone)
-
-    if raw_ha.empty and df_cache.empty:
-        raise ValueError(f"No history found in HA or Cache for {entity_id}")
 
     if raw_ha.empty:
         _LOGGER.warning(
@@ -658,20 +656,20 @@ def fetch_energy_history_15m(
         end_time=pd.Timestamp.now(tz=timezone),
     )
 
-    combined = _merge_energy_frames(df_winner=df_new, df_loser=df_cache)
-    _check_dst_duplicates(combined, _LOGGER)
-    combined = combined.drop_duplicates(subset=["timestamp"], keep="first")
+    def merge(df_cache: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        if raw_ha.empty and df_cache.empty:
+            raise ValueError(f"No history found in HA or Cache for {entity_id}")
 
-    # Strip the still-open 15-min slot BEFORE writing (GitHub #24) — see fetch_energy_history.
-    completed_cutoff = pd.Timestamp.now(tz=timezone).tz_localize(None).floor("15min")
-    combined = combined[combined["timestamp"] < completed_cutoff]
+        combined = _merge_energy_frames(df_winner=df_new, df_loser=df_cache)
+        _check_dst_duplicates(combined, _LOGGER)
+        combined = combined.drop_duplicates(subset=["timestamp"], keep="first")
 
-    try:
-        combined.to_csv(cache_path, index=False)
-    except OSError as e:
-        _LOGGER.error("fetch_energy_history_15m: failed to save cache: %s", e)
+        # Strip the still-open 15-min slot BEFORE writing (GitHub #24) — see fetch_energy_history.
+        completed_cutoff = pd.Timestamp.now(tz=timezone).tz_localize(None).floor("15min")
+        combined = combined[combined["timestamp"] < completed_cutoff]
+        return combined, combined
 
-    return combined
+    return _update_cache(cache_path, ["gross_kwh"], merge, timezone)
 
 
 _FETCH_RECENT_15M_TAIL_ROWS = 500  # 500 × 15 min = ~125 hours; no consumer needs more
@@ -689,30 +687,9 @@ def fetch_recent_energy_15m(
     Called every hour from _update_sensors(). Returns None — the 15m cache is
     not yet consumed by the production model.
     """
-    import collections
-    import io
-
     import pandas as pd
 
-    df_cache = pd.DataFrame(columns=["timestamp", "gross_kwh"])
-    if cache_path.exists():
-        try:
-            with open(cache_path) as fh:
-                header_line = fh.readline()
-                tail_lines = list(collections.deque(fh, maxlen=_FETCH_RECENT_15M_TAIL_ROWS))
-            df_cache = pd.read_csv(io.StringIO(header_line + "".join(tail_lines)))
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning("fetch_recent_energy_15m: failed to load cache: %s", e)
-
     raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone)
-
-    if raw_ha.empty and df_cache.empty:
-        _LOGGER.warning("fetch_recent_energy_15m: no data from HA or cache for %s", entity_id)
-        return
 
     df_new = _raw_to_kwh_diff(
         raw_ha,
@@ -723,22 +700,22 @@ def fetch_recent_energy_15m(
         end_time=pd.Timestamp.now(tz=timezone),
     )
 
-    combined = _merge_energy_frames(df_winner=df_new, df_loser=df_cache)
-    combined = combined.drop_duplicates(subset=["timestamp"], keep="first")
+    def merge(cached: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        df_cache = cached.tail(_FETCH_RECENT_15M_TAIL_ROWS)
+        if raw_ha.empty and df_cache.empty:
+            _LOGGER.warning("fetch_recent_energy_15m: no data from HA or cache for %s", entity_id)
+            return df_cache, None
 
-    # Strip the still-open 15-min slot BEFORE appending (GitHub #24) — the append
-    # below never rewrites an existing timestamp, so a partial slot would stick.
-    completed_cutoff = pd.Timestamp.now(tz=timezone).tz_localize(None).floor("15min")
-    combined = combined[combined["timestamp"] < completed_cutoff]
+        combined = _merge_energy_frames(df_winner=df_new, df_loser=df_cache)
+        combined = combined.drop_duplicates(subset=["timestamp"], keep="first")
 
-    existing_ts = set(df_cache["timestamp"]) if not df_cache.empty else set()
-    new_rows = combined[~combined["timestamp"].isin(existing_ts)]
-    if not new_rows.empty:
-        try:
-            write_header = not cache_path.exists() or cache_path.stat().st_size == 0
-            new_rows.to_csv(cache_path, mode="a", header=write_header, index=False)
-        except OSError as e:
-            _LOGGER.error("fetch_recent_energy_15m: failed to append cache: %s", e)
+        # Strip the still-open 15-min slot BEFORE saving (GitHub #24) — the hourly
+        # update never rewrites an existing timestamp, so a partial slot would stick.
+        completed_cutoff = pd.Timestamp.now(tz=timezone).tz_localize(None).floor("15min")
+        combined = combined[combined["timestamp"] < completed_cutoff]
+        return combined, _with_new_rows(cached, combined)
+
+    _update_cache(cache_path, ["gross_kwh"], merge, timezone)
 
 
 def split_ev_charging(
@@ -1037,22 +1014,7 @@ def fetch_sub_sensor_history(
     """
     import pandas as pd
 
-    df_cache = pd.DataFrame(columns=["timestamp", "kwh"])
-    if cache_path.exists():
-        try:
-            df_cache = pd.read_csv(cache_path)
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning(f"Failed to load sub-sensor cache {cache_path.name}: {e}")
-
     raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone)
-
-    if raw_ha.empty and df_cache.empty:
-        _LOGGER.warning(f"No history found for sub-sensor {entity_id} — skipping.")
-        return pd.DataFrame(columns=["timestamp", "kwh"])
 
     if not raw_ha.empty:
         diff = _hourly_counter_increments(raw_ha)
@@ -1068,14 +1030,15 @@ def fetch_sub_sensor_history(
         prog_df = fetch_program_sensor_history(app, program_entity_id, days=30, timezone=timezone)
         df_new["program"] = _resolve_programs_for_series(df_new["timestamp"], prog_df)
 
-    combined = _merge_sub_sensor_frames(df_winner=df_new, df_loser=df_cache)
+    def merge(df_cache: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        if raw_ha.empty and df_cache.empty:
+            _LOGGER.warning(f"No history found for sub-sensor {entity_id} — skipping.")
+            return pd.DataFrame(columns=["timestamp", "kwh"]), None
 
-    try:
-        combined.to_csv(cache_path, index=False)
-    except OSError as e:
-        _LOGGER.error(f"Failed to save sub-sensor cache {cache_path.name}: {e}")
+        combined = _merge_sub_sensor_frames(df_winner=df_new, df_loser=df_cache)
+        return combined, combined
 
-    return combined
+    return _update_cache(cache_path, ["kwh"], merge, timezone, text_cols=("program",), must_read=True)
 
 
 def fetch_recent_sub_sensor(
@@ -1101,22 +1064,7 @@ def fetch_recent_sub_sensor(
     """
     import pandas as pd
 
-    df_cache = pd.DataFrame(columns=["timestamp", "kwh"])
-    if cache_path.exists():
-        try:
-            df_cache = pd.read_csv(cache_path)
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning(f"Failed to load sub-sensor cache {cache_path.name}: {e}")
-
     raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone)
-
-    if raw_ha.empty and df_cache.empty:
-        _LOGGER.warning(f"No recent data for sub-sensor {entity_id}.")
-        return pd.DataFrame(columns=["timestamp", "kwh"])
 
     if not raw_ha.empty:
         diff = _hourly_counter_increments(raw_ha)
@@ -1132,14 +1080,15 @@ def fetch_recent_sub_sensor(
         prog_df = fetch_program_sensor_history(app, program_entity_id, days=2, timezone=timezone)
         df_new["program"] = _resolve_programs_for_series(df_new["timestamp"], prog_df)
 
-    combined = _merge_sub_sensor_frames(df_winner=df_new, df_loser=df_cache)
+    def merge(df_cache: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        if raw_ha.empty and df_cache.empty:
+            _LOGGER.warning(f"No recent data for sub-sensor {entity_id}.")
+            return pd.DataFrame(columns=["timestamp", "kwh"]), None
 
-    try:
-        combined.to_csv(cache_path, index=False)
-    except OSError as e:
-        _LOGGER.error(f"Failed to save sub-sensor cache {cache_path.name}: {e}")
+        combined = _merge_sub_sensor_frames(df_winner=df_new, df_loser=df_cache)
+        return combined, combined
 
-    return combined
+    return _update_cache(cache_path, ["kwh"], merge, timezone, text_cols=("program",))
 
 
 def fetch_generic_sensor_history(
@@ -1152,22 +1101,7 @@ def fetch_generic_sensor_history(
     """Pull generic sensor history (absolute values), merging local CSV cache with fresh HA data."""
     import pandas as pd
 
-    df_cache = pd.DataFrame(columns=["timestamp", column_name])
-    if cache_path.exists():
-        try:
-            df_cache = pd.read_csv(cache_path)
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning(f"Failed to load generic sensor cache {cache_path.name}: {e}")
-
     raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone)
-
-    if raw_ha.empty and df_cache.empty:
-        _LOGGER.warning(f"No history found for sensor {entity_id} — skipping.")
-        return pd.DataFrame(columns=["timestamp", column_name])
 
     if not raw_ha.empty:
         hourly = raw_ha.set_index("timestamp")["value"].resample("1h").last().ffill().reset_index()
@@ -1178,14 +1112,15 @@ def fetch_generic_sensor_history(
     else:
         df_new = pd.DataFrame(columns=["timestamp", column_name])
 
-    combined = _merge_frames(df_winner=df_new, df_loser=df_cache, value_col=column_name)
+    def merge(df_cache: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        if raw_ha.empty and df_cache.empty:
+            _LOGGER.warning(f"No history found for sensor {entity_id} — skipping.")
+            return pd.DataFrame(columns=["timestamp", column_name]), None
 
-    try:
-        combined.to_csv(cache_path, index=False)
-    except OSError as e:
-        _LOGGER.error(f"Failed to save generic sensor cache {cache_path.name}: {e}")
+        combined = _merge_frames(df_winner=df_new, df_loser=df_cache, value_col=column_name)
+        return combined, combined
 
-    return combined
+    return _update_cache(cache_path, [column_name], merge, timezone)
 
 
 def fetch_recent_generic_sensor(
@@ -1205,23 +1140,7 @@ def fetch_recent_generic_sensor(
     """
     import pandas as pd
 
-    df_cache = pd.DataFrame(columns=["timestamp", column_name])
-    if cache_path.exists():
-        try:
-            df_cache = pd.read_csv(cache_path)
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning(f"Failed to load generic sensor cache {cache_path.name}: {e}")
-
     raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone)
-
-    if raw_ha.empty and df_cache.empty:
-        log = _LOGGER.debug if quiet_if_empty else _LOGGER.warning
-        log(f"No recent data for sensor {entity_id}.")
-        return pd.DataFrame(columns=["timestamp", column_name])
 
     if not raw_ha.empty:
         hourly = raw_ha.set_index("timestamp")["value"].resample("1h").last().ffill().reset_index()
@@ -1232,14 +1151,16 @@ def fetch_recent_generic_sensor(
     else:
         df_new = pd.DataFrame(columns=["timestamp", column_name])
 
-    combined = _merge_frames(df_winner=df_new, df_loser=df_cache, value_col=column_name)
+    def merge(df_cache: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        if raw_ha.empty and df_cache.empty:
+            log = _LOGGER.debug if quiet_if_empty else _LOGGER.warning
+            log(f"No recent data for sensor {entity_id}.")
+            return pd.DataFrame(columns=["timestamp", column_name]), None
 
-    try:
-        combined.to_csv(cache_path, index=False)
-    except OSError as e:
-        _LOGGER.error(f"Failed to save generic sensor cache {cache_path.name}: {e}")
+        combined = _merge_frames(df_winner=df_new, df_loser=df_cache, value_col=column_name)
+        return combined, combined
 
-    return combined
+    return _update_cache(cache_path, [column_name], merge, timezone)
 
 
 def _hourly_climate(ha_df: pd.DataFrame) -> pd.DataFrame:
@@ -1306,44 +1227,30 @@ def fetch_climate_history(
     """Pull climate current_temperature and setpoint history, merging local cache with fresh HA data."""
     import pandas as pd
 
-    df_cache = pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
-    if cache_path.exists():
-        try:
-            df_cache = pd.read_csv(cache_path)
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning(f"Failed to load climate cache {cache_path.name}: {e}")
-
     raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone, include_attributes=True)
 
-    if raw_ha.empty and df_cache.empty:
-        _LOGGER.warning(f"No history found for climate {entity_id} — skipping.")
-        return pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
-
     df_new = _fresh_climate(raw_ha)
-    if df_new.empty:
-        if not raw_ha.empty:
-            _LOGGER.warning(f"No temperature reading for climate {entity_id} — keeping the stored history.")
-        return df_cache
 
-    # Multi-column merge
-    combined = (
-        pd.concat([df_cache, df_new])
-        .drop_duplicates(subset=["timestamp"], keep="last")
-        .sort_values("timestamp")
-        .dropna(subset=["timestamp"])
-        .reset_index(drop=True)
-    )
+    def merge(df_cache: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        if raw_ha.empty and df_cache.empty:
+            _LOGGER.warning(f"No history found for climate {entity_id} — skipping.")
+            return pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"]), None
+        if df_new.empty:
+            if not raw_ha.empty:
+                _LOGGER.warning(f"No temperature reading for climate {entity_id} — keeping the stored history.")
+            return df_cache, None
 
-    try:
-        combined.to_csv(cache_path, index=False)
-    except OSError as e:
-        _LOGGER.error(f"Failed to save climate cache {cache_path.name}: {e}")
+        # Multi-column merge
+        combined = (
+            pd.concat([df_cache, df_new])
+            .drop_duplicates(subset=["timestamp"], keep="last")
+            .sort_values("timestamp")
+            .dropna(subset=["timestamp"])
+            .reset_index(drop=True)
+        )
+        return combined, combined
 
-    return combined
+    return _update_cache(cache_path, ["current_temp", "setpoint"], merge, timezone, ("heating_power_request",))
 
 
 def fetch_recent_climate(
@@ -1355,43 +1262,29 @@ def fetch_recent_climate(
     """Lightweight update for climate hourly refreshes."""
     import pandas as pd
 
-    df_cache = pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
-    if cache_path.exists():
-        try:
-            df_cache = pd.read_csv(cache_path)
-            ts = pd.to_datetime(df_cache["timestamp"], format="mixed")
-            if ts.dt.tz is not None:
-                ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-            df_cache["timestamp"] = ts
-        except (OSError, pd.errors.ParserError, ValueError) as e:
-            _LOGGER.warning(f"Failed to load climate cache {cache_path.name}: {e}")
-
     raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone, include_attributes=True)
 
-    if raw_ha.empty and df_cache.empty:
-        _LOGGER.warning(f"No recent data for climate {entity_id}.")
-        return pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"])
-
     df_new = _fresh_climate(raw_ha)
-    if df_new.empty:
-        if not raw_ha.empty:
-            _LOGGER.warning(f"No temperature reading for climate {entity_id} — keeping the stored history.")
-        return df_cache
 
-    combined = (
-        pd.concat([df_cache, df_new])
-        .drop_duplicates(subset=["timestamp"], keep="last")
-        .sort_values("timestamp")
-        .dropna(subset=["timestamp"])
-        .reset_index(drop=True)
-    )
+    def merge(df_cache: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+        if raw_ha.empty and df_cache.empty:
+            _LOGGER.warning(f"No recent data for climate {entity_id}.")
+            return pd.DataFrame(columns=["timestamp", "current_temp", "setpoint"]), None
+        if df_new.empty:
+            if not raw_ha.empty:
+                _LOGGER.warning(f"No temperature reading for climate {entity_id} — keeping the stored history.")
+            return df_cache, None
 
-    try:
-        combined.to_csv(cache_path, index=False)
-    except OSError as e:
-        _LOGGER.error(f"Failed to save climate cache {cache_path.name}: {e}")
+        combined = (
+            pd.concat([df_cache, df_new])
+            .drop_duplicates(subset=["timestamp"], keep="last")
+            .sort_values("timestamp")
+            .dropna(subset=["timestamp"])
+            .reset_index(drop=True)
+        )
+        return combined, combined
 
-    return combined
+    return _update_cache(cache_path, ["current_temp", "setpoint"], merge, timezone, ("heating_power_request",))
 
 
 def _full_hour(ts: pd.Timestamp) -> pd.Timestamp:
