@@ -1029,6 +1029,7 @@ class EnergyForecastModel:
             _LOGGER.warning("Quantile model training failed: %s — prediction intervals unavailable", exc)
             self._model_q10 = None
             self._model_q90 = None
+            self._delete_quantile_files()
 
     def _prepare_prediction_X(
         self,
@@ -1754,6 +1755,20 @@ class EnergyForecastModel:
                     pickle.dump(mdl, fh)
                 _write_hash(path)
                 self.load_failures.pop(part, None)
+
+    def _delete_quantile_files(self) -> None:
+        """Remove the previous run's quantile files (kept in the archive): they do not fit the new model."""
+        for path in (self._model_q10_path, self._model_q90_path):
+            for stale in (path, path.with_suffix(path.suffix + ".sha256")):
+                self._unlink_stale(stale)
+        self._unlink_stale(self._interval_correction_path)
+
+    @staticmethod
+    def _unlink_stale(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            _LOGGER.warning("Could not remove outdated %s: %s", path.name, exc)
 
     def _load_quantile_models(self) -> None:
         for part, path, attr in [
