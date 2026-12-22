@@ -1397,7 +1397,9 @@ def fetch_boolean_entity_history(
         _LOGGER.warning(f"No usable history for away entity {entity_id} — is_away will be 0.")
         return pd.DataFrame(columns=["timestamp", "is_away"])
 
-    events_df = pd.DataFrame(events).sort_values("timestamp").reset_index(drop=True)
+    # Attribute-only updates (GPS, battery) repeat last_changed: keep the last state.
+    events_df = pd.DataFrame(events).sort_values("timestamp", kind="stable")
+    events_df = events_df.drop_duplicates("timestamp", keep="last").reset_index(drop=True)
     ev_ser = events_df.set_index("timestamp")["state"]
 
     # Hourly grid: span from first to last event
@@ -1479,7 +1481,9 @@ def fetch_presence_history(
             _LOGGER.warning(f"No usable history for presence entity {entity_id}.")
             continue
 
-        events_df = pd.DataFrame(events).sort_values("timestamp").reset_index(drop=True)
+        # Attribute-only updates (GPS, battery) repeat last_changed: keep the last state.
+        events_df = pd.DataFrame(events).sort_values("timestamp", kind="stable")
+        events_df = events_df.drop_duplicates("timestamp", keep="last").reset_index(drop=True)
         ev_ser = events_df.set_index("timestamp")["state"]
 
         # Hourly grid
