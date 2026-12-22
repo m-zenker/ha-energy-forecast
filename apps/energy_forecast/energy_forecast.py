@@ -3591,12 +3591,15 @@ class EnergyForecast(hass.Hass):
         if state.get("last_notified_tag") == tag:
             return  # already notified about this version
 
-        self.call_service(
+        result = self.call_service(
             "persistent_notification/create",
             title=f"HA Energy Forecast {tag} available",
             message=f"A new version ({tag}) is available. You are running {__version__}.",
             notification_id="hef_update_available",
         )
+        # Not sent (see _report_model_health): try again at the next daily check.
+        if result is None or (isinstance(result, dict) and result.get("success") is False):
+            return
         self._save_update_check_state({"last_notified_tag": tag})
 
     def _load_pred_history(self) -> None:
