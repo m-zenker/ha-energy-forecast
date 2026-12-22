@@ -716,9 +716,9 @@ class EnergyForecast(hass.Hass):
     def _validate_config(self) -> None:
         """Validate configuration values at startup; raises ValueError on bad input."""
         if not (-90 <= self._lat <= 90):
-            raise ValueError(f"latitude must be between -90 and 90, got {self._lat}")
+            raise ValueError("latitude must be between -90 and 90")
         if not (-180 <= self._lon <= 180):
-            raise ValueError(f"longitude must be between -180 and 180, got {self._lon}")
+            raise ValueError("longitude must be between -180 and 180")
         if self._weight_halflife <= 0:
             raise ValueError(f"weight_halflife_days must be positive, got {self._weight_halflife}")
         if self._ev_threshold <= 0:
@@ -753,13 +753,10 @@ class EnergyForecast(hass.Hass):
             if not self._mqtt_discovery_prefix:
                 raise ValueError("mqtt_discovery_prefix must be a non-empty string when mqtt_discovery is True")
         _LOGGER.info(
-            "Config validated — lat=%s, lon=%s, plz=%s, timezone=%s, "
+            "Config validated — timezone=%s, "
             "holiday_country=%s, weight_halflife=%sd, baseline_mode=%s, "
             "drop_feature_groups=%s, ev_threshold=%s kWh/h, ev_charger=%s kW, sub_energy_sensors=%s, "
             "anomaly_sigma_threshold=%s, shap_top_n=%s, mqtt_discovery=%s",
-            self._lat,
-            self._lon,
-            self._plz,
             self._timezone,
             self._holiday_country,
             self._weight_halflife,
@@ -1980,7 +1977,7 @@ class EnergyForecast(hass.Hass):
                 "Historical weather fetch failed: %s — "
                 "temp_c, heating_degree, cooling_degree and temp_rolling_3d will be "
                 "imputed from training-set medians; forecast quality will be reduced.",
-                exc,
+                weather.describe_error(exc),
             )
             weather_df = _empty_weather_df()
 
