@@ -2198,6 +2198,10 @@ class EnergyForecastModel:
                 self._weather_tail = meta.get("weather_tail", None)
                 self._heating_buffer_smooth_h = meta.get("heating_buffer_smooth_h", 0)
                 self.trained_versions = meta.get("library_versions", {})
+        elif self.model is not None:
+            self.model = None  # as above
+            self.load_failures["meta"] = "FileNotFoundError: metadata file is missing"
+            _LOGGER.warning("The model has no metadata file — it is unavailable until the next retrain.")
 
         # Load regime models if they exist
         c_path = self._model_dir / "clusterer.pkl"
