@@ -1651,6 +1651,21 @@ class EnergyForecastModel:
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Model archive failed (save will continue): %s", exc)
 
+    def _remove_files_missing_in(self, snapshot: Path) -> None:
+        """Delete current model files that *snapshot* does not have: they belong to the model being replaced."""
+        parts = [
+            self._model_path,
+            self._meta_path,
+            self._model_q10_path,
+            self._model_q90_path,
+            self._interval_correction_path,
+            self._model_dir / "clusterer.pkl",
+            self._model_dir / "regime_model.pkl",
+        ]
+        for path in parts + [p.with_suffix(p.suffix + ".sha256") for p in parts]:
+            if not (snapshot / path.name).exists():
+                path.unlink(missing_ok=True)
+
     def rollback_model(self) -> bool:
         """Restore model files from the most recent archive and reload in-memory state.
 
@@ -1679,6 +1694,7 @@ class EnergyForecastModel:
                     )
                     return False
             _LOGGER.warning("rollback_model: restoring from archive %s", latest.name)
+            self._remove_files_missing_in(latest)
             for src in latest.iterdir():
                 shutil.copy2(src, self._model_dir / src.name)
             self._load()
@@ -2146,6 +2162,10 @@ class EnergyForecastModel:
     def _load(self) -> None:
         self.load_failures = {}
         self.trained_versions = {}
+        # Optional parts without a file stay empty, also when a rollback reloads over a newer model.
+        self._clusterer = self._regime_model = None
+        self._model_q10 = self._model_q90 = None
+        self._interval_correction = 0.0
         if self._model_path.exists():
             self.model = self._load_part("model", self._model_path)
 
