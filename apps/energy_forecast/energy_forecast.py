@@ -3092,8 +3092,9 @@ class EnergyForecast(hass.Hass):
                 hourly_attrs["history"] = forecast_history["records"]
                 hourly_attrs["history_basis"] = forecast_history["basis"]
             if self._mqtt_discovery:
-                self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
+                # Records first: automations trigger on the state and read the records at once.
                 self._mqtt_publish_sensor_attributes("energy_forecast_hourly", hourly_attrs)
+                self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
             else:
                 self.set_state(
                     "sensor.energy_forecast_hourly",
@@ -3443,7 +3444,9 @@ class EnergyForecast(hass.Hass):
         blended_actuals = full_actuals
         if full_actuals is not None and not full_actuals.empty:
             if ev_actuals_df is not None and not ev_actuals_df.empty:
-                blended_actuals, _ = ha_data.split_ev_charging_from_sensor(full_actuals, ev_actuals_df)
+                blended_actuals, ev_detected = ha_data.split_ev_charging_hybrid(
+                    full_actuals, ev_actuals_df, self._ev_threshold, charger_kw=self._ev_charger_kw
+                )
             else:
                 blended_actuals, _ = ha_data.split_ev_charging(
                     full_actuals, self._ev_threshold, charger_kw=self._ev_charger_kw
@@ -3561,8 +3564,17 @@ class EnergyForecast(hass.Hass):
         if full_actuals is not None and not full_actuals.empty:
             if ev_actuals_df is not None and not ev_actuals_df.empty:
                 ev_rows = ev_actuals_df[ev_actuals_df["kwh"] > 0].copy()
-                ev_times = pd.to_datetime(ev_rows["timestamp"]).values.astype("datetime64[ns]")
-                ev_vals = np.minimum(ev_rows["kwh"].values, self._ev_charger_kw).astype(float)
+                # Hours outside the wallbox history come from threshold detection (charger power, not gross).
+                inferred = ev_detected[ev_detected["ev_source"] == "threshold"]
+                ev_times = pd.to_datetime(pd.concat([ev_rows["timestamp"], inferred["timestamp"]])).values.astype(
+                    "datetime64[ns]"
+                )
+                ev_vals = np.concatenate(
+                    [
+                        ev_rows["kwh"].values,
+                        np.minimum(inferred["gross_kwh"].values, self._ev_charger_kw),
+                    ]
+                ).astype(float)
             else:
                 ev_mask = full_actuals["gross_kwh"] > self._ev_threshold
                 ev_rows = full_actuals[ev_mask].copy()
@@ -3606,19 +3618,22 @@ class EnergyForecast(hass.Hass):
 
         tag = str(raw_tag).removeprefix("v")
 
-        if tag == __version__:
+        if not _is_newer_release(tag, __version__):
             return  # already up to date — no dedup check, no state read/write
 
         state = self._load_update_check_state()
         if state.get("last_notified_tag") == tag:
             return  # already notified about this version
 
-        self.call_service(
+        result = self.call_service(
             "persistent_notification/create",
             title=f"HA Energy Forecast {tag} available",
             message=f"A new version ({tag}) is available. You are running {__version__}.",
             notification_id="hef_update_available",
         )
+        # Not sent (see _report_model_health): try again at the next daily check.
+        if result is None or (isinstance(result, dict) and result.get("success") is False):
+            return
         self._save_update_check_state({"last_notified_tag": tag})
 
     def _load_pred_history(self) -> None:
@@ -4105,6 +4120,24 @@ def _forecast_history(
         if not pd.isna(start)
     ]
     return {"records": records, "basis": "target" if on_target_basis else "raw"}
+
+
+def _is_newer_release(tag: str, current: str) -> bool:
+    """True if release *tag* is newer than *current*. A pre-release is older than its release."""
+
+    def _key(version: str) -> tuple[list[int], bool] | None:
+        m = re.match(r"\d+(?:\.\d+)*", version)
+        if m is None:
+            return None
+        numbers = [int(n) for n in m.group().split(".")]
+        while numbers and numbers[-1] == 0:
+            numbers.pop()
+        return numbers, m.end() == len(version)
+
+    tag_key, current_key = _key(tag), _key(current)
+    if tag_key is None or current_key is None:
+        return tag != current
+    return tag_key > current_key
 
 
 def _blend_today_totals(
