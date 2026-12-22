@@ -33,6 +33,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `apps/energy_forecast/ha_data.py` — a comma in the reason text of `excluded_ranges.csv` no longer stops forecasts and retraining.
+
+- `apps/energy_forecast/ha_data.py` — a `device_tracker` or away entity with repeated time stamps no longer stops every retrain.
+
+- `apps/energy_forecast/ha_data.py` — retraining no longer fails when the last presence or away change was in the repeated hour of the October clock change.
+
+- `apps/energy_forecast/ha_data.py` — a thermostat that was unavailable for the whole fetch window keeps its cached history.
+
+- `apps/energy_forecast/energy_history_backfill.py` — the backfill can read an existing history file that contains a midnight row without a time.
+
 - `backtest/em_score.py` — the EM-rule shadow scorer no longer refuses a window only because older shadow rows outside it were made by an earlier version of the arm code. It now applies `--since` first and checks that the rows left share one arm code. Before, every reading since 2026-12-03 stopped with `rows come from different arm code`. New option `--origin-since` (local time, inclusive) also leaves out forecast runs issued before a given time. Use it after a ship: runs from before the ship look 48 h ahead and would otherwise be scored as if they came from the new code. Backtest tooling, nothing to deploy.
 
 - `apps/energy_forecast/model.py`, `apps/energy_forecast/clustering.py`, `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/capture.py` — **a part of the saved model that cannot be loaded is no longer ignored.** Packages that are not pinned can change on any restart, and a new scikit-learn version may not read the old model files. Until now the daily-pattern part could go missing this way without a log line, and the forecast ran without it until the next retrain. For the main model the same error would have stopped the app from starting.
