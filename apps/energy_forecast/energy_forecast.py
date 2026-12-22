@@ -515,10 +515,14 @@ class EnergyForecast(hass.Hass):
         self._heating_temp_on_cfg: float | None = float(_temp_on) if _temp_on is not None else None
         self._heating_temp_off_cfg: float | None = float(_temp_off) if _temp_off is not None else None
         self._heating_thresholds_path = Path(__file__).parent / "models" / "heating_thresholds.json"
+        _saved = heating_season.load_thresholds(self._heating_thresholds_path)
+        if _saved is not None and _saved.source == "config":
+            # Saved while an override was set; the override counts only while it is in apps.yaml.
+            _saved = heating_season.default_thresholds(_saved.label_source)
         self._heating_thresholds = heating_season.resolve_thresholds(
             self._heating_temp_on_cfg,
             self._heating_temp_off_cfg,
-            heating_season.load_thresholds(self._heating_thresholds_path) or heating_season.default_thresholds(),
+            _saved or heating_season.default_thresholds(),
         )
         self._heating_setpoint_on: float = float(self.args.get("heating_setpoint_on", 20.0))
         self._heating_setpoint_off: float = float(self.args.get("heating_setpoint_off", 12.0))
