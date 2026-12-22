@@ -33,6 +33,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `apps/energy_forecast/energy_forecast.py` — `today` and the EV sensors now detect charging by threshold when the wallbox meter has stopped reporting.
+
+- `apps/energy_forecast/energy_forecast.py` — `ev_today` and `ev_yesterday` now show the full energy measured by the wallbox. Before, each hour was capped at `ev_charger_kw`.
+
+- `apps/energy_forecast/energy_forecast.py` — the daily update check announces only releases newer than the installed version, and tries again the next day if the notification could not be sent.
+
+- `apps/energy_forecast/energy_forecast.py` — in MQTT mode, the hourly records are now published before the sensor state, so automations triggered by the state read the new records.
+
 - `backtest/em_score.py` — the EM-rule shadow scorer no longer refuses a window only because older shadow rows outside it were made by an earlier version of the arm code. It now applies `--since` first and checks that the rows left share one arm code. Before, every reading since 2026-12-03 stopped with `rows come from different arm code`. New option `--origin-since` (local time, inclusive) also leaves out forecast runs issued before a given time. Use it after a ship: runs from before the ship look 48 h ahead and would otherwise be scored as if they came from the new code. Backtest tooling, nothing to deploy.
 
 - `apps/energy_forecast/model.py`, `apps/energy_forecast/clustering.py`, `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/capture.py` — **a part of the saved model that cannot be loaded is no longer ignored.** Packages that are not pinned can change on any restart, and a new scikit-learn version may not read the old model files. Until now the daily-pattern part could go missing this way without a log line, and the forecast ran without it until the next retrain. For the main model the same error would have stopped the app from starting.
