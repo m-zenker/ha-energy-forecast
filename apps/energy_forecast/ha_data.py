@@ -1348,6 +1348,15 @@ def fetch_recent_climate(
     return combined
 
 
+def _full_hour(ts: pd.Timestamp) -> pd.Timestamp:
+    """Start of the hour of a tz-aware local time. Unlike floor("1h"), works in the repeated clock-change hour."""
+    import pandas as pd
+
+    return ts - pd.Timedelta(
+        minutes=ts.minute, seconds=ts.second, microseconds=ts.microsecond, nanoseconds=ts.nanosecond
+    )
+
+
 def fetch_boolean_entity_history(
     app: hass.Hass,
     entity_id: str | None,
@@ -1403,8 +1412,8 @@ def fetch_boolean_entity_history(
     ev_ser = events_df.set_index("timestamp")["state"]
 
     # Hourly grid: span from first to last event
-    start = ev_ser.index[0].floor("1h")
-    end = ev_ser.index[-1].floor("1h")
+    start = _full_hour(ev_ser.index[0])
+    end = _full_hour(ev_ser.index[-1])
     hourly = pd.date_range(start, end, freq="1h", tz=timezone)
 
     # Forward-fill state changes onto the grid; hours before first event default to "off"
@@ -1487,8 +1496,8 @@ def fetch_presence_history(
         ev_ser = events_df.set_index("timestamp")["state"]
 
         # Hourly grid
-        start = ev_ser.index[0].floor("1h")
-        end = ev_ser.index[-1].floor("1h")
+        start = _full_hour(ev_ser.index[0])
+        end = _full_hour(ev_ser.index[-1])
         hourly = pd.date_range(start, end, freq="1h", tz=timezone)
 
         # Forward-fill state changes; hours before first event default to "not_home"
