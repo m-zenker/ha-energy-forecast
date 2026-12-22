@@ -2085,11 +2085,15 @@ class EnergyForecast(hass.Hass):
             drop_features=self._drop_features,
         )
         capture_id = _capture_retrain_inputs(self, train_kwargs)
+        trained_before = self._ml_model.last_trained
         self._ml_model.train(**train_kwargs)
         if capture_id is not None:
             _finish_retrain_capture(self, capture_id)
-        _LOGGER.info("Retrained. MAE: %s", self._ml_model.last_mae)
-        self._last_adaptive_retrain = self._last_trained_local()
+        if self._ml_model.last_trained != trained_before:
+            _LOGGER.info("Retrained. MAE: %s", self._ml_model.last_mae)
+            self._last_adaptive_retrain = self._last_trained_local()
+        else:  # train() skipped (too few clean rows): keep the cooldown the caller set
+            _LOGGER.info("Training skipped, the previous model stays in use.")
 
         try:
             ha_data.fetch_energy_history_15m(
