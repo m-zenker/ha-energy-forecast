@@ -716,6 +716,8 @@ class EnergyForecastModel:
                 regime_rows = clustering.regime_kwh_from_proba(regime_proba, ts_idx, self._clusterer.centroids)
 
                 regime_kwh_series = pd.Series(regime_rows, index=ts_idx)
+            else:
+                self._regime_model = None  # the previous one belongs to the previous clusters
 
         # ── Store recent weather tail for prediction-time lag gating ────────
         self._weather_tail = weather_df.sort_values("timestamp").tail(400).reset_index(drop=True).copy()
