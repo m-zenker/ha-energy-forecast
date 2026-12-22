@@ -251,6 +251,8 @@ def fetch_forecast(
                 }
             )
 
+        if not records:
+            raise ValueError("response has no hourly rows")
         srg_df = pd.DataFrame(records)
 
         # 3. Supplement with Open-Meteo: cloud/radiation + 3-day historical tail
