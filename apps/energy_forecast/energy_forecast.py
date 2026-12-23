@@ -66,6 +66,9 @@ _LOGGER = logging.getLogger("energy_forecast")
 RETRAIN_INTERVAL_S = 168 * 3600  # weekly
 STARTUP_RETRAIN_MIN_GAP_HOURS = 6  # skip the unconditional startup retrain if one already
 # happened this recently (e.g. a crash-loop restart)
+FORCED_RETRAIN_MAX_ATTEMPTS = 3  # per start, when a model part is missing or library versions changed;
+FORCED_RETRAIN_RETRY_S = 3600  # bounded, because every retrain also moves τ
+MODEL_HEALTH_NOTIFICATION_ID = "hef_model_health"
 MIN_HISTORY_HOURS = 48
 BLOCK_SLOTS = [f"{h:02d}_{h + 3:02d}" for h in range(0, 24, 3)]
 ATTRIBUTION = "HA Energy Forecast — LightGBM + MeteoSwiss/Open-Meteo"
@@ -574,6 +577,7 @@ class EnergyForecast(hass.Hass):
         self._band_history: dict[Any, tuple[float, float]] = {}
         self._actuals_history: dict[Any, float] = {}  # key: pd.Timestamp (floored 1h), rolling 30d actuals
         self._actuals_on_target_basis: bool = True  # False until legacy gross actuals are migrated (#117)
+        self._last_band_log_key: tuple | None = None  # dedupe: (status, n_days) last logged at INFO
         self._actuals_migration_warned: frozenset = frozenset()  # dedupe: missing-prefix set already warned about
         self._last_adaptive_retrain: datetime = datetime.min
 
@@ -630,6 +634,8 @@ class EnergyForecast(hass.Hass):
         )
         self._seed_adaptive_cooldown()
         self._lock = threading.Lock()
+        self._reported_health: tuple[str, ...] | None = None  # problems HA was last told about; None = never
+        self._forced_retrain_attempts = 0
 
         self.listen_event(self._retrain_cb, "RELOAD_ENERGY_MODEL")
         self.listen_event(self._rollback_model_cb, "energy_forecast_rollback_model")
@@ -875,7 +881,7 @@ class EnergyForecast(hass.Hass):
         self,
         unique_id: str,
         friendly_name: str,
-        unit: str,
+        unit: str | None,
         icon: str,
         device_class: str | None,
         state_class: str | None,
@@ -896,6 +902,8 @@ class EnergyForecast(hass.Hass):
                 "sw_version": __version__,
             },
         }
+        if unit is None:  # timestamp sensors carry no unit ("" is kept: Setup Status relies on it)
+            del payload["unit_of_measurement"]
         if device_class is not None:
             payload["device_class"] = device_class
         if state_class is not None:
@@ -966,7 +974,7 @@ class EnergyForecast(hass.Hass):
         self,
         unique_id: str,
         friendly_name: str,
-        unit: str,
+        unit: str | None,
         icon: str,
         device_class: str | None,
         state_class: str | None,
@@ -1103,6 +1111,17 @@ class EnergyForecast(hass.Hass):
                 "measurement",
                 json_attributes_topic=attrs_topic,
             )
+        # Hourly forecast: timestamp state, records in attributes. Name must stay "Hourly" so HA derives
+        # sensor.ha_energy_forecast_hourly, which ha-energy-manager reads via its block_pct_prefix.
+        self._mqtt_publish_discovery(
+            "energy_forecast_hourly",
+            "Hourly",
+            None,
+            "mdi:chart-timeline-variant",
+            "timestamp",
+            None,
+            json_attributes_topic=f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/energy_forecast_hourly/attributes",
+        )
         # 3h blocks — today and tomorrow, 8 slots each (P50 only; P10/P90 registered lazily on first interval publish)
         for day in ("today", "tomorrow"):
             for h in range(0, 24, 3):
@@ -1211,6 +1230,7 @@ class EnergyForecast(hass.Hass):
             _LOGGER.error("Retraining failed: %s\n%s", exc, traceback.format_exc())
         finally:
             self._lock.release()
+        self._report_model_health()
 
     def _rollback_model_cb(self, event_name=None, data=None, kwargs=None) -> None:
         """Restore the previous model snapshot and refresh sensors."""
@@ -1225,6 +1245,34 @@ class EnergyForecast(hass.Hass):
             _LOGGER.error("Model rollback failed: %s", exc)
         finally:
             self._lock.release()
+        self._report_model_health()
+
+    def _report_model_health(self) -> None:
+        """Keep one HA notification in step with what the forecast is missing. Never raises."""
+        try:
+            problems = tuple(self._ml_model.health_problems())
+            if problems == self._reported_health:
+                return
+            if problems:
+                lead = "There is no forecast" if self._ml_model.model is None else "The forecast is running without"
+                result = self.call_service(
+                    "persistent_notification/create",
+                    title="HA Energy Forecast: model incomplete",
+                    message=f"{lead}: {'; '.join(problems)}. The event RELOAD_ENERGY_MODEL starts a retrain.",
+                    notification_id=MODEL_HEALTH_NOTIFICATION_ID,
+                )
+            else:
+                result = self.call_service(
+                    "persistent_notification/dismiss", notification_id=MODEL_HEALTH_NOTIFICATION_ID
+                )
+            # AppDaemon logs most errors instead of raising them, and returns None while HA is disconnected.
+            # Not sent: keep the old state, so the next report sends again (harmless, the id is fixed).
+            if result is None or (isinstance(result, dict) and result.get("success") is False):
+                _LOGGER.debug("Model health notification not sent: %s", result)
+                return
+            self._reported_health = problems
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Model health report failed: %s", exc)
 
     def _last_trained_local(self) -> datetime:
         """self._ml_model.last_trained as naive wall-clock time in the app's time zone.
@@ -1266,8 +1314,16 @@ class EnergyForecast(hass.Hass):
         after a genuine code deploy will run on the previous model until the next
         scheduled/adaptive retrain — an acceptable trade-off given the model changes slowly
         week to week, and RELOAD_ENERGY_MODEL remains available for an explicit forced reload.
+
+        The gap does not apply when a model part could not be loaded or the library versions changed.
         """
         import pandas as pd
+
+        reasons = self._ml_model.retrain_reasons()
+        if reasons:
+            _LOGGER.warning("Startup retrain forced: %s", "; ".join(reasons))
+            self._forced_startup_retrain()
+            return
 
         last_local = self._last_trained_local()
         if last_local != datetime.min:
@@ -1281,6 +1337,26 @@ class EnergyForecast(hass.Hass):
                 )
                 return
         self._retrain_cb(event_name, data, kwargs)
+
+    def _forced_startup_retrain(self, kwargs=None) -> None:
+        """Retrain until nothing calls for it any more, at most FORCED_RETRAIN_MAX_ATTEMPTS times per start.
+
+        An attempt can fail, be skipped for missing history (HA not ready after a host reboot) or find the lock busy.
+        """
+        if not self._ml_model.retrain_reasons():
+            return
+        self._forced_retrain_attempts += 1
+        self._retrain_cb()
+        left = "; ".join(self._ml_model.retrain_reasons())
+        if not left:
+            return
+        if self._forced_retrain_attempts < FORCED_RETRAIN_MAX_ATTEMPTS:
+            _LOGGER.warning(
+                "Forced retrain did not help yet (%s) — trying again in %d s.", left, FORCED_RETRAIN_RETRY_S
+            )
+            self.run_in(self._forced_startup_retrain, FORCED_RETRAIN_RETRY_S)
+        else:
+            _LOGGER.error("Forced retrain gave up after %d attempts: %s", self._forced_retrain_attempts, left)
 
     def _get_scenario_cb(self, namespace: str, domain: str, service: str, kwargs: dict) -> None:
         """AppDaemon service callback: energy_forecast/get_scenario.
@@ -1486,6 +1562,7 @@ class EnergyForecast(hass.Hass):
 
     def _update_cb(self, event_name=None, data=None, kwargs=None) -> None:
         if self._ml_model.model is None:
+            self._report_model_health()
             return
         # No lock: prediction reads self._ml_model.model via atomic Python attribute
         # access (GIL). _retrain_cb replaces it atomically at the end of train().
@@ -1494,6 +1571,7 @@ class EnergyForecast(hass.Hass):
             self._update_sensors()
         except Exception as exc:  # noqa: BLE001
             _LOGGER.error("Sensor update failed: %s", exc, exc_info=True)
+        self._report_model_health()
 
     # ── Physics sensor history fetch (physics-ml-hybrid) ─────────────────────
 
@@ -2484,13 +2562,7 @@ class EnergyForecast(hass.Hass):
             band_status=band_status,
         )
         _bands = aggregated["bands"]
-        _LOGGER.info(
-            "Interval calibration: status=%s n_days=%s q_up_pool=%s q_dn_pool=%s",
-            _bands["status"],
-            _bands["n_days"],
-            _bands["q_up_pool"],
-            _bands["q_dn_pool"],
-        )
+        self._last_band_log_key = _log_band_status(_bands, self._last_band_log_key)
         if any(q is not None and q > INTERVAL_CAL_Q_WARN for q in (_bands["q_up_pool"], _bands["q_dn_pool"])):
             _LOGGER.warning(
                 "Interval calibration factor above %s: q_up_pool=%s q_dn_pool=%s",
@@ -2533,6 +2605,12 @@ class EnergyForecast(hass.Hass):
             aggregated.update(_accuracy_windows(self._pred_history, self._actuals_history, now_ts))
         except Exception as exc:  # never let the new metrics stop the forecast publish
             _LOGGER.warning("Accuracy metrics failed: %s", exc)
+        try:
+            aggregated["forecast_history"] = _forecast_history(
+                self._pred_history, self._actuals_history, now_ts, self._timezone, self._actuals_on_target_basis
+            )
+        except Exception as exc:  # history must never stop the forecast publish
+            _LOGGER.warning("Forecast history failed: %s", exc)
         aggregated["is_anomaly"] = is_anomaly
         aggregated["anomaly_residual"] = anomaly_residual
         aggregated["anomaly_std"] = anomaly_std
@@ -2782,6 +2860,7 @@ class EnergyForecast(hass.Hass):
             "sensor.energy_forecast_next_3h",
             "sensor.energy_forecast_today",
             "sensor.energy_forecast_tomorrow",
+            "sensor.energy_forecast_hourly",
             "sensor.energy_forecast_ev_today",
             "sensor.energy_forecast_ev_yesterday",
             "sensor.energy_forecast_model_mae",
@@ -2864,6 +2943,12 @@ class EnergyForecast(hass.Hass):
                 },
                 replace=True,
             )
+        self.set_state(
+            "sensor.energy_forecast_hourly",
+            state="unavailable",
+            attributes=_HOURLY_SENSOR_ATTRS,
+            replace=True,
+        )
         for day in ("today", "yesterday"):
             self.set_state(
                 f"sensor.energy_forecast_ev_{day}",
@@ -2957,6 +3042,31 @@ class EnergyForecast(hass.Hass):
                 self._mqtt_publish_sensor_attributes(
                     "energy_forecast_today",
                     attrs,
+                )
+
+        # ── Hourly forecast (timestamp state, records in attributes; no unit) ─
+        hourly_records = data.get("hourly_records")
+        generated_at = data.get("forecast_generated_at")
+        if hourly_records is not None and generated_at:
+            hourly_attrs = {
+                "attribution": ATTRIBUTION,
+                "model_engine": base_attrs["model_engine"],
+                "last_trained": base_attrs["last_trained"],
+                "forecast": hourly_records,
+            }
+            forecast_history = data.get("forecast_history")
+            if forecast_history is not None:
+                hourly_attrs["history"] = forecast_history["records"]
+                hourly_attrs["history_basis"] = forecast_history["basis"]
+            if self._mqtt_discovery:
+                self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
+                self._mqtt_publish_sensor_attributes("energy_forecast_hourly", hourly_attrs)
+            else:
+                self.set_state(
+                    "sensor.energy_forecast_hourly",
+                    state=generated_at,
+                    attributes={**_HOURLY_SENSOR_ATTRS, **hourly_attrs},
+                    replace=True,
                 )
 
         # ── Prediction intervals (only published when quantile models trained) ─
@@ -3266,7 +3376,12 @@ class EnergyForecast(hass.Hass):
         import numpy as np
         import pandas as pd
 
-        now_dt = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
+        now_aware = pd.Timestamp.now(tz=self._timezone)
+        if now_aware.tzinfo is None:  # tests patch Timestamp.now with naive values
+            now_aware = now_aware.tz_localize(self._timezone)
+        else:
+            now_aware = now_aware.tz_convert(self._timezone)
+        now_dt = now_aware.tz_localize(None)
         now_np = np.datetime64(now_dt.floor("h"))
         today_np = np.datetime64(now_dt.normalize())
         tomorrow_np = today_np + np.timedelta64(1, "D")
@@ -3317,6 +3432,9 @@ class EnergyForecast(hass.Hass):
             "live_temp": live_temp,
             "ev_today": 0.0,
             "ev_yesterday": 0.0,
+            "hourly_records": _hourly_records(p_times, p_vals, self._timezone),
+            # replace(), not floor("s"): floor re-localizes and raises in the DST fall-back hour
+            "forecast_generated_at": now_aware.replace(microsecond=0).isoformat(),
         }
 
         # ── Prediction intervals ─────────────────────────────────────────────
@@ -3897,6 +4015,65 @@ def _actual_sum_fn(full_actuals: Any) -> Any:
     return lambda s, e: float(np.sum(fa_vals[(fa_times >= s) & (fa_times < e)]))
 
 
+_HOURLY_SENSOR_ATTRS: dict[str, str] = {
+    "friendly_name": "Energy Forecast Hourly",
+    "unique_id": "energy_forecast_hourly",
+    "icon": "mdi:chart-timeline-variant",
+    "device_class": "timestamp",
+}
+
+
+def _hourly_records(p_times: Any, p_vals: Any, timezone: str) -> list[dict[str, Any]]:
+    """Turn naive local prediction hours into ``{"start", "kwh"}`` records with UTC offsets.
+
+    The spring-forward hour does not exist and is dropped; the single naive fall-back
+    02:00 maps to its first (DST) occurrence. Consumers must join by ``start``.
+    """
+    import numpy as np
+    import pandas as pd
+
+    starts = pd.DatetimeIndex(p_times).tz_localize(timezone, nonexistent="NaT", ambiguous=True)
+    records: list[dict[str, Any]] = []
+    for start, value in zip(starts, np.asarray(p_vals, dtype=float), strict=True):
+        if pd.isna(start):
+            continue
+        kwh = round(float(value), 3) if math.isfinite(value) else 0.0
+        records.append({"start": start.isoformat(), "kwh": kwh})
+    return records
+
+
+def _forecast_history(
+    pred_history: dict, actuals_history: dict, now_ts: Any, timezone: str, on_target_basis: bool
+) -> dict[str, Any]:
+    """Last 48 complete hours of stored day-ahead forecast vs actual, as ``{"records", "basis"}``.
+
+    ``forecast_day_ahead`` is the first stored forecast for the hour (keep-first, at most 25 h ahead, as scored by
+    mae_7d); ``actual`` is the baseline (training-target basis) consumption, null for EV-excluded hours. While the
+    actuals are still on the legacy gross basis every ``actual`` is null and ``basis`` is ``"raw"``. Hours are
+    paired like ``accuracy.paired_errors`` and never padded or zero-filled. ``start`` follows the ``_hourly_records``
+    DST rule: the spring-forward hour is dropped and the single naive autumn 02:00 maps to its first (DST) occurrence.
+    """
+    import pandas as pd
+
+    end = now_ts.floor("1h")
+    pred = accuracy._hourly_series(pred_history)
+    actual = accuracy._hourly_series(actuals_history) if on_target_basis else pd.Series(dtype=float)
+    hours = pred.index.union(actual.index).sort_values()
+    hours = hours[(hours >= end - pd.Timedelta(hours=48)) & (hours < end)]
+    starts = pd.DatetimeIndex(hours).tz_localize(timezone, nonexistent="NaT", ambiguous=True)
+
+    def _val(series: Any, hour: Any) -> float | None:
+        v = series.get(hour)
+        return None if v is None or not math.isfinite(v) else round(float(v), 3)
+
+    records = [
+        {"start": start.isoformat(), "forecast_day_ahead": _val(pred, hour), "actual": _val(actual, hour)}
+        for hour, start in zip(hours, starts, strict=True)
+        if not pd.isna(start)
+    ]
+    return {"records": records, "basis": "target" if on_target_basis else "raw"}
+
+
 def _blend_today_totals(
     p_times: Any,  # np.ndarray of datetime64[ns] — prediction timestamps
     p_vals: Any,  # np.ndarray of float — predicted kWh per hour
@@ -3954,6 +4131,21 @@ def _fit_band_calibration(
     except Exception as exc:  # calibration must never break a forecast update
         _LOGGER.warning("Interval calibration fit failed: %s", exc)
         return None, "error"
+
+
+def _log_band_status(bands: dict, last_key: tuple | None) -> tuple:
+    """Log the calibration status at INFO only when (status, n_days) changed, else DEBUG; returns the new key."""
+    key = (bands["status"], bands["n_days"])
+    level = logging.INFO if key != last_key else logging.DEBUG
+    _LOGGER.log(
+        level,
+        "Interval calibration: status=%s n_days=%s q_up_pool=%s q_dn_pool=%s",
+        bands["status"],
+        bands["n_days"],
+        bands["q_up_pool"],
+        bands["q_dn_pool"],
+    )
+    return key
 
 
 _BAND_KEYS = (

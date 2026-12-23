@@ -182,6 +182,11 @@ INTERVAL_CAL_Q_WARN = 5.0
 # rejects NaN). Off until the out-of-sample confirmation C-2026-12-02-HEF-3 passes; flipping it changes forecasts.
 KEEP_NAN_LAG_ROWS = False
 
+# Fill consumption inputs that are unknown at the forecast origin only from values known there (#123 item 3):
+# rolling_std_24h is held at its origin value, and lag_1h/2h/6h/12h follow the model's own point forecast hour by hour.
+# Serve-time only, no retrain. It changes every forecast; False is the rollback (same-hour means, std decaying to 0).
+ORIGIN_KNOWN_FILLS = True
+
 # Weather-provider outage (SRG and Open-Meteo both fail): reuse the last good forecast frame for at most this
 # many hours, as long as it still covers tomorrow; otherwise weather is imputed from training medians.
 WEATHER_CACHE_MAX_H = 24

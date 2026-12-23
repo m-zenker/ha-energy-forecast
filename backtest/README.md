@@ -1,8 +1,8 @@
 # Backtest kit
 
 Replays the real `EnergyForecastModel.train()` / `predict()` under declarative **arms** and compares each arm with a
-`base` arm. Use it to test a feature, transform or train-kwarg change before shipping it. It never touches HA, and
-`scripts/deploy.py` doesn't upload it.
+`base` arm. Use it to test a feature, transform or train-kwarg change before shipping it. It only reads from HA,
+except that the shadow runner reports its failures there. `scripts/deploy.py` doesn't upload it.
 
 Data comes from `data/`, pulled from HA with `scripts/pull_ha_data.py`. The archive weather cache is
 `data/regime_backtest_weather.pkl`.
@@ -150,6 +150,19 @@ PYTHONPATH=apps:. python -m backtest.interval_shadow data/captures --pred-histor
 Read-only, no HA contact, no credentials; needs the live env (it unpickles captures). Daily `tomorrow_*` coverage is
 printed as a report only and does not enter the verdict.
 
+## Hourly shape gate (em load shaping)
+
+Pre-registered gate for em splitting 3 h load blocks by hef's hourly forecast shape instead of thirds (spec
+`2026-12-08-hourly-forecast-sensor-design.md` §5.4). Per block, the capture nearest 24 h before it supplies the
+shape. The block's actual total is split by that shape and by thirds, and the pooled hourly MAE is compared.
+
+```bash
+PYTHONPATH=apps:. python -m backtest.hourly_shape data/captures --pred-history data/pred_history_archive_target.json
+```
+
+INCONCLUSIVE under 14 days. PASS if the shape's MAE is at least 3 % below even. The 50/50 blend and a 6 h lead are
+info only. Result 2026-12-09: FAIL (−2.1 % over 31 days), so em keeps the even split.
+
 ## Cold-bias candidates
 
 Three arms for the cold-day over-forecast of November 2026 (history from before the facade was insulated):
@@ -176,6 +189,28 @@ for arm in ("shapecl", "clrecent", "rescale", "jit"):
 sub-meter lags of the same rows keep their unscaled values. PASS makes an arm a candidate for its own plan, not a change: three arms share
 one window, so a winner needs a second, later window. Days <= 0 degC are not covered.
 
+## Origin-known fills (#123 item 3)
+
+`ORIGIN_KNOWN_FILLS` (on by default) fills consumption inputs that are unknown at the forecast origin only from values
+known there: `rolling_std_24h` is held, and `lag_1h/2h/6h/12h` follow the model's own point forecast. Every arm served
+with the app code has it on, so numbers from before the change are not comparable with later ones.
+
+```bash
+X="-m backtest.experiments.origin_known_fills"   # env as above
+... $X replay data/captures --predict-id <id> --expect on   # does live run with the fills? exit 1 = no
+... $X run data/captures --fills off --start <S-6> --end <S+14> --out <new folder>   # arms base s1
+... $X run data/captures --fills on  --start <S-6> --end <S+14> --out <same folder>
+... $X score data/captures --out <folder> --since <S+1>
+```
+
+Pass the same `--capture-id` to both `run` calls and to `score`: the default is the newest retrain capture, which can
+change between them.
+
+`score` prints the EM verdict of the fills against the old behaviour and then the holdout outcome frozen in
+`docs/superpowers/plans/2026-12-10-123-origin-known-fills.md` (S = ship date): `ROLLBACK?` when a night-window or 3 h
+check or a guardrail fails or the score is not lower, `EXTEND` below 14 days, else `KEEP`. A miss in the day window
+alone is only reported, because it sits at the edge of its margin.
+
 ## Shadow runner
 
 `python -m backtest.shadow run` trains the frozen arms on every live retrain capture and serves them on the live
@@ -197,6 +232,37 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   listing parity failures. Arm code is hashed (`walkforward.py`, `regime_arms.py`, `shadow.py`, `capture_replay.py`,
   `env.py`): any edit there makes the window mixed, so delete `rows/` and let it replay.
 - `backtest/shadow_nightly.sh` pulls new captures and runs this. It takes a lock and keeps 30 logs.
+- `backtest/shadow_guard.py` runs around it. Before the run it compares this env with the versions of the newest predict
+  capture and skips the run if scikit-learn or LightGBM differ (exit 3, see "Library versions"). After the run it
+  reports the exit code to HA if `EM_HA_TOKEN` is set:
+
+  | Exit code | Notification |
+  |---|---|
+  | 0 | dismisses `hef_shadow` |
+  | 1 (capture or pull failed), 3 (versions), 137 (out of memory), other | creates `hef_shadow` |
+  | 2 (base did not reproduce live) | creates `hef_shadow_parity`, which only you dismiss |
+
+## Library versions
+
+The live add-on, the replay env (`ha-energy-forecast-live`), the test env and CI use the same scikit-learn and LightGBM
+versions, currently scikit-learn 1.10.0 and LightGBM 4.7.0. A model pickled by one scikit-learn version may not load, or
+may predict differently, under another. A replay then no longer shows what live served, so `capture_frame.load_model`
+raises `IncompleteModelError` and the shadow run is skipped.
+
+To upgrade, in one session:
+1. Let the shadow run catch up.
+2. Change the pins in the add-on's `python_packages` and restart it.
+3. Confirm the startup retrain in the log (`Startup retrain forced`).
+4. Clone the replay env for the older captures, then update the replay env, the test env and the CI pins.
+   `mamba create --clone` leaves out pip packages: install those from the old env's `pip list --format=freeze`.
+5. Check that the next shadow run exits 0.
+
+After an upgrade that was not planned like this, the origins between the last shadow run and the restart (normally one
+or two) fail parity once and stay out of the scoring.
+
+- Captures up to 2026-12-09 18:01Z were served with scikit-learn 1.9.1 and need `ha-energy-forecast-live-sk191`. They
+  also predate the origin-known fills: reproducing them needs `ORIGIN_KNOWN_FILLS = False`.
+- Never add an arm to rows logged under other versions: `shadow.run` reuses the old parity value for them.
 
 ## EM decision rule
 
@@ -205,8 +271,13 @@ The rule that decides between shadow arms (owner-approved 2026-12-01). It replac
 
 ```bash
 PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m backtest.em_score \
-    data/captures --out data/backtest/shadow [--out data/backtest/shadow_combo] [--since 2026-11-26]
+    data/captures --out data/backtest/shadow [--out data/backtest/shadow_combo] [--since 2026-11-26] \
+    [--origin-since "2026-12-10 20:06"]
 ```
+
+`--since` is the first target day. `--origin-since` (local time, inclusive) also drops runs issued before it. Use it
+after a ship: the 48 h horizon lets runs from before the ship forecast days after it. All rows left after both filters
+must carry one arm code. Rows outside the window do not count.
 
 Why: ha-energy-manager reads hef only as 3 h blocks. Price timing splits a block evenly into hours, and `next_1h`
 is only logged. Its decisions add errors up over two windows:
@@ -304,3 +375,22 @@ naming the days it could not classify. Run it from the repo root or a worktree r
 
 After a ship/reject decision made on these folds, score the next ≥ 14 new days once, as a holdout, before treating
 the result as settled.
+
+## Zero-shot Chronos baseline
+
+How far is the tuned LightGBM ahead of a generic pretrained forecaster (Chronos-2 with weather and calendar
+covariates, Chronos-Bolt on load history only)? Reuses the origins and `base` rows of two finished walk-forward
+windows (2026-01-07..04-01 with noise arm `s1`, 2026-11-08..12-15 with `jit`). torch lives in its own env
+(`/home/jovyan/my_envs/hef-chronos`: CPU torch + `chronos-forecasting`), so the steps hop envs:
+
+```bash
+LIVE=/home/jovyan/my_envs/ha-energy-forecast-live/bin/python; X="-m backtest.experiments.chronos_baseline"
+PYTHONPATH=apps:. $LIVE $X export data/captures --out data/backtest/chronos \
+    --rows data/backtest/rescore_on_fills_0108_0331/base/wf_base_0108_0331.pkl \
+           data/backtest/wf_two_tier_holdoutA/wf_base_1109_1213.pkl
+PYTHONPATH=. /home/jovyan/my_envs/hef-chronos/bin/python $X run data/backtest/chronos
+PYTHONPATH=apps:. $LIVE $X score data/backtest/chronos data/captures
+```
+
+`score` prints the `wf_score` summary, `paired` mae3 / daily_abs against `base` and the em_score report, plus an
+`ens` arm (hourly mean of `base` and `chronos2`). The pre-registered reading is in the module docstring.

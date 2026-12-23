@@ -8,7 +8,9 @@ Covers:
 
 from __future__ import annotations
 
+import logging
 import math
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,9 @@ from energy_forecast.energy_forecast import (
     _ev_mae_excluded_hours,
     _ev_sensor_kwh_by_hour,
     _fit_band_calibration,
+    _forecast_history,
+    _hourly_records,
+    _log_band_status,
     _subtract_sub_sensors,
     _tomorrow_local_date,
 )
@@ -399,6 +404,24 @@ class TestCalibratedBands:
     def test_fit_too_little_history_warms_up(self):
         assert _fit_band_calibration({}, {}, {}, self.TODAY, on_target_basis=True) == (None, None)
 
+    @staticmethod
+    def _info_lines(caplog):
+        return [r for r in caplog.records if r.levelno == logging.INFO and "Interval calibration:" in r.getMessage()]
+
+    def test_band_status_logged_once_until_status_or_days_change(self, caplog):
+        b = {"status": "warming_up", "n_days": None, "q_up_pool": None, "q_dn_pool": None}
+        with caplog.at_level(logging.DEBUG, logger="energy_forecast"):
+            key = _log_band_status(b, None)
+            key = _log_band_status(b, key)  # unchanged -> DEBUG only
+            assert len(self._info_lines(caplog)) == 1
+            cal = {"status": "calibrated", "n_days": 7, "q_up_pool": 1.1, "q_dn_pool": 0.9}
+            key = _log_band_status(cal, key)  # status change -> INFO
+            key = _log_band_status({**cal, "q_up_pool": 1.2}, key)  # q drift alone -> DEBUG
+            assert len(self._info_lines(caplog)) == 2
+            _log_band_status({**cal, "n_days": 8}, key)  # new day of history -> INFO
+            assert len(self._info_lines(caplog)) == 3
+        assert sum("Interval calibration:" in r.getMessage() for r in caplog.records) == 5
+
     def test_band_order_holds_everywhere(self):
         """Every calibrated band contains the published point, even where the shipped lo exceeds it."""
         today = pd.Timestamp.now().normalize()
@@ -440,6 +463,49 @@ def _pred_df(start: pd.Timestamp, n: int = 48, kwh: float = 1.0) -> pd.DataFrame
     return pd.DataFrame({"timestamp": ts, "predicted_kwh": np.full(n, kwh)})
 
 
+def _arrays(start: str, n: int, vals=None):
+    ts = pd.date_range(start, periods=n, freq="1h").values.astype("datetime64[ns]")
+    v = np.arange(n, dtype=float) / 10 if vals is None else np.asarray(vals, dtype=float)
+    return ts, v
+
+
+class TestHourlyRecords:
+    """_hourly_records turns naive local prediction hours into offset-bearing records."""
+
+    def test_normal_day_48_records_with_offsets(self):
+        ts, v = _arrays("2026-12-08 14:00", 48)
+        recs = _hourly_records(ts, v, "Europe/Zurich")
+        assert len(recs) == 48
+        assert recs[0] == {"start": "2026-12-08T14:00:00+01:00", "kwh": 0.0}
+        assert recs[1] == {"start": "2026-12-08T15:00:00+01:00", "kwh": 0.1}
+        assert set(recs[0]) == {"start", "kwh"}
+
+    def test_rounding_and_nan_inf(self):
+        ts, _ = _arrays("2026-12-08 14:00", 3)
+        recs = _hourly_records(ts, np.array([0.12345, np.nan, np.inf]), "Europe/Zurich")
+        assert [r["kwh"] for r in recs] == [0.123, 0.0, 0.0]
+
+    def test_spring_forward_drops_nonexistent_hour(self):
+        ts, v = _arrays("2026-03-29 00:00", 48)
+        recs = _hourly_records(ts, v, "Europe/Zurich")
+        starts = [r["start"] for r in recs]
+        assert len(recs) == 47
+        assert not any(s.startswith("2026-03-29T02:00") for s in starts)
+        assert "2026-03-29T01:00:00+01:00" in starts and "2026-03-29T03:00:00+02:00" in starts
+
+    def test_fall_back_single_first_occurrence(self):
+        ts, v = _arrays("2026-10-25 00:00", 48)
+        recs = _hourly_records(ts, v, "Europe/Zurich")
+        twos = [r["start"] for r in recs if r["start"].startswith("2026-10-25T02:00")]
+        assert len(recs) == 48
+        assert twos == ["2026-10-25T02:00:00+02:00"]
+
+    def test_every_start_has_offset(self):
+        for start in ("2026-03-29 00:00", "2026-10-25 00:00", "2026-12-08 14:00"):
+            ts, v = _arrays(start, 48)
+            assert all(re.search(r"[+-]\d{2}:\d{2}$", r["start"]) for r in _hourly_records(ts, v, "Europe/Zurich"))
+
+
 class TestAggregate:
     """_aggregate wires predictions + actuals into the sensor value dict."""
 
@@ -457,6 +523,32 @@ class TestAggregate:
                 band_cal=band_cal,
                 band_status=band_status,
             )
+
+    def test_hourly_records_sum_to_tomorrow_blocks(self):
+        now = pd.Timestamp("2026-12-08 14:00")
+        preds = pd.DataFrame(
+            {"timestamp": pd.date_range(now, periods=48, freq="1h"), "predicted_kwh": np.arange(48) / 10}
+        )
+        result = self._run(now.normalize(), now, preds)
+        for slot, block_kwh in result["blocks_tomorrow"].items():
+            h0, h1 = int(slot[:2]), int(slot[3:])
+            in_slot = [
+                r["kwh"]
+                for r in result["hourly_records"]
+                if r["start"].startswith("2026-12-09T") and h0 <= int(r["start"][11:13]) < h1
+            ]
+            assert len(in_slot) == 3, slot
+            assert abs(sum(in_slot) - block_kwh) < 3e-3, slot
+
+    def test_forecast_generated_at_has_offset_with_naive_now(self):
+        now = pd.Timestamp("2026-12-08 14:23:45")
+        result = self._run(now.normalize(), now, _pred_df(now.floor("1h")))
+        assert result["forecast_generated_at"] == "2026-12-08T14:23:45+01:00"
+
+    def test_forecast_generated_at_in_fall_back_hour(self):
+        now = pd.Timestamp("2026-10-25 02:30:12.5").tz_localize("Europe/Zurich", ambiguous=True)
+        result = self._run(None, now, _pred_df(pd.Timestamp("2026-10-25 02:00")))
+        assert result["forecast_generated_at"] == "2026-10-25T02:30:12+02:00"
 
     def test_next_1h_sums_only_one_future_hour(self):
         """next_1h must equal exactly 1 × per-hour prediction."""
@@ -1055,6 +1147,11 @@ class _FakeSelf:
     def __init__(self):
         self._ml_model = MagicMock()
         self._ml_model.model = None  # prevents _update_sensors execution
+        self._ml_model.retrain_reasons.return_value = []  # a bare MagicMock would be truthy
+        self._ml_model.health_problems.return_value = []
+        self._reported_health = None
+        self._forced_retrain_attempts = 0
+        self.scheduled = []  # (callback, delay) of every run_in
         self._band_history = {}
         self._lock = MagicMock()
         self._lock.acquire.return_value = False  # always "busy" → immediate return
@@ -1064,6 +1161,18 @@ class _FakeSelf:
 
     def log(self, msg, level="INFO"):  # AppDaemon log stub
         pass
+
+    def call_service(self, service, **kwargs):
+        return {"success": True}
+
+    def run_in(self, callback, delay, **kwargs):
+        self.scheduled.append((callback, delay))
+
+    def _report_model_health(self):
+        EnergyForecast._report_model_health(self)
+
+    def _forced_startup_retrain(self, kwargs=None):
+        EnergyForecast._forced_startup_retrain(self, kwargs)
 
     def _last_trained_local(self):
         # Fix C's _seed_adaptive_cooldown/_maybe_startup_retrain call self._last_trained_local()
@@ -1757,6 +1866,116 @@ class TestMqttConditionalIntervals:
             p["topic"] for p in fake._publishes if "_low/config" in p["topic"] or "_high/config" in p["topic"]
         ]
         assert len(low_high_topics) == 6, f"Expected 6 interval config topics, got {low_high_topics}"
+
+
+def _hourly_publish_data(with_hourly: bool = True) -> dict:
+    data = {
+        "next_1h": 0.5,
+        "next_3h": 1.0,
+        "today": 5.0,
+        "tomorrow": 6.0,
+        "blocks_today": {f"{h:02d}_{h + 3:02d}": 1.0 for h in range(0, 24, 3)},
+        "blocks_tomorrow": {f"{h:02d}_{h + 3:02d}": 1.0 for h in range(0, 24, 3)},
+        "ev_today": 0.0,
+        "ev_yesterday": 0.0,
+    }
+    if with_hourly:
+        ts, v = _arrays("2026-12-08 14:00", 3)
+        data["hourly_records"] = _hourly_records(ts, v, "Europe/Zurich")
+        data["forecast_generated_at"] = "2026-12-08T14:01:00+01:00"
+    return data
+
+
+class TestPublishHourly:
+    """sensor.energy_forecast_hourly: timestamp state, forecast records, no unit."""
+
+    def test_native_sets_timestamp_state_and_forecast(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        data = _hourly_publish_data()
+        EnergyForecast._publish(fake, data)
+        st = fake._states["sensor.energy_forecast_hourly"]
+        attrs = st["attributes"]
+        assert st["state"] == "2026-12-08T14:01:00+01:00"
+        assert attrs["device_class"] == "timestamp"
+        assert "unit_of_measurement" not in attrs
+        assert attrs["forecast"] == data["hourly_records"]
+        assert attrs["unique_id"] == "energy_forecast_hourly"
+        assert {"attribution", "model_engine", "last_trained"} <= set(attrs)
+
+    def test_publish_without_hourly_keys_skips_sensor(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        EnergyForecast._publish(fake, _hourly_publish_data(with_hourly=False))
+        assert "sensor.energy_forecast_hourly" not in fake._states
+
+    def test_mqtt_publishes_raw_state_and_attributes(self):
+        import json
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=True)
+        data = _hourly_publish_data()
+        EnergyForecast._publish(fake, data)
+        by_topic = {p["topic"]: p["payload"] for p in fake._publishes}
+        base = "homeassistant/energy_forecast/sensor/energy_forecast_hourly"
+        assert by_topic[f"{base}/state"] == "2026-12-08T14:01:00+01:00"
+        assert json.loads(by_topic[f"{base}/attributes"])["forecast"] == data["hourly_records"]
+
+    def test_discovery_hourly_payload(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf()
+        payload = EnergyForecast._build_sensor_discovery_payload(
+            fake,
+            "energy_forecast_hourly",
+            "Hourly",
+            None,
+            "mdi:chart-timeline-variant",
+            "timestamp",
+            None,
+            json_attributes_topic="t",
+        )
+        assert "unit_of_measurement" not in payload
+        assert payload["name"] == "Hourly"
+        assert payload["device_class"] == "timestamp"
+        assert "state_class" not in payload
+
+    def test_discovery_empty_unit_unchanged(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf()
+        payload = EnergyForecast._build_sensor_discovery_payload(fake, "x", "X", "", "mdi:x", None, None)
+        assert payload["unit_of_measurement"] == ""
+
+    def test_all_discovery_registers_hourly(self):
+        fake = _FakeMqttSelf()
+        fake._mqtt_publish_all_discovery()
+        payload = TestMqttDiscoveryEnergyStateClassMismatch._payload_for(fake, "energy_forecast_hourly")
+        assert payload["name"] == "Hourly"
+        assert "unit_of_measurement" not in payload
+        assert payload["device_class"] == "timestamp"
+        assert payload["json_attributes_topic"] == (
+            "homeassistant/energy_forecast/sensor/energy_forecast_hourly/attributes"
+        )
+
+    def test_cleanup_legacy_removes_hourly(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf()
+        EnergyForecast._cleanup_legacy_states(fake)
+        assert "sensor.energy_forecast_hourly" in fake._removed_entities
+
+    def test_unavailable_marks_hourly(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        EnergyForecast._publish_unavailable(fake)
+        st = fake._states["sensor.energy_forecast_hourly"]
+        assert st["state"] == "unavailable"
+        assert "unit_of_measurement" not in st["attributes"]
 
 
 class TestPublishUnavailable:
@@ -4315,6 +4534,142 @@ class TestMaybeStartupRetrain:
 
         assert retrain_calls == [1], "a genuinely fresh/stale model must still retrain on startup"
 
+    @pytest.mark.parametrize("model, part", [(object(), "regime_model"), (None, "model")])
+    def test_recent_retrain_is_repeated_when_a_part_is_missing(self, model, part, caplog):
+        fake = _FakeSelf()
+        fake._ml_model.model = model
+        fake._ml_model.last_trained = datetime.now() - pd.Timedelta(hours=2)
+        fake._ml_model.retrain_reasons.return_value = [f"{part}: TypeError: x"]
+        retrain_calls = []
+        fake._retrain_cb = lambda *a, **kw: retrain_calls.append(1)
+
+        EnergyForecast._maybe_startup_retrain(fake)
+
+        assert retrain_calls == [1]
+        assert f"Startup retrain forced: {part}: TypeError: x" in caplog.text
+
+
+class TestModelHealthReport:
+    """One HA notification follows the model's health; a failed forced retrain is retried, bounded."""
+
+    @staticmethod
+    def _fake(problems=(), result={"success": True}):  # noqa: B006 (never mutated)
+        fake = _FakeSelf()
+        fake._lock.acquire.return_value = True
+        fake.call_service = MagicMock(return_value=result)
+        fake._ml_model.health_problems.return_value = list(problems)
+        return fake
+
+    def test_problem_creates_one_notification(self):
+        fake = self._fake(["regime_model: TypeError: x"])
+        fake._ml_model.model = object()
+        fake._report_model_health()
+        fake._report_model_health()
+        fake.call_service.assert_called_once()
+        assert fake.call_service.call_args.args[0] == "persistent_notification/create"
+        sent = fake.call_service.call_args.kwargs
+        assert sent["notification_id"] == "hef_model_health"
+        assert sent["title"] == "HA Energy Forecast: model incomplete"
+        assert sent["message"] == (
+            "The forecast is running without: regime_model: TypeError: x. "
+            "The event RELOAD_ENERGY_MODEL starts a retrain."
+        )
+
+    def test_message_without_a_model(self):
+        fake = self._fake(["model: TypeError: x"])
+        fake._report_model_health()
+        assert fake.call_service.call_args.kwargs["message"].startswith("There is no forecast: model: TypeError: x. ")
+
+    def test_changed_problem_updates_notification(self):
+        fake = self._fake(["a"])
+        fake._report_model_health()
+        fake._ml_model.health_problems.return_value = ["b"]
+        fake._report_model_health()
+        assert [c.args[0] for c in fake.call_service.call_args_list] == ["persistent_notification/create"] * 2
+
+    def test_recovery_dismisses(self):
+        fake = self._fake(["a"])
+        fake._report_model_health()
+        fake._ml_model.health_problems.return_value = []
+        fake._report_model_health()
+        assert fake.call_service.call_args.args[0] == "persistent_notification/dismiss"
+        assert fake.call_service.call_args.kwargs == {"notification_id": "hef_model_health"}
+
+    def test_first_healthy_report_dismisses_once(self):
+        """Clears a notification left by the previous run."""
+        fake = self._fake()
+        fake._report_model_health()
+        fake._report_model_health()
+        fake.call_service.assert_called_once_with("persistent_notification/dismiss", notification_id="hef_model_health")
+
+    @pytest.mark.parametrize("outcome", [RuntimeError("down"), None, {"success": False}])
+    def test_unsent_notification_is_sent_again(self, outcome):
+        fake = self._fake(["a"])
+        fake.call_service = MagicMock(side_effect=[outcome, {"success": True}])
+        fake._report_model_health()
+        assert fake._reported_health is None
+        fake._report_model_health()
+        assert fake.call_service.call_count == 2 and fake._reported_health == ("a",)
+
+    def test_update_cb_reports_even_without_a_model(self):
+        fake = self._fake(["model: x"])
+        fake._update_sensors = MagicMock()
+        EnergyForecast._update_cb(fake, {})
+        fake._update_sensors.assert_not_called()
+        fake.call_service.assert_called_once()
+
+    def test_update_cb_reports_after_a_failed_update(self):
+        fake = self._fake(["a"])
+        fake._ml_model.model = object()
+        fake._update_sensors = MagicMock(side_effect=ValueError("boom"))
+        EnergyForecast._update_cb(fake, {})
+        fake.call_service.assert_called_once()
+
+    @pytest.mark.parametrize("callback", ["_retrain_cb", "_rollback_model_cb"])
+    def test_model_callbacks_report_after_releasing_the_lock(self, callback):
+        fake = self._fake(["a"])
+        fake._retrain = MagicMock()
+        fake._ml_model.rollback_model.return_value = False
+        fake.call_service.side_effect = lambda *a, **k: fake._lock.release.assert_called_once() or {"success": True}
+        getattr(EnergyForecast, callback)(fake)
+        fake.call_service.assert_called_once()
+        assert fake._reported_health == ("a",)
+
+    @pytest.mark.parametrize("callback", ["_retrain_cb", "_rollback_model_cb"])
+    def test_skipped_callbacks_do_not_report(self, callback):
+        fake = self._fake(["a"])
+        fake._lock.acquire.return_value = False
+        getattr(EnergyForecast, callback)(fake)
+        fake.call_service.assert_not_called()
+
+    def test_failed_forced_retrain_is_retried_three_times(self, caplog):
+        fake = self._fake(["a"])
+        fake._ml_model.last_trained = datetime.now()
+        fake._ml_model.retrain_reasons.return_value = ["a"]
+        fake._retrain = MagicMock(side_effect=RuntimeError("HA not ready"))
+        fake._retrain_cb = lambda *a, **kw: EnergyForecast._retrain_cb(fake, *a, **kw)
+        EnergyForecast._maybe_startup_retrain(fake)
+        for callback, _delay in fake.scheduled:  # grows while the callbacks run
+            callback({})
+        assert fake._retrain.call_count == 3
+        assert [delay for _cb, delay in fake.scheduled] == [3600, 3600]
+        assert fake._reported_health == ("a",)
+        assert any(r.levelname == "ERROR" and "after 3 attempts" in r.getMessage() for r in caplog.records)
+
+    def test_no_retry_after_a_successful_forced_retrain(self):
+        fake = self._fake()
+        fake._ml_model.retrain_reasons.side_effect = [["x"], ["x"], []]  # startup check, before, after
+        fake._retrain_cb = MagicMock()
+        EnergyForecast._maybe_startup_retrain(fake)
+        fake._retrain_cb.assert_called_once()
+        assert fake.scheduled == []
+
+    def test_scheduled_retry_stops_if_healed_meanwhile(self):
+        fake = self._fake()
+        fake._retrain_cb = MagicMock()
+        fake._forced_startup_retrain({})
+        fake._retrain_cb.assert_not_called()
+
 
 class TestUpdateCheckScheduling:
     """initialize() must schedule the daily update check per update_check_enabled.
@@ -5065,6 +5420,7 @@ class _FakeUpdateSensors:
         self._band_history = {}
         self._actuals_history = {}
         self._actuals_on_target_basis = True
+        self._last_band_log_key = None
         self._actuals_migration_warned = frozenset()
         self._baseline_included_sensors = []
         self._ml_model = _FakeMLModelForUpdateSensors()
@@ -5537,6 +5893,27 @@ class TestUpdateSensorsActualsBasis:
             ef_mod.EnergyForecast._update_sensors(stub)  # must not raise
         msgs = [r.getMessage() for r in caplog.records if "Accuracy metrics failed" in r.getMessage()]
         assert len(msgs) == 1 and "kaboom" in msgs[0]
+        assert stub.set_state_calls, "forecast publish must still happen"
+
+    def test_history_failure_logs_warning_and_does_not_propagate(self, tmp_path, monkeypatch, caplog):
+        import logging
+
+        import energy_forecast.energy_forecast as ef_mod
+
+        def boom(*a, **kw):
+            raise RuntimeError("histboom")
+
+        monkeypatch.setattr(ef_mod, "_forecast_history", boom)
+        stub = self._setup(monkeypatch, tmp_path)
+        stub._actuals_on_target_basis = True
+        stub._actuals_history = {}
+        self._serve(47, 1, {"sensor.sub_a": 1.0})
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            ef_mod.EnergyForecast._update_sensors(stub)  # must not raise
+        msgs = [r.getMessage() for r in caplog.records if "Forecast history failed" in r.getMessage()]
+        assert len(msgs) == 1 and "histboom" in msgs[0]
         assert stub.set_state_calls, "forecast publish must still happen"
 
 
@@ -6154,3 +6531,134 @@ class TestUpdateSensorsWeatherOutage:
             EnergyForecast._update_sensors(stub)  # degraded again -> INFO
         levels = [r.levelno for r in caplog.records if "No usable weather forecast" in r.getMessage()]
         assert levels == [logging.WARNING, logging.WARNING, logging.INFO]
+
+
+# ── Forecast history attribute on the hourly sensor ──────────────────────────
+
+
+class TestForecastHistory:
+    NOW = pd.Timestamp("2026-12-10 12:30")
+
+    @staticmethod
+    def _h(ts: str) -> pd.Timestamp:
+        return pd.Timestamp(ts)
+
+    def _hist(self, pred, actual, now=None, basis=True):
+        return _forecast_history(pred, actual, now or self.NOW, "Europe/Zurich", basis)
+
+    def test_pairs_forecast_and_actual_with_offsets(self):
+        h = self._h("2026-12-10 10:00")
+        out = self._hist({h: 1.23456}, {h: 2.0})
+        assert out["basis"] == "target"
+        assert out["records"] == [{"start": "2026-12-10T10:00:00+01:00", "forecast_day_ahead": 1.235, "actual": 2.0}]
+
+    def test_hour_with_actual_but_no_pred_has_null_forecast(self):
+        h = self._h("2026-12-10 10:00")
+        rec = self._hist({}, {h: 2.0})["records"]
+        assert rec == [{"start": "2026-12-10T10:00:00+01:00", "forecast_day_ahead": None, "actual": 2.0}]
+
+    def test_ev_excluded_hour_has_null_actual_but_forecast(self):
+        h = self._h("2026-12-10 10:00")
+        rec = self._hist({h: 1.0}, {})["records"]
+        assert rec == [{"start": "2026-12-10T10:00:00+01:00", "forecast_day_ahead": 1.0, "actual": None}]
+
+    def test_nan_becomes_none(self):
+        h = self._h("2026-12-10 10:00")
+        rec = self._hist({h: float("nan")}, {h: float("nan")})["records"]
+        assert rec[0]["forecast_day_ahead"] is None and rec[0]["actual"] is None
+
+    def test_keeps_stored_value_via_sub_hour_keys_last_wins_like_accuracy(self):
+        h = self._h("2026-12-10 10:00")
+        rec = self._hist({h: 1.0}, {h + pd.Timedelta(minutes=30): 3.0})["records"]
+        assert rec[0]["actual"] == 3.0 and rec[0]["forecast_day_ahead"] == 1.0
+
+    def test_window_is_last_48_complete_hours_exclusive_of_current(self):
+        pred = {pd.Timestamp("2026-12-08 00:00") + pd.Timedelta(hours=i): float(i) for i in range(80)}
+        recs = self._hist(pred, {})["records"]
+        assert len(recs) == 48
+        assert recs[0]["start"] == "2026-12-08T12:00:00+01:00"
+        assert recs[-1]["start"] == "2026-12-10T11:00:00+01:00"  # 12:00 (current hour) excluded
+
+    def test_fewer_than_48_not_padded(self):
+        pred = {self._h("2026-12-10 09:00") + pd.Timedelta(hours=i): 1.0 for i in range(3)}
+        assert len(self._hist(pred, {})["records"]) == 3
+
+    def test_empty_histories_give_empty_list(self):
+        assert self._hist({}, {})["records"] == []
+
+    def test_raw_basis_nulls_all_actuals(self):
+        h = self._h("2026-12-10 10:00")
+        out = self._hist({h: 1.0}, {h: 2.0}, basis=False)
+        assert out["basis"] == "raw"
+        assert out["records"][0]["actual"] is None and out["records"][0]["forecast_day_ahead"] == 1.0
+
+    def test_spring_forward_hour_dropped_and_offsets_change(self):
+        now = pd.Timestamp("2026-03-29 08:30")
+        hrs = [pd.Timestamp("2026-03-29 00:00") + pd.Timedelta(hours=i) for i in range(8)]  # includes naive 02:00
+        recs = self._hist({h: 1.0 for h in hrs}, {}, now=now)["records"]
+        starts = [r["start"] for r in recs]
+        assert len(recs) == 7
+        assert not any("T02:00" in s for s in starts)
+        assert "2026-03-29T01:00:00+01:00" in starts
+        assert "2026-03-29T03:00:00+02:00" in starts
+
+    def test_autumn_fall_back_hour_collapses_to_one_dst_record(self):
+        now = pd.Timestamp("2026-10-25 06:30")
+        hrs = [pd.Timestamp("2026-10-25 00:00") + pd.Timedelta(hours=i) for i in range(6)]  # naive 02:00 once
+        starts = [r["start"] for r in self._hist({h: 1.0 for h in hrs}, {}, now=now)["records"]]
+        assert starts.count("2026-10-25T02:00:00+02:00") == 1
+        assert "2026-10-25T02:00:00+01:00" not in starts
+        assert "2026-10-25T03:00:00+01:00" in starts
+
+    def test_48_hour_payload_well_under_attribute_limit(self):
+        import json
+
+        pred = {pd.Timestamp("2026-12-08 00:00") + pd.Timedelta(hours=i): 1.2345678 for i in range(80)}
+        act = {k: 2.3456789 for k in pred}
+        out = self._hist(pred, act)
+        attrs = {"forecast": _hourly_records(*_arrays("2026-12-10 12:00", 48), "Europe/Zurich")}
+        attrs["history"] = out["records"]
+        assert len(json.dumps(attrs)) < 12_000
+
+
+class TestPublishHourlyHistory:
+    @staticmethod
+    def _data():
+        data = _hourly_publish_data()
+        data["forecast_history"] = {
+            "records": [{"start": "2026-12-08T13:00:00+01:00", "forecast_day_ahead": 0.5, "actual": None}],
+            "basis": "target",
+        }
+        return data
+
+    def test_native_adds_history_and_basis(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        data = self._data()
+        EnergyForecast._publish(fake, data)
+        attrs = fake._states["sensor.energy_forecast_hourly"]["attributes"]
+        assert attrs["history"] == data["forecast_history"]["records"]
+        assert attrs["history_basis"] == "target"
+        assert attrs["forecast"] == data["hourly_records"]
+
+    def test_mqtt_adds_history_and_basis(self):
+        import json
+
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=True)
+        data = self._data()
+        EnergyForecast._publish(fake, data)
+        by_topic = {p["topic"]: p["payload"] for p in fake._publishes}
+        attrs = json.loads(by_topic["homeassistant/energy_forecast/sensor/energy_forecast_hourly/attributes"])
+        assert attrs["history"] == data["forecast_history"]["records"]
+        assert attrs["history_basis"] == "target"
+
+    def test_absent_history_adds_no_keys(self):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        fake = _FakeMqttSelf(mqtt_discovery=False)
+        EnergyForecast._publish(fake, _hourly_publish_data())
+        attrs = fake._states["sensor.energy_forecast_hourly"]["attributes"]
+        assert "history" not in attrs and "history_basis" not in attrs

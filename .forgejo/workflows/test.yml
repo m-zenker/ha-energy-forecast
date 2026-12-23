@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install dependencies
-        run: pip install -r requirements-dev.txt ruff scikit-learn lightgbm pandas numpy requests holidays
+        run: pip install -r requirements-dev.txt ruff 'scikit-learn==1.10.*' 'lightgbm==4.7.*' pandas numpy requests holidays
       - name: Lint
         run: ruff check apps/ tests/ backtest/ scripts/
       - name: Run tests

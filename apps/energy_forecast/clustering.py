@@ -131,6 +131,8 @@ class DailyProfileClusterer:
 class RegimePredictor:
     """Predicts which cluster tomorrow belongs to using daily weather/calendar."""
 
+    last_error: str | None = None  # why the last predict / predict_proba failed; class default for old pickles
+
     def __init__(self):
         self.model: Any = None
         self.is_fitted = False
@@ -258,6 +260,7 @@ class RegimePredictor:
             return self.model.predict(daily_features)
         except Exception as e:
             _LOGGER.error(f"Regime Prediction failed: {e}")
+            self.last_error = f"{type(e).__name__}: {e}"
             return np.full(len(daily_features), -1, dtype=int)
 
     def predict_proba(self, daily_features: pd.DataFrame, n_clusters: int) -> pd.DataFrame | None:
@@ -279,6 +282,7 @@ class RegimePredictor:
             return pd.DataFrame(out, index=daily_features.index, columns=range(n_clusters))
         except Exception as e:
             _LOGGER.warning(f"Regime predict_proba failed: {e}")
+            self.last_error = f"{type(e).__name__}: {e}"
             return None
 
 
