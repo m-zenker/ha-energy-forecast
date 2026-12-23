@@ -503,7 +503,7 @@ energy_forecast:
 | `ev_charging_threshold_kwh` | No | `7` | Hours above this value (kWh/h) are treated as EV charging (threshold-based detection) |
 | `ev_charger_kw` | No | `9.0` | Fixed charger power subtracted from EV hours (kW) |
 | `ev_charging_sensor` | No | — | Entity ID of a cumulative wallbox energy meter (`total_increasing`, e.g. `sensor.wallbox_total_energy`). When set, actual sensor readings replace threshold-based EV detection within the sensor's own history — required for variable-power solar-surplus charging where grid import never exceeds the threshold. Falls back to threshold detection if the sensor returns no data at all, and automatically for any date outside the sensor's recorded history window (both before it was first configured and after its most recent cached reading). |
-| `energy_unit` | No | — | Unit of your `energy_sensor`, used **instead of** the unit that Home Assistant shows for it. You only need it if that unit is wrong or missing. An unknown unit stops the start with a message. See [Units](#units). |
+| `energy_unit` | No | — | Unit of your `energy_sensor`, used **instead of** the unit that Home Assistant shows for it, also by the import tool. You only need it if that unit is wrong or missing. An unknown unit stops the start with a message. See [Units](#units). |
 | `solar_production_sensor` | No | — | Entity ID of a cumulative solar production kWh meter (`total_increasing`). Adds solar generation to the training target. See [Solar PV + battery](#solar-pv--battery). |
 | `grid_export_sensor` | No | — | Entity ID of a cumulative grid-export kWh meter (`total_increasing`). Subtracts exported energy from the training target. Recommended when solar is configured. |
 | `battery_charge_sensor` | No | — | Entity ID of a cumulative battery charge kWh meter (`total_increasing`). Subtracts battery charging from the training target. |
@@ -803,7 +803,7 @@ The app calculates in kWh and °C and converts every reading by the unit that Ho
 
 If a sensor has another unit, for example kW, `sensor.energy_forecast_setup_status` shows `unsupported_unit` and names the sensor in the attribute `unsupported_units`. If it is the energy meter, solar, grid export or battery, there is no training and no forecast until it is corrected, because consumption is calculated from these meters. Any other sensor is left out.
 
-**After the update from a version without this conversion**, the app looks once at each stored history. If the sensor does not report in kWh or °C, the file is converted, or started again if the unit is smaller than MJ, because most of those values were dropped before. The old file is kept as `<name>.before-units`. Home Assistant shows a notification, and the forecast comes back after a new model is trained. The app remembers in `units.json` that this is done; do not delete that file.
+**After the update from a version without this conversion**, the app looks once at each stored history. If the sensor does not report in kWh or °C, the file is converted, or started again if the unit is smaller than MJ, because most of those values were dropped before. The old file is kept as `<name>.before-units`. While Home Assistant does not show a unit for a sensor, its file is used as it is but not written; after a day it is taken to be in kWh or °C. Home Assistant shows a notification, and the forecast comes back after a new model is trained. The app remembers in `units.json` that this is done; do not delete that file.
 
 ### Damaged files
 
@@ -851,7 +851,7 @@ energy_history_backfill:
   class: EnergyHistoryBackfill
   energy_sensor: sensor.your_grid_import_sensor
   ha_db_path: /homeassistant/home-assistant_v2.db  # adjust path for your setup
-  # energy_unit: MWh  # only if the statistics in the database have no unit
+  # energy_unit: MWh  # only if the unit of the statistics is wrong or missing
   # timezone: Europe/Zurich  # only needed if AppDaemon's timezone differs from HA's; warns on mismatch
 ```
 

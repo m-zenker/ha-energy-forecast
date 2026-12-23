@@ -375,6 +375,7 @@ def test_failing_service_call_does_not_stop_the_update(tmp_path):
 def test_every_callback_reports_damage(callback, model):
     app = MagicMock()
     app._ml_model.model = model
+    app._retrain_first = False
     getattr(EnergyForecast, callback)(app)
     app._report_damaged_files.assert_called_once_with()
 

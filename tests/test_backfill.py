@@ -267,12 +267,20 @@ def _import_from_database(tmp_path, statistics_unit, **settings):
 
 @pytest.mark.parametrize(
     "statistics_unit, settings",
-    [("Wh", {}), ("Wh", {"energy_unit": "kWh"}), (None, {"energy_unit": "Wh"}), ("", {"energy_unit": "Wh"})],
+    [("Wh", {}), (None, {"energy_unit": "Wh"}), ("", {"energy_unit": "Wh"}), ("kWh", {"energy_unit": "Wh"})],
 )
 def test_backfill_uses_statistics_unit(tmp_path, statistics_unit, settings):
-    """Statistics keep their own unit, which can differ from that of the sensor and from the setting."""
+    """Statistics keep their own unit; as in the main app, the setting counts instead of it."""
     path = _import_from_database(tmp_path, statistics_unit, **settings)
     assert pd.read_csv(path)["gross_kwh"].tolist() == pytest.approx([2.0, 3.0])
+
+
+@pytest.mark.parametrize(
+    "statistics_unit, setting, warns", [("kWh", "Wh", True), ("Wh", "Wh", False), (None, "Wh", False)]
+)
+def test_import_warns_if_the_setting_differs(tmp_path, caplog, statistics_unit, setting, warns):
+    _import_from_database(tmp_path, statistics_unit, energy_unit=setting)
+    assert any("energy_unit" in r.getMessage() for r in caplog.records if r.levelname == "WARNING") is warns
 
 
 @pytest.mark.parametrize("statistics_unit, settings", [("kW", {}), (None, {"energy_unit": "kW"})])

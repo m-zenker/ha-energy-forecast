@@ -488,7 +488,7 @@ def _update_cache(
         with storage.file_lock(cache_path):
             cached, writable = read()
             result, rows = merge(cached)
-            if rows is not None and writable:
+            if rows is not None and writable and not storage.held(cache_path):
                 try:
                     storage.write_csv(rows, cache_path)
                 except OSError as exc:

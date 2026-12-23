@@ -138,8 +138,17 @@ class EnergyHistoryBackfill(hass.Hass):
 
         _LOGGER.info("Retrieved %d raw statistic rows from DB.", len(rows))
 
-        # The statistics have a unit of their own; it can differ from that of the sensor.
-        unit = units.clean(rows[0][2]) or self.args.get("energy_unit")
+        # The statistics have a unit of their own. As in the main app, the setting counts instead of it.
+        statistics_unit, setting = units.clean(rows[0][2]), units.clean(self.args.get("energy_unit"))
+        unit = setting or statistics_unit
+        if setting and statistics_unit and setting != statistics_unit:
+            _LOGGER.warning(
+                "The statistics are in %s, but energy_unit is %s, which is used. If the statistics are right, remove "
+                "energy_unit here, restore %s and import again.",
+                statistics_unit,
+                setting,
+                CACHE_PATH.name,
+            )
         factor = units.energy_factor(unit)  # raises for a unit that cannot be converted, before anything is written
         if factor != 1.0:
             _LOGGER.info("Applying unit conversion: %s → kWh (×%.4g)", unit, factor)

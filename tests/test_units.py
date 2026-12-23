@@ -392,3 +392,24 @@ def test_update_does_not_go_on_without_the_main_meter(tmp_path, monkeypatch):
     monkeypatch.setattr(ha_data, "fetch_recent_energy", fetch)
     with pytest.raises(UnsupportedUnit):
         EnergyForecast._update_sensors(stub)
+
+
+@pytest.mark.parametrize("reader", ["history", "recent", "15m", "sub", "recent_sub", "tank", "climate"])
+def test_kwh_and_celsius_files_are_byte_identical(tmp_path, monkeypatch, reader):
+    """With the usual units, a file has the same bytes as without any conversion."""
+
+    def run(name):
+        path = tmp_path / name
+        if reader == "tank":
+            ha_data.fetch_generic_sensor_history(App(values, "°C"), "sensor.x", path, column_name="buffer_temp")
+        elif reader == "climate":
+            ha_data.fetch_climate_history(App(values, None, climate=True), "climate.x", path)
+        else:
+            _energy(reader)(App(values, "kWh"), path)
+        return path.read_bytes()
+
+    values = [round(0.1 * i + 0.07 * (i % 3), 3) for i in range(40)]
+    converted = run("a.csv")
+    monkeypatch.setattr(ha_data, "_to_standard_unit", lambda app, entity_id, df, *rest: df)
+    monkeypatch.setattr(ha_data, "_climate_to_celsius", lambda app, df: df)
+    assert len(converted) > 500 and run("b.csv") == converted

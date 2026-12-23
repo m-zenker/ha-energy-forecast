@@ -762,7 +762,7 @@ class EnergyForecast(hass.Hass):
         self._retrain_failed_since: datetime | None = None  # first failure since the last success
         self._rolled_back_at: datetime | None = None
         # Before discovery and before the app goes online, so that no old forecast is shown in between.
-        self._settle_histories(at_start=True)
+        self._settle_histories()
         self._restore_forecast_state()
         if self._mqtt_discovery:
             self._cleanup_legacy_states()  # remove ghost set_state entities
@@ -1000,18 +1000,19 @@ class EnergyForecast(hass.Hass):
         unit = units.clean((full.get("attributes") or {}).get("unit_of_measurement"))
         return unit or (None if full.get("state") in (None, "unavailable", "unknown") else "")
 
-    def _settle_histories(self, *, at_start: bool = False) -> None:
+    def _settle_histories(self, *, plan_retrain: bool = False) -> None:
         """Convert histories that an older version stored in another unit; a new model must follow. Never raises."""
         path = self._units_path()
         try:
-            changed = history_units.settle(
+            changed, self._histories_pending = history_units.settle(
                 self._histories(), path, self._unit_of_history, self._timezone, datetime.now(UTC)
             )
-            self._histories_pending = history_units.pending(path)
             self._retrain_first = bool(changed) or history_units.retrain_needed(path)
             if not changed:
                 return
-            if not at_start and self._retrain_timer is None:
+            if plan_retrain:
+                if self._retrain_timer is not None:
+                    self.cancel_timer(self._retrain_timer)
                 self._retrain_timer = self.run_in(self._retry_retrain_cb, 1)
             self.call_service(
                 "persistent_notification/create",
@@ -1694,6 +1695,8 @@ class EnergyForecast(hass.Hass):
             self.cancel_timer(self._retrain_timer)
             self._retrain_timer = None
         try:
+            if self._histories_pending:
+                self._settle_histories()
             if self._check_units():
                 result, detail = self._retrain()
             else:
@@ -2142,8 +2145,11 @@ class EnergyForecast(hass.Hass):
 
     def _update_cb(self, event_name=None, data=None, kwargs=None) -> None:
         usable = self._check_units()
-        if self._histories_pending:
-            self._settle_histories()
+        if self._histories_pending and self._lock.acquire(blocking=False):  # not while a retrain reads them
+            try:
+                self._settle_histories(plan_retrain=True)
+            finally:
+                self._lock.release()
         if self._ml_model.model is None or not usable or self._retrain_first:
             if self._forecast_available is not False:
                 self._set_forecast_available(False)

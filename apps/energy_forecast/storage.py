@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -45,7 +45,7 @@ _locks_guard = threading.Lock()
 _reports: list[str] = []
 _reported_lost: set[str] = set()  # files of which nothing can be read; reported once per start
 _reports_guard = threading.Lock()
-_held: dict[str, str] = {}  # files that must not be used now, and why
+_held: frozenset[str] = frozenset()  # files that must not be written now
 
 
 class StorageUnreadable(Exception):
@@ -57,6 +57,16 @@ class StorageLocked(Exception):
 
 
 # ── Writing ──────────────────────────────────────────────────────────────────
+
+
+def hold_only(paths: Iterable[Path]) -> None:
+    """Replace the set of histories that are read as usual, but not written."""
+    global _held
+    _held = frozenset(os.path.realpath(path) for path in paths)
+
+
+def held(path: Path) -> bool:
+    return os.path.realpath(path) in _held
 
 
 def atomic_write(path: Path, write: Callable[[BinaryIO], Any]) -> None:
@@ -114,15 +124,6 @@ def write_pickle(obj: Any, path: Path) -> str:
 # ── Reading ──────────────────────────────────────────────────────────────────
 
 
-def hold(path: Path, reason: str) -> None:
-    """Let read_history_csv() fail for *path*, so that the file is not written either."""
-    _held[os.path.realpath(path)] = reason
-
-
-def release_all() -> None:
-    _held.clear()
-
-
 def _read_bytes(path: Path) -> bytes:
     """Content of *path*; empty if it does not exist."""
     try:
@@ -152,8 +153,6 @@ def read_history_csv(
     """
     import pandas as pd
 
-    if reason := _held.get(os.path.realpath(path)):
-        raise StorageUnreadable(f"{Path(path).name} is not used: {reason}")
     raw = _read_bytes(path)
     df = pd.DataFrame(columns=["timestamp", *value_cols])
     if not raw and not os.path.exists(path):
