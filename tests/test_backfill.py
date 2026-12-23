@@ -288,3 +288,23 @@ def test_backfill_unknown_unit_writes_nothing(tmp_path, statistics_unit, setting
     with pytest.raises(UnsupportedUnit, match="kW"):
         _import_from_database(tmp_path, statistics_unit, **settings)
     assert not (tmp_path / "energy_history.csv").exists()
+
+
+def test_backfill_uses_cache_path(tmp_path, caplog):
+    """The history goes where the main app reads it; the lock and the record of the units are next to it."""
+    from energy_forecast import energy_history_backfill as module
+
+    chosen = tmp_path / "chosen" / "history.csv"
+    chosen.parent.mkdir()
+    chosen.write_text("timestamp,gross_kwh\n2022-05-01 10:00:00,0.5\n")
+    with (
+        caplog.at_level("INFO"),
+        patch.object(module.storage, "file_lock", wraps=module.storage.file_lock) as lock,
+        patch.object(module.history_units, "before_import", wraps=module.history_units.before_import) as before,
+    ):
+        default = _import_from_database(tmp_path, "kWh", cache_path=str(chosen))
+    assert not default.exists()
+    assert pd.read_csv(chosen)["gross_kwh"].tolist() == [0.5]  # the made-up sums are above the hourly limit
+    assert lock.call_args_list[0].args == (chosen,)
+    assert before.call_args.args[:2] == (chosen, chosen.parent / "units.json")
+    assert str(chosen) in caplog.text

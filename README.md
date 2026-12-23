@@ -864,6 +864,7 @@ energy_history_backfill:
   ha_db_path: /homeassistant/home-assistant_v2.db  # adjust path for your setup
   # energy_unit: MWh  # only if the unit of the statistics is wrong or missing
   # timezone: Europe/Zurich  # only needed if AppDaemon's timezone differs from HA's; warns on mismatch
+  # cache_path: /path/to/energy_history.csv  # only if the main app has cache_path: the same value
 ```
 
 Common database paths:
@@ -878,7 +879,7 @@ Common database paths:
 ```
 Retrieved N raw statistic rows from DB.
 After diff & filtering: N clean hourly rows.
-Saved N rows to energy_history.csv (+N rows added). Range: YYYY-MM-DD → YYYY-MM-DD.
+Saved N rows to <path>/energy_history.csv (+N rows added). Range: YYYY-MM-DD → YYYY-MM-DD.
 Backfill complete — remove 'energy_history_backfill' from apps.yaml and delete energy_history_backfill.py.
 ```
 

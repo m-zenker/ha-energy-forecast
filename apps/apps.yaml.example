@@ -232,3 +232,4 @@ energy_forecast:
 #  class: EnergyHistoryBackfill
 #  energy_sensor: sensor.your_grid_import_sensor
 #  ha_db_path: /homeassistant/home-assistant_v2.db
+#  # cache_path: ...  # only if the main app has cache_path: the same value

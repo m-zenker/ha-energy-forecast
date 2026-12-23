@@ -16,6 +16,7 @@ HOW TO USE
          # timezone: Europe/Zurich   # optional; defaults to HA's own configured
                                      # timezone. Set explicitly only if AppDaemon's
                                      # timezone differs from your HA instance's.
+         # cache_path: ...          # only if the main app has cache_path: the same value
 
 3. AppDaemon will start the app automatically. Watch the AppDaemon log for
    the final summary line.
@@ -80,6 +81,7 @@ class EnergyHistoryBackfill(hass.Hass):
 
         entity_id = self.args["energy_sensor"]
         db_path = self.args.get("ha_db_path", DEFAULT_DB_PATH)
+        cache_path = Path(self.args.get("cache_path") or CACHE_PATH)
         timezone: str = resolve_timezone(self.args.get("timezone") or None, self.get_timezone(), _LOGGER)
 
         if not Path(db_path).exists():
@@ -92,6 +94,7 @@ class EnergyHistoryBackfill(hass.Hass):
 
         _LOGGER.info("Reading statistics for %s from %s …", entity_id, db_path)
         _LOGGER.info("Using timezone: %s", timezone)
+        _LOGGER.info("History file: %s", cache_path)
 
         cutoff_ts = (datetime.now(tz=UTC) - timedelta(days=365 * LOOKBACK_YEARS)).timestamp()
 
@@ -147,7 +150,7 @@ class EnergyHistoryBackfill(hass.Hass):
                 "energy_unit here, restore %s and import again.",
                 statistics_unit,
                 setting,
-                CACHE_PATH.name,
+                cache_path,
             )
         factor = units.energy_factor(unit)  # raises for a unit that cannot be converted, before anything is written
         if factor != 1.0:
@@ -180,11 +183,11 @@ class EnergyHistoryBackfill(hass.Hass):
         # ── 3. Merge into the existing CSV — its rows win on conflicts ─────────
         # The first training of the main app writes the same file at about the same time:
         # read, merge, and replace under the lock that it uses too.
-        with storage.file_lock(CACHE_PATH):
+        with storage.file_lock(cache_path):
             converts = factor != 1.0 and not self.args.get("energy_unit")  # older versions used the setting too
-            history_units.before_import(CACHE_PATH, CACHE_PATH.parent / "units.json", converts)
-            df_cache = storage.read_history_csv(CACHE_PATH, ["gross_kwh"], timezone=timezone)
-            _LOGGER.info("Loaded %d existing rows from %s.", len(df_cache), CACHE_PATH.name)
+            history_units.before_import(cache_path, cache_path.parent / "units.json", converts)
+            df_cache = storage.read_history_csv(cache_path, ["gross_kwh"], timezone=timezone)
+            _LOGGER.info("Loaded %d existing rows from %s.", len(df_cache), cache_path)
             combined = (
                 pd.concat([df_new, df_cache] if not df_cache.empty else [df_new])  # cache last → keep="last" favours it
                 .drop_duplicates(subset=["timestamp"], keep="last")
@@ -192,7 +195,7 @@ class EnergyHistoryBackfill(hass.Hass):
                 .dropna(subset=["timestamp", "gross_kwh"])
                 .reset_index(drop=True)
             )
-            storage.write_csv(combined, CACHE_PATH)
+            storage.write_csv(combined, cache_path)
 
         added = len(combined) - len(df_cache)
         date_range = f"{combined['timestamp'].min().date()} → {combined['timestamp'].max().date()}"
@@ -200,7 +203,7 @@ class EnergyHistoryBackfill(hass.Hass):
         _LOGGER.info(
             "Saved %d rows to %s (%+d rows added). Range: %s.",
             len(combined),
-            CACHE_PATH.name,
+            cache_path,
             added,
             date_range,
         )
