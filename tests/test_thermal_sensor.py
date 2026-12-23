@@ -102,6 +102,23 @@ def test_no_usable_room_is_unknown(mqtt):
     assert (attrs["rooms_used"], attrs["rooms_total"]) == (0, 1)
 
 
+@pytest.mark.parametrize("off", [("off", 15.0, 21.0), ("off", 15.0, None)])
+def test_switched_off_room_wants_no_heat(mqtt, off):
+    """It is below its old target, but nobody wants it heated. If all are off, the demand is 0, not unknown."""
+    app = App({"climate.a": ("heat", 20.0, 21.0), "climate.b": off}, mqtt, areas={"climate.b": 100.0})
+    state, attrs = app.published()
+    assert float(state) == 1.0
+    assert (attrs["rooms_used"], attrs["rooms_total"]) == (1, 2)
+    state, attrs = App({"climate.a": off}, mqtt).published()
+    assert float(state) == 0.0
+    assert (attrs["rooms_used"], attrs["rooms_total"]) == (0, 1)
+
+
+def test_off_and_unreadable_rooms_together_are_unknown(mqtt):
+    rooms = {"climate.a": ("off", 15.0, 21.0), "climate.b": ("unavailable", None, None)}
+    assert App(rooms, mqtt).published()[0] == ("None" if mqtt else "unavailable")
+
+
 @pytest.mark.parametrize("gap", ["value", "row", "column", "empty"])
 def test_radiation_missing_for_this_hour(mqtt, gap):
     """No typical value instead: the sensor shows the demand without the sun, and says so."""

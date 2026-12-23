@@ -3655,13 +3655,19 @@ class EnergyForecast(hass.Hass):
                 pass
 
     def _read_live_rooms(self) -> dict[str, RoomNow | None]:
-        """Temperature and setpoint of each room as Home Assistant shows them; None without a usable reading."""
+        """Temperature and setpoint of each room as Home Assistant shows them; None without a usable reading.
+
+        A room whose thermostat is switched off is not in the result: it wants no heat, whatever its old target is.
+        """
         rooms: dict[str, RoomNow | None] = {}
         unit = ha_data.climate_unit(self) if self._climate_entities else ""
         for entity_id in self._climate_entities:
             rooms[entity_id] = None
             try:
                 full = self.get_state(entity_id, attribute="all") or {}
+                if full.get("state") == "off":
+                    del rooms[entity_id]
+                    continue
                 if full.get("state") in (None, "unavailable", "unknown"):
                     continue
                 attributes = full.get("attributes") or {}
@@ -3670,7 +3676,7 @@ class EnergyForecast(hass.Hass):
                 if math.isfinite(room.current_temp) and math.isfinite(room.setpoint):
                     rooms[entity_id] = room
             except (KeyError, TypeError, ValueError):
-                pass  # a thermostat that is off often has no setpoint
+                pass  # no usable numbers
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("Climate %s could not be read: %s", entity_id, exc)
         return rooms
