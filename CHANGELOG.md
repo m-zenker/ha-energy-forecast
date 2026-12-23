@@ -35,6 +35,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Every sensor is converted by its own unit.** `apps/energy_forecast/units.py`, `apps/energy_forecast/ha_data.py` — before, only the main meter was converted, and only with `energy_unit`. A solar, battery or appliance meter in Wh or MWh, and a temperature in °F, was used as if it were kWh or °C. Now every reading is converted to kWh or °C, also if the unit of a sensor changes. The import tool uses the unit of the statistics. A sensor with an unusable unit, for example kW, is shown in `sensor.energy_forecast_setup_status` as `unsupported_unit`; if it is one of the main meters, there is no training and no forecast until it is corrected. With sensors in kWh and °C nothing changes.
+
+- **After the update:** histories that were stored in another unit are converted once, with a copy, a notification and a new training before the next forecast (`apps/energy_forecast/history_units.py`). `energy_unit` now counts only if it is set, and an unknown value stops the start instead of being taken as kWh.
+
 - `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py` — the thermal pressure sensor shows the real demand of the rooms. Before, a room whose readings had not changed for two hours counted as warm enough, and missing radiation data was replaced by a typical value. The sensor now reads the thermostats directly, leaves out rooms without a reading and is unknown if there is none. The forecast does not change.
 
 - **Old forecasts no longer look current.** `apps/energy_forecast/energy_forecast.py` — the forecast sensors become `unavailable` after 3 hours without a successful update, and after a restart if the last forecast is older than that or no model can be used. Automations that read these sensors should handle `unavailable`.

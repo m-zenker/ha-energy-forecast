@@ -42,7 +42,7 @@ from pathlib import Path
 
 import hassapi as hass
 
-from . import storage, units
+from . import history_units, storage, units
 from .const import CACHE_PATH, resolve_timezone
 
 _LOGGER = logging.getLogger("energy_forecast")
@@ -172,6 +172,8 @@ class EnergyHistoryBackfill(hass.Hass):
         # The first training of the main app writes the same file at about the same time:
         # read, merge, and replace under the lock that it uses too.
         with storage.file_lock(CACHE_PATH):
+            converts = factor != 1.0 and not self.args.get("energy_unit")  # older versions used the setting too
+            history_units.before_import(CACHE_PATH, CACHE_PATH.parent / "units.json", converts)
             df_cache = storage.read_history_csv(CACHE_PATH, ["gross_kwh"], timezone=timezone)
             _LOGGER.info("Loaded %d existing rows from %s.", len(df_cache), CACHE_PATH.name)
             combined = (

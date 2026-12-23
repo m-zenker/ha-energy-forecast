@@ -1119,6 +1119,7 @@ class _RetrainParts:
     _retrain_problem_sent: list = []
     _retrain_success_seen = True  # no dismissal of an older notification
     _rolled_back_at = None
+    _histories_pending = _retrain_first = False
     for _name in (
         "_retrain_cb",
         "_retry_retrain_cb",

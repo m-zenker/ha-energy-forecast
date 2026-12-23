@@ -93,6 +93,7 @@ In HA go to **Settings → Add-ons → Add-on Store**, install **AppDaemon**, th
     ├── model.py
     ├── physics.py
     ├── storage.py
+    ├── history_units.py
     ├── units.py
     ├── clustering.py
     ├── weather.py
@@ -303,6 +304,7 @@ Unpinned packages can change on any restart. The app retrains at startup when sc
                ├── model.py
                ├── physics.py
                ├── storage.py
+               ├── history_units.py
                ├── units.py
                ├── clustering.py
                ├── weather.py
@@ -413,9 +415,8 @@ energy_forecast:
   # Lower = recent data weighted more heavily. 0 = disable weighting.
   weight_halflife_days: 90
 
-  # Unit of your energy_sensor (default: kWh). Set to MWh or Wh if your sensor
-  # reports in a different unit (some integrations default to MWh).
-  # If you add this after the app has been running, delete energy_history.csv first.
+  # Only if the unit that Home Assistant shows for your energy_sensor is wrong or missing.
+  # It then counts instead of that unit. See "Units" in the README.
   # energy_unit: kWh
 
   # EV charging detection thresholds (defaults shown).
@@ -502,7 +503,7 @@ energy_forecast:
 | `ev_charging_threshold_kwh` | No | `7` | Hours above this value (kWh/h) are treated as EV charging (threshold-based detection) |
 | `ev_charger_kw` | No | `9.0` | Fixed charger power subtracted from EV hours (kW) |
 | `ev_charging_sensor` | No | — | Entity ID of a cumulative wallbox energy meter (`total_increasing`, e.g. `sensor.wallbox_total_energy`). When set, actual sensor readings replace threshold-based EV detection within the sensor's own history — required for variable-power solar-surplus charging where grid import never exceeds the threshold. Falls back to threshold detection if the sensor returns no data at all, and automatically for any date outside the sensor's recorded history window (both before it was first configured and after its most recent cached reading). |
-| `energy_unit` | No | `kWh` | Unit reported by your `energy_sensor`. Supported: `kWh`, `MWh`, `Wh`. Set to `MWh` if your sensor reports in megawatt-hours (some integrations default to MWh). Values are converted to kWh before storage. If you add this after the app has been running, **delete `energy_history.csv`** so it rebuilds with correct values. Also accepted by the backfill tool. |
+| `energy_unit` | No | — | Unit of your `energy_sensor`, used **instead of** the unit that Home Assistant shows for it. You only need it if that unit is wrong or missing. An unknown unit stops the start with a message. See [Units](#units). |
 | `solar_production_sensor` | No | — | Entity ID of a cumulative solar production kWh meter (`total_increasing`). Adds solar generation to the training target. See [Solar PV + battery](#solar-pv--battery). |
 | `grid_export_sensor` | No | — | Entity ID of a cumulative grid-export kWh meter (`total_increasing`). Subtracts exported energy from the training target. Recommended when solar is configured. |
 | `battery_charge_sensor` | No | — | Entity ID of a cumulative battery charge kWh meter (`total_increasing`). Subtracts battery charging from the training target. |
@@ -661,7 +662,7 @@ These sensors carry `ev_threshold_kwh` and `ev_charger_kw` as attributes.
 | `sensor.energy_forecast_model_mae` | Model mean absolute error (kWh). Attributes include `cv_mae`, `model_engine`, `last_trained` |
 | `sensor.energy_forecast_mae_7d` | Rolling mean absolute error over the last 7 days. Attribute `n_pairs` shows how many prediction–actual pairs were used. State is `"0.0"` until enough history accumulates. With `baseline_mode`, actuals exclude the energy of the `baseline_mode` sub-meters (the same definition the model trains on). |
 | `sensor.energy_forecast_mae_30d` | Rolling MAE over the last 30 days (`n_pairs` attribute). Reaches full depth after ~30 days. Same actuals definition as `mae_7d`. |
-| `sensor.energy_forecast_setup_status` | Setup health check. State is `ok` when all packages loaded correctly, or `missing_packages` when one or more pip packages failed to import. The `missing_packages` attribute lists the affected package names — use it to diagnose install issues directly from **Developer Tools → States** without reading AppDaemon logs. |
+| `sensor.energy_forecast_setup_status` | Setup health check. State is `ok` when all packages loaded correctly, `missing_packages` when one or more pip packages failed to import, or `unsupported_unit` when a sensor has a unit that cannot be converted (see [Units](#units)). The `missing_packages` attribute lists the affected package names — use it to diagnose install issues directly from **Developer Tools → States** without reading AppDaemon logs. |
 | `sensor.energy_forecast_relative_mae_7d` | Rolling relative MAE over the last 7 days (%). Normalized accuracy independent of consumption scale. Same actuals definition as `mae_7d`. |
 | `sensor.energy_forecast_relative_mae_30d` | Rolling relative MAE over the last 30 days (%). Same actuals definition as `mae_7d`. |
 | `sensor.energy_forecast_block_mae_7d` / `_30d` | Mean absolute error of the 3 h block totals (kWh per block; clock-aligned blocks, counted only when all 3 hours have actuals). With the daily bias below, this is the primary accuracy number; hourly MAE is secondary because it rewards under-forecasting. Attributes: `n_blocks`, `naive_block_mae` and `skill_vs_naive_pct` (against the naive same-hour mean of the 2–8 days before; above 0 means the forecast beats it), `hourly_mae`, `hourly_naive_mae`, `hourly_skill_vs_naive_pct`, `block_hours`. `hourly_mae` covers all scored hours while `hourly_naive_mae` covers only hours that have a naive value, so `1 − hourly_mae / hourly_naive_mae` need not equal `hourly_skill_vs_naive_pct`. In the 30-day window the naive baseline is thin for the first days, because actuals are kept for 30 days. `unavailable` until enough history accumulates. |
@@ -791,6 +792,19 @@ event: RELOAD_ENERGY_MODEL
 
 `energy_history.csv` grows at roughly **50 KB/month**. It is automatically compacted (sorted, deduplicated) on each weekly retrain. To force a full re-fetch from the HA database, delete the file — the next retrain will rebuild it from scratch.
 
+### Units
+
+The app calculates in kWh and °C and converts every reading by the unit that Home Assistant shows for the sensor. Nothing has to be set.
+
+- **Energy:** mWh, Wh, kWh, MWh, GWh, J, kJ, MJ, GJ. Upper and lower case matter, because `mWh` and `MWh` differ by a factor of a billion.
+- **Temperature:** °C, °F, K. Thermostats use the unit system of Home Assistant.
+- **No unit:** kWh or °C is assumed, with one warning in the log.
+- **Your own temperature settings**, for example the heating thresholds, are always in °C.
+
+If a sensor has another unit, for example kW, `sensor.energy_forecast_setup_status` shows `unsupported_unit` and names the sensor in the attribute `unsupported_units`. If it is the energy meter, solar, grid export or battery, there is no training and no forecast until it is corrected, because consumption is calculated from these meters. Any other sensor is left out.
+
+**After the update from a version without this conversion**, the app looks once at each stored history. If the sensor does not report in kWh or °C, the file is converted, or started again if the unit is smaller than MJ, because most of those values were dropped before. The old file is kept as `<name>.before-units`. Home Assistant shows a notification, and the forecast comes back after a new model is trained. The app remembers in `units.json` that this is done; do not delete that file.
+
 ### Damaged files
 
 The app keeps its history, model, and schedule in files that Home Assistant cannot restore. It protects them like this:
@@ -837,7 +851,7 @@ energy_history_backfill:
   class: EnergyHistoryBackfill
   energy_sensor: sensor.your_grid_import_sensor
   ha_db_path: /homeassistant/home-assistant_v2.db  # adjust path for your setup
-  # energy_unit: MWh  # add if your sensor reports in MWh or Wh (default: kWh)
+  # energy_unit: MWh  # only if the statistics in the database have no unit
   # timezone: Europe/Zurich  # only needed if AppDaemon's timezone differs from HA's; warns on mismatch
 ```
 
@@ -899,7 +913,7 @@ total_consumption = grid_import − grid_export
 
 Any subset can be configured — e.g. solar-only without a battery, or just `grid_export_sensor` to cancel self-consumption. Sensors not configured are treated as zero.
 
-**Sensor requirements:** all sensors must be *cumulative* kWh entities (`device_class: energy`, `state_class: total_increasing`). If your inverter only exposes instantaneous power (W or kW), create a **Riemann sum integration helper** in HA first (**Settings → Helpers → Add helper → Riemann sum integral**).
+**Sensor requirements:** all sensors must be *cumulative* energy entities (`device_class: energy`, `state_class: total_increasing`). If your inverter only exposes instantaneous power (W or kW), create a **Riemann sum integration helper** in HA first (**Settings → Helpers → Add helper → Riemann sum integral**).
 
 ### Hardware examples
 

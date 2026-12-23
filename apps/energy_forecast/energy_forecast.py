@@ -44,6 +44,7 @@ from . import (
     clustering,
     ha_data,
     heating_season,
+    history_units,
     model,
     physics,
     storage,
@@ -59,6 +60,8 @@ from .const import (
     GITHUB_RELEASES_URL,
     INTERVAL_CAL_Q_WARN,
     INTERVAL_CALIBRATION_LIVE,
+    MAX_15MIN_KWH,
+    MAX_HOURLY_KWH,
     PRED_HISTORY_PATH,
     PRESENCE_STATE_HOME,
     REGIME_LOG_PATH,
@@ -92,6 +95,7 @@ RETRAIN_PROBLEM_NOTIFICATION_ID = "hef_retrain_problem"
 MIN_WEATHER_SHARE = 0.9  # of the training hours that need a temperature; the archive was down otherwise
 MODEL_HEALTH_NOTIFICATION_ID = "hef_model_health"
 DAMAGED_FILES_NOTIFICATION_ID = "hef_damaged_files"
+UNITS_NOTIFICATION_ID = "hef_units_converted"
 MIN_HISTORY_HOURS = 48
 BLOCK_SLOTS = [f"{h:02d}_{h + 3:02d}" for h in range(0, 24, 3)]
 
@@ -742,6 +746,8 @@ class EnergyForecast(hass.Hass):
         self._mqtt_resend_timer: Any = None
 
         self._missing_packages: list[str] = []
+        self._histories_pending = False  # some wait for the unit of their sensor
+        self._retrain_first = False  # a history was converted: the model learned the old values
         self._unsupported_units: dict[str, str] = {}  # entity -> unit, as last shown in the setup status
         self._validate_config()
         self._validate_sensor_types()
@@ -756,6 +762,7 @@ class EnergyForecast(hass.Hass):
         self._retrain_failed_since: datetime | None = None  # first failure since the last success
         self._rolled_back_at: datetime | None = None
         # Before discovery and before the app goes online, so that no old forecast is shown in between.
+        self._settle_histories(at_start=True)
         self._restore_forecast_state()
         if self._mqtt_discovery:
             self._cleanup_legacy_states()  # remove ghost set_state entities
@@ -937,6 +944,85 @@ class EnergyForecast(hass.Hass):
         if self._forecast_available is not False:
             self._set_forecast_available(False)
         return False
+
+    def _units_path(self) -> Path:
+        return self._cache_path.parent / "units.json"
+
+    def _histories(self) -> list[history_units.History]:
+        """Every stored history with a unit, and the sensor it comes from."""
+        folder, energy = self._cache_path.parent, []
+        if not self._energy_unit:  # with the setting, older versions converted the main meter too
+            energy += [
+                (self._energy_sensor, self._cache_path, "gross_kwh", MAX_HOURLY_KWH),
+                (self._energy_sensor, self._cache_path_15m, "gross_kwh", MAX_15MIN_KWH),
+            ]
+        for sensor, name in (
+            (self._solar_sensor, "solar_production.csv"),
+            (self._grid_export_sensor, "grid_export.csv"),
+            (self._battery_charge_sensor, "battery_charge.csv"),
+            (self._battery_discharge_sensor, "battery_discharge.csv"),
+        ):
+            energy.append((sensor, folder / name, "kwh", MAX_HOURLY_KWH))
+        if self._ev_charging_sensor:
+            energy.append((self._ev_charging_sensor, self._ev_charging_cache_path(), "kwh", MAX_HOURLY_KWH))
+        energy += [(s, self._sub_sensor_cache_path(s), "kwh", MAX_HOURLY_KWH) for s in self._sub_energy_sensors]
+        found = [
+            history_units.History(
+                path, sensor, "energy", (column,), limit, text_cols=("program",) if column == "kwh" else ()
+            )
+            for sensor, path, column, limit in energy
+            if sensor
+        ]
+        for sensor, prefix, column in (
+            (self._dhw_buffer_sensor, "dhw", "buffer_temp"),
+            (self._physics_config.get("dhw_tank_temp_sensor"), "physics_dhw_tank", "buffer_temp"),
+            (self._physics_config.get("heating_buffer_temp_sensor"), "physics_heating_buffer", "heating_buffer_temp"),
+        ):
+            if sensor:
+                path = self._generic_sensor_cache_path(sensor, prefix=prefix)
+                found.append(history_units.History(path, sensor, "temperature", (column,)))
+        for entity_id in self._climate_entities:
+            path, columns = self._climate_cache_path(entity_id), ("current_temp", "setpoint")
+            extra = ("heating_power_request",)
+            found.append(history_units.History(path, entity_id, "temperature", columns, optional_cols=extra))
+        return found
+
+    def _unit_of_history(self, history: history_units.History) -> str | None:
+        """The unit its sensor reports, "" if it has none, None if Home Assistant does not say (yet)."""
+        if history.entity_id in self._climate_entities:
+            return ha_data.climate_unit(self) or None
+        try:
+            full = self.get_state(history.entity_id, attribute="all")
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(full, dict):
+            return None
+        unit = units.clean((full.get("attributes") or {}).get("unit_of_measurement"))
+        return unit or (None if full.get("state") in (None, "unavailable", "unknown") else "")
+
+    def _settle_histories(self, *, at_start: bool = False) -> None:
+        """Convert histories that an older version stored in another unit; a new model must follow. Never raises."""
+        path = self._units_path()
+        try:
+            changed = history_units.settle(
+                self._histories(), path, self._unit_of_history, self._timezone, datetime.now(UTC)
+            )
+            self._histories_pending = history_units.pending(path)
+            self._retrain_first = bool(changed) or history_units.retrain_needed(path)
+            if not changed:
+                return
+            if not at_start and self._retrain_timer is None:
+                self._retrain_timer = self.run_in(self._retry_retrain_cb, 1)
+            self.call_service(
+                "persistent_notification/create",
+                title="HA Energy Forecast: histories converted",
+                message="Older versions did not convert the units of all sensors. Changed now:\n"
+                + "\n".join(f"- {line}" for line in changed)
+                + "\nThe forecast comes back after a new model is trained.",
+                notification_id=UNITS_NOTIFICATION_ID,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Units of the stored histories not checked: %s", exc, exc_info=True)
 
     def _unsupported_text(self) -> str:
         return ", ".join(f"{entity_id} ({unit})" for entity_id, unit in self._unsupported_units.items())
@@ -1501,7 +1587,12 @@ class EnergyForecast(hass.Hass):
         self._rolled_back_at = _saved_time(saved, "rolled_back_at")
         self._mqtt_intervals_discovered = saved.get("bands") is True
         age = self._forecast_age_s()
-        current = self._ml_model.model is not None and age is not None and 0 <= age < _FORECAST_MAX_AGE_S
+        current = (
+            self._ml_model.model is not None
+            and not self._retrain_first
+            and age is not None
+            and 0 <= age < _FORECAST_MAX_AGE_S
+        )
         self._set_forecast_available(current)
         if self._mqtt_discovery and saved.get("retained_cleared") is not True:
             self._mqtt_clear_retained_forecasts()
@@ -1614,6 +1705,9 @@ class EnergyForecast(hass.Hass):
             result, detail = RetrainResult.FAILED, weather.describe_error(exc)
         if result is RetrainResult.OK:
             self._end_retrain_problem()
+            if self._retrain_first:
+                self._retrain_first = False
+                history_units.retrain_done(self._units_path())
         else:
             self._schedule_retry(result, detail)
         return result is RetrainResult.OK
@@ -1677,6 +1771,9 @@ class EnergyForecast(hass.Hass):
 
     def _rollback_model_cb(self, event_name=None, data=None, kwargs=None) -> None:
         """Restore the previous model snapshot and refresh sensors."""
+        if self._retrain_first:
+            _LOGGER.warning("Rollback refused — the histories were converted, and older models learned the old values.")
+            return
         if not self._lock.acquire(blocking=False):
             _LOGGER.debug("Rollback skipped — another operation is running.")
             return
@@ -1818,7 +1915,7 @@ class EnergyForecast(hass.Hass):
             if left and self._retrain_problem is None:
                 _LOGGER.error("The retrain did not help: %s", left)
             return
-        if self._retrain_failed_since is not None:
+        if self._retrain_failed_since is not None or self._retrain_first:
             self._retry_retrain_cb()
             return
         if self._rollback_holds():
@@ -2045,7 +2142,9 @@ class EnergyForecast(hass.Hass):
 
     def _update_cb(self, event_name=None, data=None, kwargs=None) -> None:
         usable = self._check_units()
-        if self._ml_model.model is None or not usable:
+        if self._histories_pending:
+            self._settle_histories()
+        if self._ml_model.model is None or not usable or self._retrain_first:
             if self._forecast_available is not False:
                 self._set_forecast_available(False)
             self._report_model_health()

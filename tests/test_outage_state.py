@@ -29,6 +29,7 @@ class App:
             model=model, last_trained=datetime.min, engine="LightGBM", last_mae=0.1, last_cv_mae=0.1
         )
         self._heating_active_entity = None
+        self._histories_pending = self._retrain_first = False
         self._heating_thresholds = default_thresholds()
         self._ev_threshold, self._ev_charger_kw, self._anomaly_sigma_threshold = 7.0, 9.0, 3.0
         self._forecast_available = self._forecast_timer = self._last_publish = None

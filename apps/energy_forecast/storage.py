@@ -45,6 +45,7 @@ _locks_guard = threading.Lock()
 _reports: list[str] = []
 _reported_lost: set[str] = set()  # files of which nothing can be read; reported once per start
 _reports_guard = threading.Lock()
+_held: dict[str, str] = {}  # files that must not be used now, and why
 
 
 class StorageUnreadable(Exception):
@@ -113,6 +114,15 @@ def write_pickle(obj: Any, path: Path) -> str:
 # ── Reading ──────────────────────────────────────────────────────────────────
 
 
+def hold(path: Path, reason: str) -> None:
+    """Let read_history_csv() fail for *path*, so that the file is not written either."""
+    _held[os.path.realpath(path)] = reason
+
+
+def release_all() -> None:
+    _held.clear()
+
+
 def _read_bytes(path: Path) -> bytes:
     """Content of *path*; empty if it does not exist."""
     try:
@@ -142,6 +152,8 @@ def read_history_csv(
     """
     import pandas as pd
 
+    if reason := _held.get(os.path.realpath(path)):
+        raise StorageUnreadable(f"{Path(path).name} is not used: {reason}")
     raw = _read_bytes(path)
     df = pd.DataFrame(columns=["timestamp", *value_cols])
     if not raw and not os.path.exists(path):
