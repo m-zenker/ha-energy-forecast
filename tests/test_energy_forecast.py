@@ -41,7 +41,6 @@ from energy_forecast.energy_forecast import (
 )
 from energy_forecast.heating_season import default_thresholds
 from energy_forecast.interval_calibration import BlockCalibration
-from energy_forecast.model import EnergyForecastModel
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -4862,108 +4861,6 @@ class TestSubtractOnlyDict:
         assert len(result) == 1
 
 
-# ── _latest_thermal_pressure_net ─────────────────────────────────────────────
-
-
-@pytest.fixture
-def trained_model_fixture(tmp_path):
-    """Return an EnergyForecastModel that has been trained and had predict() called."""
-    rng = np.random.default_rng(0)
-    n = 600
-    ts = pd.date_range("2024-01-01", periods=n, freq="1h")
-    energy = pd.DataFrame({"timestamp": ts, "gross_kwh": rng.uniform(0.5, 5.0, size=n)})
-    weather = pd.DataFrame(
-        {
-            "timestamp": ts,
-            "temp_c": rng.uniform(-5, 25, size=n),
-            "precipitation_mm": [0.0] * n,
-            "sunshine_min": [30.0] * n,
-            "wind_kmh": [10.0] * n,
-            "cloud_cover_pct": [50.0] * n,
-            "direct_radiation_wm2": [100.0] * n,
-        }
-    )
-    m = EnergyForecastModel(tmp_path)
-    m.train(energy, weather, outdoor_df=None, weight_halflife_days=0)
-    future_ts = pd.date_range(pd.Timestamp.now().floor("1h"), periods=48, freq="1h")
-    forecast = pd.DataFrame(
-        {
-            "timestamp": future_ts,
-            "temp_c": [10.0] * 48,
-            "precipitation_mm": [0.0] * 48,
-            "sunshine_min": [30.0] * 48,
-            "wind_kmh": [10.0] * 48,
-            "cloud_cover_pct": [50.0] * 48,
-            "direct_radiation_wm2": [100.0] * 48,
-        }
-    )
-    m.predict(forecast, live_temp=10.0)
-    return m
-
-
-def test_latest_thermal_pressure_net_set_after_predict(trained_model_fixture):
-    """After predict(), _latest_thermal_pressure_net is a non-negative float."""
-    model = trained_model_fixture
-    assert isinstance(model._latest_thermal_pressure_net, float)
-    assert model._latest_thermal_pressure_net >= 0.0
-
-
-def test_thermal_pressure_sensor_published():
-    """_publish_thermal_pressure() calls set_state with a float >= 0 and tau_hours attr."""
-    from energy_forecast.energy_forecast import EnergyForecast
-
-    class _AppStub:
-        def __init__(self):
-            self._ml_model = MagicMock()
-            self._ml_model._latest_thermal_pressure_net = 3.7
-            self._ml_model._tau_hours = 18.5
-            self._mqtt_discovery = False
-            self._calls = []
-
-        def set_state(self, eid, **kw):
-            self._calls.append({"entity_id": eid, **kw})
-
-    stub = _AppStub()
-    EnergyForecast._publish_thermal_pressure(stub)
-    assert len(stub._calls) == 1
-    c = stub._calls[0]
-    assert c["entity_id"] == "sensor.energy_forecast_thermal_pressure_net"
-    assert float(c["state"]) >= 0.0
-    assert c["attributes"]["tau_hours"] == 18.5
-
-
-def test_publish_thermal_pressure_uses_mqtt_in_mqtt_mode():
-    """In MQTT mode, _publish_thermal_pressure must call _mqtt_set_sensor, not set_state."""
-    from unittest import mock
-
-    from energy_forecast.energy_forecast import EnergyForecast
-
-    class _AppStub:
-        def __init__(self):
-            self._ml_model = mock.MagicMock()
-            self._ml_model._latest_thermal_pressure_net = 3.5
-            self._ml_model._tau_hours = 12.0
-            self._mqtt_discovery = True
-
-        def set_state(self, *a, **kw):
-            raise AssertionError("set_state must not be called in MQTT mode")
-
-        def _mqtt_set_sensor(self, unique_id, value):
-            self._mqtt_set_sensor_calls = getattr(self, "_mqtt_set_sensor_calls", [])
-            self._mqtt_set_sensor_calls.append((unique_id, value))
-
-        def _mqtt_publish_sensor_attributes(self, unique_id, attrs):
-            self._attr_calls = getattr(self, "_attr_calls", [])
-            self._attr_calls.append((unique_id, attrs))
-
-    stub = _AppStub()
-    EnergyForecast._publish_thermal_pressure(stub)
-
-    assert hasattr(stub, "_mqtt_set_sensor_calls"), "_mqtt_set_sensor was not called"
-    assert len(stub._mqtt_set_sensor_calls) == 1
-    assert stub._mqtt_set_sensor_calls[0][0] == "energy_forecast_thermal_pressure_net"
-
-
 class TestStitchRecentWeather:
     """M2: _stitch_recent_weather must extend archive with recent tail, archive wins on overlap."""
 
@@ -5031,29 +4928,6 @@ class TestStitchRecentWeather:
 
         result = _stitch_recent_weather(archive, recent, cutoff)
         assert len(result) == len(archive)
-
-
-def test_publish_thermal_pressure_tau_none_not_coerced_to_zero():
-    """tau_hours=None (uncalibrated) must be published as None, not 0.0."""
-    from energy_forecast.energy_forecast import EnergyForecast
-
-    class _AppStub:
-        def __init__(self):
-            self._ml_model = MagicMock()
-            self._ml_model._latest_thermal_pressure_net = 1.0
-            self._ml_model._tau_hours = None
-            self._mqtt_discovery = False
-            self._calls = []
-
-        def set_state(self, eid, **kw):
-            self._calls.append({"entity_id": eid, **kw})
-
-    stub = _AppStub()
-    EnergyForecast._publish_thermal_pressure(stub)
-
-    assert len(stub._calls) == 1, "set_state should have been called once"
-    tau = stub._calls[0]["attributes"]["tau_hours"]
-    assert tau is None, f"tau_hours must be None when uncalibrated, got {tau!r}"
 
 
 # ── #85 — 15m cache wiring ────────────────────────────────────────────────────
@@ -5374,7 +5248,6 @@ class _FakeMLModelForUpdateSensors:
     engine = "fake-engine"
     last_mae = None
     last_cv_mae = None  # short-circuits _maybe_adaptive_retrain() at the top (line 2267-2268)
-    _latest_thermal_pressure_net = 0.0
     _tau_hours = None
 
     def _prepare_prediction_X(self, *args, **kwargs):
@@ -5529,10 +5402,8 @@ class _FakeUpdateSensors:
     # (energy_forecast.py:2267-2268) before touching self._lock/_retrain, and
     # _save_pred_history() writes through the PRED_HISTORY_PATH module global
     # that _patch_update_sensors_deps() redirects into tmp_path.
-    def _publish_thermal_pressure(self, model=None):
-        from energy_forecast.energy_forecast import EnergyForecast
-
-        return EnergyForecast._publish_thermal_pressure(self)
+    _publish_thermal_pressure = EnergyForecast.__dict__["_publish_thermal_pressure"]
+    _read_live_rooms = EnergyForecast.__dict__["_read_live_rooms"]
 
     # _fetch_physics_sensor_histories / _publish_physics_sensors are likewise
     # real instance methods with no module-level equivalent to monkeypatch —

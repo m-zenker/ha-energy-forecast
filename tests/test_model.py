@@ -7539,22 +7539,6 @@ class TestDropFeatures:
         _write_hash(meta_path)
         assert EnergyForecastModel(tmp_path / "m", timezone="Europe/Zurich")._drop_features == ()
 
-    def test_thermal_pressure_sensor_value_survives_the_drop(self, tmp_path, monkeypatch):
-        import energy_forecast.model as mm
-
-        m = self._train(tmp_path / "m", drop_features=self.TP)
-        real = mm._engineer_features
-
-        def fake(*a, **kw):
-            df = real(*a, **kw)
-            df["thermal_pressure_net"] = 1.23
-            return df
-
-        monkeypatch.setattr(mm, "_engineer_features", fake)
-        _, forecast = _make_trained_model(tmp_path / "other")
-        m.predict(forecast, live_temp=None)
-        assert m._latest_thermal_pressure_net == pytest.approx(1.23)
-
 
 # ── #123 item 1: KEEP_NAN_LAG_ROWS ────────────────────────────────────────────
 

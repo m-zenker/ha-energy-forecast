@@ -69,7 +69,7 @@ from .const import (
 )
 from .const import strip_tz as _strip_tz_util
 from .interval_calibration import BlockCalibration, calibrated_band, fit_block_calibration, rss_band
-from .model import EnergyForecastModel
+from .model import EnergyForecastModel, RoomNow, current_thermal_pressure
 from .physics import _VALID_OVERRIDE_KINDS, ThermalPhysicsModel
 
 # Placeholder replaced in initialize() with AppDaemon's per-app logger.
@@ -245,6 +245,17 @@ def _select_forecast_frame(
     ):
         return last_df, "cached"
     return new_df, "degraded"
+
+
+def _radiation_of_hour(forecast_df: Any, now_ts: Any) -> float | None:
+    """Direct radiation of the current hour as the weather service gave it; None if it is missing."""
+    import pandas as pd
+
+    if forecast_df is None or not {"timestamp", "direct_radiation_wm2"} <= set(forecast_df.columns):
+        return None
+    rows = forecast_df.loc[pd.to_datetime(forecast_df["timestamp"]) == now_ts.floor("1h"), "direct_radiation_wm2"]
+    value = float(rows.iloc[0]) if len(rows) and rows.iloc[0] is not None else math.nan
+    return value if math.isfinite(value) else None
 
 
 def _humanize_sub_slug(slug: str) -> str:
@@ -1367,7 +1378,7 @@ class EnergyForecast(hass.Hass):
         self._mqtt_publish_discovery(
             "energy_forecast_thermal_pressure_net",
             "Thermal Pressure (net)",
-            "°C·m²",
+            "°C",
             "mdi:thermometer",
             None,
             "measurement",
@@ -2878,7 +2889,7 @@ class EnergyForecast(hass.Hass):
                     + _override_delta.reindex(pd.DatetimeIndex(predictions["timestamp"])).fillna(0.0).to_numpy(),
                 )
 
-        self._publish_thermal_pressure(model)
+        self._publish_thermal_pressure(model, forecast_df, now_ts)
 
         intervals = model.predict_intervals(
             forecast_df,
@@ -3413,25 +3424,53 @@ class EnergyForecast(hass.Hass):
             except Exception:  # noqa: BLE001
                 pass
 
-    def _publish_thermal_pressure(self, model: EnergyForecastModel | None = None) -> None:
-        """Publish current-hour thermal_pressure_net for the HP optimiser."""
+    def _read_live_rooms(self) -> dict[str, RoomNow | None]:
+        """Temperature and setpoint of each room as Home Assistant shows them; None without a usable reading."""
+        rooms: dict[str, RoomNow | None] = {}
+        for entity_id in self._climate_entities:
+            rooms[entity_id] = None
+            try:
+                full = self.get_state(entity_id, attribute="all") or {}
+                if full.get("state") in (None, "unavailable", "unknown"):
+                    continue
+                attributes = full.get("attributes") or {}
+                room = RoomNow(float(attributes["current_temperature"]), float(attributes["temperature"]))
+                if math.isfinite(room.current_temp) and math.isfinite(room.setpoint):
+                    rooms[entity_id] = room
+            except (KeyError, TypeError, ValueError):
+                pass  # a thermostat that is off often has no setpoint
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("Climate %s could not be read: %s", entity_id, exc)
+        return rooms
+
+    def _publish_thermal_pressure(self, model: EnergyForecastModel | None, forecast_df: Any, now_ts: Any) -> None:
+        """Publish the current heating demand of the rooms, minus the gain from the sun."""
         model = self._ml_model if model is None else model
-        value = model._latest_thermal_pressure_net or 0.0
-        tau = model._tau_hours  # pass None as-is; consumer distinguishes None vs 0.0
+        now = current_thermal_pressure(
+            self._read_live_rooms(),
+            self._climate_room_areas or None,
+            _radiation_of_hour(forecast_df, now_ts),
+            now_ts.hour,
+        )
         attrs = {
-            "tau_hours": tau,
-            "unit_of_measurement": "°C·m²",
+            "tau_hours": model._tau_hours,  # None as it is; consumers distinguish None from 0.0
+            "unit_of_measurement": "°C",
             "friendly_name": "Thermal Pressure (net)",
+            "gross": None if now is None else round(now.gross, 3),
+            "solar_known": None if now is None else now.solar_known,
+            "rooms_used": 0 if now is None else now.rooms_used,
+            "rooms_total": len(self._climate_entities),
         }
-        if self._mqtt_discovery:
-            self._mqtt_set_sensor("energy_forecast_thermal_pressure_net", value)
-            self._mqtt_publish_sensor_attributes("energy_forecast_thermal_pressure_net", attrs)
+        unique_id = "energy_forecast_thermal_pressure_net"
+        if not self._mqtt_discovery:
+            state = "unavailable" if now is None else str(round(now.net, 3))
+            self.set_state(f"sensor.{unique_id}", state=state, attributes=attrs)
+            return
+        if now is None:
+            self._mqtt_set_sensor_raw(unique_id, "None")  # Home Assistant shows this text as "unknown"
         else:
-            self.set_state(
-                "sensor.energy_forecast_thermal_pressure_net",
-                state=str(round(float(value), 3)),
-                attributes=attrs,
-            )
+            self._mqtt_set_sensor(unique_id, now.net)
+        self._mqtt_publish_sensor_attributes(unique_id, attrs)
 
     def _publish_unavailable(self) -> None:
         if self._mqtt_discovery:

@@ -41,6 +41,7 @@ import os
 import pickle
 import shutil
 import statistics
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -352,7 +353,6 @@ class EnergyForecastModel:
         self._tau_long_anchor_hours: float | None = None
         self._tau_long_anchor_ts: pd.Timestamp | None = None
         # Solar-compensated thermal pressure from last predict() call
-        self._latest_thermal_pressure_net: float | None = None
         # Features this model was trained without (#120); informational, serving slices by feature_cols
         self._drop_features: tuple[str, ...] = ()
 
@@ -1365,15 +1365,6 @@ class EnergyForecastModel:
         X = feat_df[self.feature_cols].fillna(0)
         if ORIGIN_KNOWN_FILLS:  # last: every other feature must be final before the model predicts hour by hour
             X = self._fill_short_lags_recursive(X)
-        # thermal_pressure_net feeds a published sensor even when the model was trained without it (#120):
-        # carry the value on X so predict() can set it whether or not the column is a model feature.
-        if "thermal_pressure_net" in X.columns:
-            _tpn = float(X["thermal_pressure_net"].iloc[0])
-        elif "thermal_pressure_net" in feat_df.columns:
-            _tpn = float(feat_df["thermal_pressure_net"].fillna(0.0).iloc[0])
-        else:
-            _tpn = 0.0
-        X.attrs["thermal_pressure_net"] = _tpn
         return future_hours, X
 
     def _fill_short_lags_recursive(self, X: pd.DataFrame) -> pd.DataFrame:
@@ -1452,12 +1443,6 @@ class EnergyForecastModel:
                 setpoint_off=setpoint_off,
                 heating_buffer_temp_recent=heating_buffer_temp_recent,
             )
-        if "thermal_pressure_net" in X.attrs:
-            self._latest_thermal_pressure_net = float(X.attrs["thermal_pressure_net"])
-        elif "thermal_pressure_net" in X.columns:
-            self._latest_thermal_pressure_net = float(X["thermal_pressure_net"].iloc[0])
-        else:
-            self._latest_thermal_pressure_net = 0.0
         preds = self.model.predict(X)
         if self._log_transform:
             preds = np.expm1(preds)
@@ -3302,6 +3287,62 @@ def heating_buffer_level(recent: pd.DataFrame, window_h: int, before: pd.Timesta
     return float(vals.mean()) if len(vals) else None
 
 
+def sun_factor(hour: Any) -> Any:
+    """Share of the direct radiation that counts as heat gain at this hour (number or array); 1 at 13:00."""
+    import numpy as np
+
+    hour = np.asarray(hour, dtype=float)
+    return np.where((hour >= 9) & (hour <= 17), np.cos(np.pi * (hour - 13.0) / 4.0), 0.0).clip(0.0)
+
+
+def area_weighted_pressure(deficits: pd.DataFrame, room_areas: dict[str, float] | None) -> pd.Series:
+    """Mean deficit of the rooms (columns) per row, weighted by floor area."""
+    import pandas as pd
+
+    areas = {eid: (room_areas or {}).get(eid, DEFAULT_ROOM_AREA_M2) for eid in deficits.columns}
+    total_area = sum(areas.values()) or 1.0
+    return (deficits * pd.Series(areas)).sum(axis=1) / total_area
+
+
+@dataclass(frozen=True)
+class RoomNow:
+    current_temp: float
+    setpoint: float
+
+
+@dataclass(frozen=True)
+class ThermalPressureNow:
+    net: float  # °C, after the gain from the sun
+    gross: float
+    solar_known: bool
+    rooms_used: int
+    rooms_total: int
+
+
+def current_thermal_pressure(
+    rooms: dict[str, RoomNow | None],  # None: no usable reading
+    room_areas: dict[str, float] | None,
+    radiation_wm2: float | None,
+    hour: int,
+) -> ThermalPressureNow | None:
+    """Heating demand of the rooms as they are now; None if no room has a usable reading.
+
+    Unlike the model feature, a steady room keeps its demand, a room without a reading is left out with its area,
+    and missing radiation is not replaced by a typical value.
+    """
+    import pandas as pd
+
+    usable = {eid: room for eid, room in rooms.items() if room is not None}
+    if rooms and not usable:
+        return None
+    gross = 0.0
+    if usable:
+        deficits = pd.DataFrame([{eid: max(0.0, room.setpoint - room.current_temp) for eid, room in usable.items()}])
+        gross = float(area_weighted_pressure(deficits, room_areas).iloc[0])
+    gain = 0.0 if radiation_wm2 is None else 0.01 * radiation_wm2 * float(sun_factor(hour))
+    return ThermalPressureNow(max(0.0, gross - gain), gross, radiation_wm2 is not None, len(usable), len(rooms))
+
+
 def _engineer_features(
     df: pd.DataFrame,  # naive timestamps
     weather_df: pd.DataFrame,  # naive timestamps
@@ -3550,13 +3591,9 @@ def _engineer_features(
 
         if delta_series:
             delta_df = pd.DataFrame(delta_series)  # rows=timestamps, cols=entities
-            areas = {eid: (room_areas or {}).get(eid, DEFAULT_ROOM_AREA_M2) for eid in delta_series}
-            total_area = sum(areas.values()) or 1.0
-            area_weights = pd.Series(areas)
 
             # Weighted mean (°C·h) — primary feature
-            weighted_sum = (delta_df * area_weights).sum(axis=1)
-            pressure_series = weighted_sum / total_area
+            pressure_series = area_weighted_pressure(delta_df, room_areas)
 
             # Per-row secondary stats
             max_series = delta_df.max(axis=1)
@@ -3607,13 +3644,7 @@ def _engineer_features(
     # ── §3: Passive solar gain (time-of-day weighted radiation) ──────────────
     # Half-cosine window peaks at 13:00, reaches 0 at 09:00 and 17:00.
     # Captures south-facing passive gain that reduces actual heating demand.
-    hour_arr = df["timestamp"].dt.hour.values.astype(float)
-    cos_factor = np.where(
-        (hour_arr >= 9) & (hour_arr <= 17),
-        np.cos(np.pi * (hour_arr - 13.0) / 4.0),
-        0.0,
-    ).clip(0.0)  # cosine is negative near edges — floor at 0
-    df["weighted_solar_gain"] = df["direct_radiation_wm2"] * cos_factor
+    df["weighted_solar_gain"] = df["direct_radiation_wm2"] * sun_factor(df["timestamp"].dt.hour.values)
 
     # ── §3: COP proxy — thermal pressure as electrical urgency ───────────────
     # Linear COP model: COP ≈ 0.11 × T_out + 3.0 (air-to-water HP, radiators).

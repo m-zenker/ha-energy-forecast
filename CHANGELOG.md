@@ -10,6 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Breaking:** the thermal pressure sensor now has the unit `°C`, which it always was, instead of `°C·m²`. Home Assistant may ask you once whether to convert its long-term statistics; choose to change the unit without converting the values.
+
 - `apps/energy_forecast/model.py` — the `lag_24h … NaN values` WARNING no longer fires on every prediction. Of the 48 horizon rows, 24 look up `lag_24h` in the future and are NaN by construction; the warning now counts only NaNs beyond those and fires when more than half of the remaining rows are missing (a real gap in `recent_actuals`). It is also logged once per distinct NaN count, so a burst of `get_scenario` calls (EM's legionella candidate walk scores up to 24 hours back-to-back) no longer repeats the identical line. Lags of 48 h and longer behave as before. Log-only, no change to predictions.
 
 ### Added
@@ -32,6 +34,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
 
 ### Fixed
+
+- `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py` — the thermal pressure sensor shows the real demand of the rooms. Before, a room whose readings had not changed for two hours counted as warm enough, and missing radiation data was replaced by a typical value. The sensor now reads the thermostats directly, leaves out rooms without a reading and is unknown if there is none. The forecast does not change.
 
 - **Old forecasts no longer look current.** `apps/energy_forecast/energy_forecast.py` — the forecast sensors become `unavailable` after 3 hours without a successful update, and after a restart if the last forecast is older than that or no model can be used. Automations that read these sensors should handle `unavailable`.
 
