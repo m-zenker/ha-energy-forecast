@@ -18,12 +18,13 @@ import pandas as pd
 
 from backtest import em_score as es
 from backtest import wf_score as ws
+from backtest.experiments.chronos_baseline import ensemble
 
 MIN_BLOCKS_CLEAR = 10
 METRICS = ("mae3", "abs_bias", "bias", "mae")
 N_BOOT, SEED = 20000, 1
 
-_JAN = ("Jan-Mar 2026", "chronos/wf_chronos2_0107_0402.csv", "2026-01-15")
+_JAN = ("Jan-Apr 2026", "chronos/wf_chronos2_0107_0402.csv", "2026-01-15")
 _NOV = ("Nov-Dec 2026", "chronos/wf_chronos2_1108_1215.csv", "2026-11-16")
 # (window, chronos rows, first scored day), version, hef rows
 COMPARISONS = (
@@ -32,8 +33,8 @@ COMPARISONS = (
     (_NOV, "before fix", "origin_known_fills_gate/off/wf_base_1110_1208.pkl"),
     (_NOV, "after fix", "origin_known_fills_gate/on/wf_base_1110_1208.pkl"),
 )
-# original pilot rows: hef rows, noise-arm rows
-EM_ROWS = (
+# the pre-registered test of 2026-12-17: hef rows, noise-arm rows
+REGISTERED = (
     (
         _JAN,
         "rescore_on_fills_0108_0331/base/wf_base_0108_0331.pkl",
@@ -54,6 +55,12 @@ def common_rows(base: pd.DataFrame, other: pd.DataFrame) -> pd.DataFrame:
     """Both arms, restricted to the (origin, target hour) pairs they share."""
     keys = base[["origin", "ts"]].merge(other[["origin", "ts"]], on=["origin", "ts"])
     return pd.concat([x.merge(keys, on=["origin", "ts"]) for x in (base, other)], ignore_index=True)
+
+
+def registered_arms(base: pd.DataFrame, chronos2: pd.DataFrame, bolt: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """The pre-registered challengers, each paired with *base*; ``ens`` is the hourly mean of base and chronos2."""
+    arms = {"chronos2": chronos2, "bolt": bolt, "ens": ensemble(base, chronos2, "ens")}
+    return {name: common_rows(base, rows) for name, rows in arms.items()}
 
 
 def compare(
@@ -100,17 +107,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     inputs = pd.read_csv(args.data / "chronos/inputs.csv", parse_dates=["timestamp"]).set_index("timestamp")
     actual, daily_temp = inputs["target"], inputs["temp_c"].groupby(inputs.index.normalize()).mean()
 
-    tables = []
-    for (window, chronos, since), version, path in COMPARISONS:
-        rows = common_rows(_read(args.data / path, "base"), _read(args.data / chronos, "chronos2"))
-        t = compare(rows, actual, daily_temp, pd.Timestamp(since))
+    def table(rows: pd.DataFrame, since: str, arm: str, window: str, version: str, source: str) -> pd.DataFrame:
+        t = compare(rows, actual, daily_temp, pd.Timestamp(since), arm)
         t.insert(0, "window", window)
         t.insert(1, "version", version)
-        tables.append(t.assign(label="exploratory", source=f"{path} vs {chronos}"))
-    verdicts = {}
-    for (window, chronos, since), path, noise in EM_ROWS:
-        arms = [_read(args.data / path, "base"), _read(args.data / noise, "noise")]
-        rows = pd.concat([*arms, _read(args.data / chronos, "chronos2")], ignore_index=True)
+        t.insert(2, "challenger", arm)
+        return t.assign(label="exploratory", source=source)
+
+    tables, verdicts = [], {}
+    for (window, chronos, since), version, path in COMPARISONS:
+        rows = common_rows(_read(args.data / path, "base"), _read(args.data / chronos, "chronos2"))
+        tables.append(table(rows, since, "chronos2", window, version, f"{path} vs {chronos}"))
+    for (window, chronos, since), path, noise in REGISTERED:
+        base, c2 = _read(args.data / path, "base"), _read(args.data / chronos, "chronos2")
+        bolt = _read(args.data / chronos.replace("chronos2", "bolt"), "bolt")
+        arms = registered_arms(base, c2, bolt)
+        tables += [table(r, since, a, window, "registered", f"{path} vs {a}") for a, r in arms.items()]
+        everything = [base, _read(args.data / noise, "noise"), *(r[r["arm"] == a] for a, r in arms.items())]
+        rows = pd.concat(everything, ignore_index=True)
         res = es.em_score_rows(rows, actual, daily_temp, pd.Timestamp(since), noise="noise")
         verdicts[window] = {v["arm"]: v["verdict"] for v in res["verdicts"]} or res["reason"]
 

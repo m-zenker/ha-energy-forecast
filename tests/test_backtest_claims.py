@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from backtest.claims import common_rows, compare, wording
+from backtest.claims import common_rows, compare, registered_arms, wording
 
 DAY0 = pd.Timestamp("2026-01-12")  # Monday
 
@@ -20,7 +20,8 @@ def _rows(arm: str, offset: float, days: int = 3) -> pd.DataFrame:
                 {"arm": arm, "origin": day - pd.Timedelta(days=1), "ts": ts, "lead": range(24, 48), "p50": 2.0 + offset}
             )
         )
-    return pd.concat(out, ignore_index=True)
+    rows = pd.concat(out, ignore_index=True)
+    return rows.assign(lo=rows["p50"] - 1, hi=rows["p50"] + 1, cutoff=rows["origin"])
 
 
 def _actual(days: int = 3) -> pd.Series:
@@ -82,3 +83,11 @@ def test_compare_sign_and_absolute_kwh():
 def test_compare_gives_no_relative_change_for_signed_bias():
     out = _compare(_actual())
     assert out.loc["bias", ["pct", "lo", "hi", "wording"]].isna().all()
+
+
+def test_registered_arms_include_bolt_and_the_average_of_both_models():
+    out = registered_arms(_rows("base", 1.0), _rows("chronos2", 0.5), _rows("bolt", -1.0))
+    assert list(out) == ["chronos2", "bolt", "ens"]
+    ens = out["ens"][out["ens"]["arm"] == "ens"]
+    assert ens["p50"].unique() == pytest.approx([2.75])
+    assert all(set(rows["arm"]) == {"base", arm} for arm, rows in out.items())
