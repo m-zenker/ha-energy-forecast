@@ -598,7 +598,18 @@ class EnergyForecast(hass.Hass):
         # appears under "energy_forecast" in HA logs, not the generic "AppDaemon" category.
         global _LOGGER
         _LOGGER = self.logger
-        for module in (capture, clustering, ha_data, heating_season, model, physics, settings, storage, weather):
+        for module in (
+            capture,
+            clustering,
+            ha_data,
+            heating_season,
+            history_units,
+            model,
+            physics,
+            settings,
+            storage,
+            weather,
+        ):
             module._LOGGER = self.logger
 
         _LOGGER.info("HA Energy Forecast initialising…")
@@ -674,7 +685,7 @@ class EnergyForecast(hass.Hass):
         # Optional presence sensors for occupancy feature:
         # presence_sensors    — list of HA person entities (e.g. person.alice, person.bob)
         #                       to count how many are home at each hour
-        self._presence_sensors: list[str] = list(self.args.get("presence_sensors") or [])
+        self._presence_sensors: list[str] = settings.entity_ids(self.args, "presence_sensors")
         # Optional solar PV + battery target correction sensors.
         # When configured, gross_kwh (grid import) is corrected to true household
         # consumption before training:
@@ -1280,6 +1291,11 @@ class EnergyForecast(hass.Hass):
         else:
             self._mqtt_resend()
 
+    def _mqtt_resend_soon(self) -> None:
+        """Send all again after a discovery: Home Assistant listens to a new entity only a moment later."""
+        if self._mqtt_resend_timer is None:
+            self._mqtt_resend_timer = self.run_in(self._mqtt_resend, 10)
+
     def _mqtt_resend(self, kwargs: dict | None = None) -> None:
         """Send discovery, availability, and the last values again; an expired forecast stays away."""
         self._mqtt_resend_timer = None
@@ -1725,6 +1741,19 @@ class EnergyForecast(hass.Hass):
                         self.set_state(entity, state="unavailable")
                 except Exception as exc:  # noqa: BLE001
                     _LOGGER.warning("Could not make %s unavailable: %s", entity, exc)
+        if not ok:
+            self._end_unusual_consumption()
+
+    def _end_unusual_consumption(self) -> None:
+        """Without updates nobody would switch the sensor off again."""
+        name = "energy_forecast_unusual_consumption"
+        try:
+            if self._mqtt_discovery:
+                self._mqtt_send(f"{self._mqtt_discovery_prefix}/energy_forecast/binary_sensor/{name}/state", "OFF")
+            elif self.entity_exists(f"binary_sensor.{name}"):
+                self.set_state(f"binary_sensor.{name}", state="off")
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Could not switch off the unusual-consumption sensor: %s", exc)
 
     def terminate(self) -> None:
         """AppDaemon lifecycle hook — publish offline availability on shutdown."""
@@ -2170,6 +2199,7 @@ class EnergyForecast(hass.Hass):
                         "measurement",
                     )
                 self._scenario_mqtt_discovered = True
+                self._mqtt_resend_soon()
             self._mqtt_set_sensor("energy_forecast_scenario_today", scenario_today)
             self._mqtt_set_sensor("energy_forecast_scenario_tomorrow", scenario_tomorrow)
             self._mqtt_set_sensor("energy_forecast_scenario_delta_today", delta_today)
@@ -3855,6 +3885,7 @@ class EnergyForecast(hass.Hass):
         if _any_intervals and self._mqtt_discovery and not self._mqtt_intervals_discovered:
             self._mqtt_publish_band_discovery()
             self._mqtt_intervals_discovered = True
+            self._mqtt_resend_soon()
             self._update_forecast_state(bands=True)  # discovered again at the next start
         for key, label in [("next_3h", "Next 3h"), ("today", "Today"), ("tomorrow", "Tomorrow")]:
             low = data.get(f"{key}_low")

@@ -131,10 +131,7 @@ def test_failed_quantiles_leave_no_entry(d, monkeypatch):
 
 def test_old_metadata_loads(d, runs):
     """Files saved by an older version have no list: they load as before, whatever run they are from."""
-    meta = pickle.loads((d / "meta.pkl").read_bytes())
-    del meta["files"]
-    (d / "meta.pkl").write_bytes(pickle.dumps(meta))
-    _write_hash(d / "meta.pkl")
+    _without_file_list(d)
     _copy(QUANTILE_FILES, runs[0], d)
     assert EnergyForecastModel(d).load_failures == {}
 
@@ -281,8 +278,19 @@ def _save_until(m, monkeypatch, step: int, error: BaseException) -> tuple[bool, 
     return n >= step, False
 
 
+def _without_file_list(d) -> None:
+    """Metadata as older versions wrote it."""
+    meta = pickle.loads((d / "meta.pkl").read_bytes())
+    del meta["files"]
+    (d / "meta.pkl").write_bytes(pickle.dumps(meta))
+    _write_hash(d / "meta.pkl")
+
+
+@pytest.mark.parametrize("old_version", [False, True])
 @pytest.mark.parametrize("error", [OSError("disk full"), Stop()], ids=["error", "stop"])
-def test_interrupted_save_still_has_a_model(d, runs, tmp_path, monkeypatch, error):
+def test_interrupted_save_still_has_a_model(d, runs, tmp_path, monkeypatch, error, old_version):
+    if old_version:
+        _without_file_list(d)
     other = EnergyForecastModel(shutil.copytree(runs[0], tmp_path / "other")).model
     before = _files(d)
     monkeypatch.setattr(model_mod, "datetime", _clock(10))  # later than the snapshots of the fixture

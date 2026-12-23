@@ -1616,6 +1616,9 @@ class TestCheckSetup:
 class _FakeMqttSelf:
     """Minimal stand-in for EnergyForecast for MQTT-related method tests."""
 
+    def _mqtt_resend_soon(self):
+        pass
+
     def __init__(
         self,
         mqtt_discovery: bool = True,

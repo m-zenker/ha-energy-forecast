@@ -1820,6 +1820,7 @@ class EnergyForecastModel:
             self._appliance_signatures = signatures
             self._save_signatures()
         self._files = {}
+        self._drop_unlisted_meta()
         self._save_part("model", self._model_path, self.model)
 
         # Save regime components if present
@@ -1833,6 +1834,18 @@ class EnergyForecastModel:
                 self.load_failures.pop(part, None)
 
         self._save_meta()
+
+    def _drop_unlisted_meta(self) -> None:
+        """Delete metadata of an older version, which is already archived.
+
+        It has no list of files, so after a stop it would be used with the new model.
+        """
+        try:
+            listed = "files" in _read_pickle(self._meta_path)
+        except Exception:  # noqa: BLE001 — missing or damaged: not used at a start either
+            return
+        if not listed:
+            self._meta_path.unlink()
 
     def _save_part(self, part: str, path: Path, obj: Any, sidecar: bool = True) -> None:
         digest = storage.write_pickle(obj, path)

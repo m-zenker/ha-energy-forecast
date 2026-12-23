@@ -568,7 +568,7 @@ The `program_sensor` sub-key enables per-program appliance signatures (requires 
 
 After install you will see sensors in **Developer Tools → States** under the `sensor.energy_forecast_*` prefix. With [MQTT Discovery](#mqtt-discovery-optional) enabled they appear as a single **HA Energy Forecast** device in the entity registry.
 
-A value that is not known is shown as `unknown`, not as 0. One exception: past hours of today without a measurement still count as 0 in the total and the blocks of today. An hour without a value is left out of the hourly forecast.
+A value that is not known is shown as `unknown`, not as 0. One exception: past hours of today without a measurement still count as 0 in the total and the blocks of today. In the scenario sensors, past blocks of today are 0. An hour without a value is left out of the hourly forecast.
 
 All sensors have `unit_of_measurement: kWh` and carry `attribution`, `model_engine`, and `last_trained` attributes.
 
@@ -834,13 +834,14 @@ After such a notification, check the free space and the health of the disk. If y
 
 | Problem | What the app does |
 |---------|-------------------|
-| No successful update for 3 hours | The forecast sensors become `unavailable`, so nothing plans with an old forecast, and `get_scenario` gives no result. They return with the next successful update. |
+| No successful update for 3 hours | The forecast sensors become `unavailable`, so nothing plans with an old forecast, and `get_scenario` gives no result. They return with the next successful update; the scenario sensors return with the next `get_scenario` that publishes. With `mqtt_discovery`, a scenario also expires about 3 hours after it was published. |
 | Restart of AppDaemon | A forecast younger than 3 hours stays. An older one, or any forecast without a usable model, is `unavailable` until the first successful update. |
 | Restart of Home Assistant or the MQTT broker | With `mqtt_discovery`, all entities are sent again. After a restart of the broker, their last values follow at once; after a restart of Home Assistant, with the next update about 2 minutes later. |
 | Weather forecast not reachable | The last weather forecast is used while it is recent enough. After that, typical values replace the weather. |
 | Weather archive not reachable during a retrain | No training, because a model trained without weather would be worse. The current model stays in use. |
 | Retrain fails for any reason | The current model and everything learned with it stay unchanged. The app tries again after 6 hours, or every hour if there is no model yet. |
 | No successful retrain for 24 hours, or no model at all | One Home Assistant notification with the reason. It disappears after the next successful retrain. |
+| You go back to an older version of the app | Delete `forecast_state.json` next to `energy_history.csv` before you update again; otherwise Home Assistant can show old forecasts once. |
 | You roll back the model | For 24 hours, neither an early retrain nor a restart brings a new model. The weekly retrain and `RELOAD_ENERGY_MODEL` still do, and so does a restart if a model file cannot be used, the ML libraries have a different version than at the training of the restored model, or a retrain has failed since the rollback. |
 
 An early retrain looks only at forecasts made by the current model and needs at least 24 of them with actual consumption, so a new model is not judged by the mistakes of the previous one.

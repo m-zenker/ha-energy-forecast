@@ -10,11 +10,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **Breaking:** a value that is not known is now shown as `unknown` instead of 0. This applies to the forecast totals, blocks and bands, the model error, the accuracy sensors (some of them were `unavailable` before), the charging sensors and the scenario sensors. In the `forecast` attribute of the hourly sensor, an hour without a value is left out. Past hours of today without a measurement still count as 0 in the total of today. Check automations and templates that expect a number.
+- **Breaking:** a value that is not known is now shown as `unknown` instead of 0. This applies to the forecast totals, blocks and bands, the model error, the accuracy sensors (some of them were `unavailable` before), the charging sensors and the scenario sensors. In the `forecast` attribute of the hourly sensor, an hour without a value is left out. Past hours of today without a measurement still count as 0 in the total of today, and past blocks of today are 0 in the scenario sensors. Check automations and templates that expect a number.
 
 - **Breaking:** `shap_top_features` now holds the share of each driver from 0 to 1, and `shap_narrative` shows it in percent. Before, the numbers were labelled kWh but were not. `dashboard/shap-importance.yaml` is adapted.
 
-- **Breaking:** the charging sensor for today has the state class `total_increasing`, so Home Assistant handles its reset at midnight. If a wallbox reading later replaces a higher estimate, Home Assistant may take the drop for a reset and count that energy twice in its statistics. The one for yesterday has no state class any more, because it is not a counter; Home Assistant may offer to delete its long-term statistics.
+- **Breaking:** with `mqtt_discovery`, the charging sensor for today has the state class `total_increasing`, so Home Assistant handles its reset at midnight. If a wallbox reading later replaces a higher estimate, Home Assistant may take the drop for a reset and count that energy twice in its statistics. The one for yesterday has no state class any more, because it is not a counter; Home Assistant may offer to delete its long-term statistics.
 
 - With `mqtt_discovery`, new installations get the entity ids listed in the README, whatever the Home Assistant version. Entities that already exist keep their ids and history.
 
@@ -61,7 +61,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Every sensor is converted by its own unit.** `apps/energy_forecast/units.py`, `apps/energy_forecast/ha_data.py` — before, only the main meter was converted, and only with `energy_unit`. A solar, battery or appliance meter in Wh or MWh, and a temperature in °F, was used as if it were kWh or °C. Now every reading is converted to kWh or °C, also if the unit of a sensor changes. The import tool uses the unit of the statistics if `energy_unit` is not set. A sensor with an unusable unit, for example kW, is shown in `sensor.energy_forecast_setup_status` as `unsupported_unit`; if it is one of the main meters, there is no training and no forecast until it is corrected. With sensors in kWh and °C nothing changes.
 
-- **After the update:** histories that were stored in another unit are converted once, with a copy, a notification and a new training before the next forecast (`apps/energy_forecast/history_units.py`). `energy_unit` now counts only if it is set, and an unknown value stops the start instead of being taken as kWh.
+- **After the update:** histories that were stored in another unit are converted once, with a copy, a notification and a new training before the next forecast (`apps/energy_forecast/history_units.py`). `energy_unit` now counts only if it is set, and an unknown value stops the start instead of being taken as kWh. After a conversion, the accuracy sensors can be wrong for up to 30 days, and a rollback to a model from before it gives wrong forecasts.
 
 - `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py` — the thermal pressure sensor shows the real demand of the rooms. Before, a room whose readings had not changed for two hours counted as warm enough, and missing radiation data was replaced by a typical value. The sensor now reads the thermostats directly, leaves out rooms without a reading and is unknown if there is none. The forecast does not change.
 
@@ -77,7 +77,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py` — an update that runs across a full hour no longer loses that hour in `today`.
 
-- `apps/energy_forecast/energy_forecast.py` — the unusual-consumption sensor switches off when there are no new consumption values for 3 hours, and an outdoor temperature that is not a number or outside -60 to 60 °C is ignored.
+- `apps/energy_forecast/energy_forecast.py` — the unusual-consumption sensor switches off when there are no new consumption values for 3 hours, for example because the history cannot be read, and when the forecast becomes `unavailable`. A meter that is `unavailable` still counts as 0 kWh. Also, an outdoor temperature that is not a number or outside -60 to 60 °C is ignored.
 
 - `apps/energy_forecast/weather.py` — an SRG-SSR station number that is no longer valid is looked up again. Before, that needed a restart.
 

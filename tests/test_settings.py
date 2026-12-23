@@ -49,10 +49,12 @@ def test_one_value_works_like_a_list():
             "sub_energy_sensors": "sensor.dryer",
             "baseline_included_sensors": "sensor.dryer",
             "climate_entities": "climate.a, climate.b",
+            "presence_sensors": "person.a",
             "physics": {"room_thermostats": ROOM},
         }
     )
     assert app._drop_feature_groups == ["heating_buffer"]
+    assert app._presence_sensors == ["person.a"]
     assert app._sub_energy_sensors == ["sensor.dryer"]
     assert app._baseline_included_sensors == ["sensor.dryer"]
     assert app._climate_entities == ["climate.a", "climate.b"]
@@ -135,3 +137,17 @@ def test_entity_lists_hold_only_ids(key, attribute, value, expected):
     assert getattr(app, attribute) == expected
     skipped = [w for w in _warnings(app) if w.startswith(key) and "is not an entity id" in w]
     assert len(skipped) == (2 if 5 in value else 0)
+
+
+def test_every_module_writes_to_the_app_log():
+    """Messages of a module with its own logger would not appear in the log of the app."""
+    import importlib
+    import pkgutil
+
+    import energy_forecast
+
+    app = _start({})
+    names = [m.name for m in pkgutil.iter_modules(energy_forecast.__path__) if m.name != "energy_history_backfill"]
+    modules = [importlib.import_module(f"energy_forecast.{name}") for name in names]
+    silent = [m.__name__ for m in modules if hasattr(m, "_LOGGER") and m._LOGGER is not app.logger]
+    assert silent == []

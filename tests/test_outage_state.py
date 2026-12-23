@@ -368,6 +368,10 @@ def running(tmp_path, clock):
     app._mqtt_publish_availability("online")
     app._publish(_data(bands=True))
     app._forecast_published()
+    for callback, _ in _resend_timers(app):  # the repeat after the first discovery of the bands
+        callback({})
+    app.timers = {k: t for k, t in app.timers.items() if t[1] > 60}
+    app._mqtt_resent_at = None  # long ago
     app.sent.clear()
     return app
 
@@ -468,3 +472,43 @@ def test_initialize_listens_for_restarts():
     calls = [c.kwargs for c in app.listen_event.call_args_list if c.args == (app._mqtt_event_cb, "MQTT_MESSAGE")]
     assert calls == [{"topic": "ha/status", "namespace": "mqtt"}, {"topic": None, "namespace": "mqtt"}]
     app._mqtt_subscribe_status.assert_called_once_with()
+
+
+# ── First values of new entities, unusual consumption ────────────────────────
+
+
+def _scenario(app) -> None:
+    import pandas as pd
+
+    hours = pd.date_range(pd.Timestamp.now(tz=app._timezone).tz_localize(None).normalize(), periods=48, freq="1h")
+    app._publish_scenario_forecast(pd.DataFrame({"timestamp": hours, "predicted_kwh": 1.0, "delta_kwh": 0.0}))
+
+
+@pytest.mark.parametrize("kind", ["scenario", "bands"])
+def test_first_values_of_new_entities_are_sent_again(tmp_path, clock, kind):
+    """Home Assistant listens to a new entity only a moment after its discovery, and these values are not retained."""
+    app = App(tmp_path)
+    app._set_forecast_available(True)
+    publish = (lambda: _scenario(app)) if kind == "scenario" else (lambda: app._publish(_data(bands=True)))
+    name = "energy_forecast_scenario_today" if kind == "scenario" else "energy_forecast_today_low"
+    publish()
+    (timer,) = _resend_timers(app)
+    app.sent.clear()
+    timer[0]({})
+    assert [m for m in app.sent if m["topic"].endswith(f"/{name}/state")]
+    app.timers.clear()
+    publish()
+    assert not _resend_timers(app)  # only after the discovery
+
+
+@pytest.mark.parametrize("mqtt", [True, False])
+def test_unusual_consumption_ends_with_the_forecast(tmp_path, clock, mqtt):
+    app, name = App(tmp_path, mqtt=mqtt), "binary_sensor.energy_forecast_unusual_consumption"
+    app._publish({**_data(bands=False), "is_anomaly": True})
+    app._set_forecast_available(False)
+    if mqtt:
+        assert [m["payload"] for m in app.sent if "/binary_sensor/" in m["topic"] and m["topic"].endswith("/state")][
+            -1
+        ] == "OFF"
+    else:
+        assert app.states[name] == "off"
