@@ -10,11 +10,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **Breaking:** a value that is not known is now shown as `unknown` instead of 0. This applies to the forecast totals, blocks and bands, the model error, the accuracy sensors (some of them were `unavailable` before), the charging sensors and the scenario sensors. In the `forecast` attribute of the hourly sensor, an hour without a value is left out. Check automations and templates that expect a number.
+- **Breaking:** a value that is not known is now shown as `unknown` instead of 0. This applies to the forecast totals, blocks and bands, the model error, the accuracy sensors (some of them were `unavailable` before), the charging sensors and the scenario sensors. In the `forecast` attribute of the hourly sensor, an hour without a value is left out. Past hours of today without a measurement still count as 0 in the total of today. Check automations and templates that expect a number.
 
 - **Breaking:** `shap_top_features` now holds the share of each driver from 0 to 1, and `shap_narrative` shows it in percent. Before, the numbers were labelled kWh but were not. `dashboard/shap-importance.yaml` is adapted.
 
-- **Breaking:** the charging sensor for today has the state class `total_increasing`, so Home Assistant handles its reset at midnight. The one for yesterday has no state class any more, because it is not a counter; Home Assistant may offer to delete its long-term statistics.
+- **Breaking:** the charging sensor for today has the state class `total_increasing`, so Home Assistant handles its reset at midnight. If a wallbox reading later replaces a higher estimate, Home Assistant may take the drop for a reset and count that energy twice in its statistics. The one for yesterday has no state class any more, because it is not a counter; Home Assistant may offer to delete its long-term statistics.
 
 - With `mqtt_discovery`, new installations get the entity ids listed in the README, whatever the Home Assistant version. Entities that already exist keep their ids and history.
 
@@ -51,7 +51,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `apps/energy_forecast/model.py`, `apps/energy_forecast/energy_forecast.py` — on the day the clocks go forward, the hour that does not exist is no longer part of the forecast. It added about an hour of consumption to that day. A scheduled appliance run across the change now covers the right hours.
 
-- `apps/energy_forecast/ha_data.py`, `apps/energy_forecast/weather.py`, `apps/energy_forecast/const.py` — excluded ranges and SRG-SSR forecasts around a clock change work with pandas 2 as well as pandas 3.
+- `apps/energy_forecast/ha_data.py`, `apps/energy_forecast/weather.py`, `apps/energy_forecast/const.py` — excluded ranges and SRG-SSR forecasts around a clock change work with pandas 2 as well as pandas 3, and so do appliances with a `program_sensor`.
 
 - `apps/energy_forecast/energy_forecast.py` — if pandas or numpy is missing, the setup status sensor says so. Before, the app failed to load without a message in Home Assistant.
 

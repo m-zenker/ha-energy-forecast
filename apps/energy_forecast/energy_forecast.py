@@ -580,11 +580,10 @@ def _listen_mqtt(app: Any) -> None:
 
 def _start_without_pandas(app: Any) -> None:
     """Show that pandas or numpy is missing and take the forecast away; no timer or service is started."""
-    app._forecast_available = False
+    app._set_forecast_available(False)  # before the app goes online, so that no old forecast is shown in between
     if app._mqtt_discovery:
         app._mqtt_publish_all_discovery()
         app._mqtt_publish_availability("online")
-        app._mqtt_publish_availability("offline", "forecast/")
         _listen_mqtt(app)
     app._check_setup()
     app._publish_unavailable()
@@ -662,10 +661,10 @@ class EnergyForecast(hass.Hass):
                     self._program_sensors[_eid] = str(_item["program_sensor"])
             else:
                 _LOGGER.warning("sub_energy_sensors: unrecognized item %r — skipping", _item)
-        self._baseline_included_sensors: list[str] = settings.as_list(self.args.get("baseline_included_sensors"))
+        self._baseline_included_sensors: list[str] = settings.entity_ids(self.args, "baseline_included_sensors")
         _sub_prefixes = {self._sub_sensor_prefix(e) for e in self._sub_energy_sensors}
         for _eid in self._baseline_included_sensors:
-            if self._sub_sensor_prefix(str(_eid)) not in _sub_prefixes:
+            if self._sub_sensor_prefix(_eid) not in _sub_prefixes:
                 _LOGGER.warning("baseline_included_sensors: %s is not in sub_energy_sensors, so it has no effect", _eid)
         # Optional away / vacation mode entities:
         # away_mode_entity    — input_boolean whose "on" state marks a vacation period
@@ -707,7 +706,7 @@ class EnergyForecast(hass.Hass):
         # dhw_buffer_sensor: entity ID for DHW temperature sensor
         # heating_system_active_entity: binary sensor to verify "heating off" periods for Tau
         # climate_room_areas: optional {entity_id: m²} map for area-weighted thermal pressure
-        self._climate_entities: list[str] = settings.as_list(self.args.get("climate_entities"))
+        self._climate_entities: list[str] = settings.entity_ids(self.args, "climate_entities")
         self._dhw_buffer_sensor: str | None = self.args.get("dhw_buffer_sensor") or None
         self._heating_active_entity: str | None = self.args.get("heating_system_active_entity") or None
         self._climate_room_areas: dict[str, float] = self._parse_room_areas(self.args.get("climate_room_areas") or {})
@@ -4255,7 +4254,12 @@ class EnergyForecast(hass.Hass):
 
         # ── EV kWh from actuals ───────────────────────────────────────────────
         if full_actuals is not None and not full_actuals.empty:
-            result["ev_today"] = result["ev_yesterday"] = 0.0
+            # 0 only for a day with actuals; for today also while the newest ones are from just before midnight.
+            hours = pd.to_datetime(full_actuals["timestamp"]).values.astype("datetime64[ns]")
+            if hours.max() >= today_np or now_np - hours.max() <= np.timedelta64(ANOMALY_MAX_AGE_H, "h"):
+                result["ev_today"] = 0.0
+            if ((hours >= yesterday_np) & (hours < today_np)).any():
+                result["ev_yesterday"] = 0.0
             if ev_actuals_df is not None and not ev_actuals_df.empty:
                 ev_rows = ev_actuals_df[ev_actuals_df["kwh"] > 0].copy()
                 # Hours outside the wallbox history come from threshold detection (charger power, not gross).
@@ -4276,12 +4280,10 @@ class EnergyForecast(hass.Hass):
                 ev_vals = np.minimum(ev_rows["gross_kwh"].values, self._ev_charger_kw).astype(float)
 
             if len(ev_vals):
-
-                def _ev_sum(s, e):
-                    return round(float(np.sum(ev_vals[(ev_times >= s) & (ev_times < e)])), 3)
-
-                result["ev_today"] = _ev_sum(today_np, tomorrow_np)
-                result["ev_yesterday"] = _ev_sum(yesterday_np, today_np)
+                for key, s, e in (("ev_today", today_np, tomorrow_np), ("ev_yesterday", yesterday_np, today_np)):
+                    in_day = (ev_times >= s) & (ev_times < e)
+                    if in_day.any():
+                        result[key] = round(float(np.sum(ev_vals[in_day])), 3)
 
         return result
 

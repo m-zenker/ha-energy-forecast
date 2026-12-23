@@ -27,6 +27,8 @@ class Hass:
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
+        if name == "entity_exists":
+            return lambda entity: True
         return lambda *a, **k: calls.append([name, [str(x) for x in a], {n: str(v) for n, v in k.items()}])
 
 
@@ -63,7 +65,8 @@ def test_missing_pandas_is_reported(mode, blocked):
         status = states["sensor.energy_forecast_setup_status"]
         assert status["state"] == "missing_packages"
         assert all(name in status["attributes"] for name in blocked.split(","))
-        assert states["sensor.energy_forecast_today"]["state"] == "unavailable"
+        for name in ("today", "hourly", "today_06_09", "tomorrow_low", "thermal_pressure_net", "scenario_today"):
+            assert states[f"sensor.energy_forecast_{name}"]["state"] == "unavailable"
         return
     sent = [(c[2]["topic"], c[2]["payload"]) for c in calls if c[1] == ["mqtt/publish"]]
     base = "homeassistant/energy_forecast"
@@ -73,5 +76,7 @@ def test_missing_pandas_is_reported(mode, blocked):
     assert set(blocked.split(",")) <= set(listed)
     assert last[f"{base}/availability"] == "online"
     assert last[f"{base}/forecast/availability"] == "offline"
+    topics = [topic for topic, _ in sent]  # first the forecast away, then the app there
+    assert topics.index(f"{base}/forecast/availability") < topics.index(f"{base}/availability")
     assert "homeassistant/sensor/energy_forecast_setup_status/config" in last
     assert "listen_event" in names  # the messages are sent again when the broker comes back

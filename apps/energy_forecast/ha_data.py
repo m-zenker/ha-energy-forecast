@@ -925,6 +925,9 @@ def _resolve_programs_for_series(
     # to raise "Incompatible merge dtype" in pandas 3.x.
     left = pd.DataFrame({"timestamp": pd.to_datetime(timestamps)}).sort_values("timestamp").reset_index(drop=True)
     right = prog_df[["timestamp", "program"]].sort_values("timestamp")
+    # pandas 2 merges only equal time resolutions; the result holds no times.
+    left["timestamp"] = left["timestamp"].astype("datetime64[ns]")
+    right["timestamp"] = right["timestamp"].astype("datetime64[ns]")
 
     # Primary: backward LVFC
     merged_back = pd.merge_asof(left, right, on="timestamp", direction="backward")

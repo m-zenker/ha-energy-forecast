@@ -19,6 +19,21 @@ def as_list(value: Any) -> list:
     return [item for item in value if item is not None and item != ""]
 
 
+def entity_ids(args: dict, name: str) -> list[str]:
+    """The entity ids in the list setting *name*; also from ``entity_id: …`` entries and from ``the.id:`` keys."""
+    ids: list[str] = []
+    for item in as_list(args.get(name)):
+        if isinstance(item, dict):
+            found = [item["entity_id"]] if "entity_id" in item else [key for key in item if "." in str(key)]
+        else:
+            found = [item]
+        found = [entity for entity in found if isinstance(entity, str)]
+        if not found:
+            _LOGGER.warning("%s: %r is not an entity id — skipping", name, item)
+        ids += found
+    return ids
+
+
 def physics_enabled(args: dict) -> bool:
     """A physics block turns the model on, also a blank one; false turns it off, like any value that is no block."""
     if "physics" not in args:

@@ -146,6 +146,10 @@ def test_srg_mixed_offsets():
         (["2026-03-29 00:00", "2026-03-29 01:00", "2026-03-29 03:00"], LOCAL),  # no offset: already local
         ([None, *MIXED[1:]], [pd.NaT, *LOCAL[1:]]),
         ([], []),
+        (
+            [pd.Timestamp("2026-03-29 00:00"), *MIXED[1:]],
+            [pd.Timestamp("2026-03-29 01:00"), *LOCAL[1:]],
+        ),  # taken as UTC
     ],
 )
 def test_strip_tz(stamps, expected):

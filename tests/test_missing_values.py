@@ -118,3 +118,32 @@ def test_charging_is_only_zero_if_the_actuals_were_read(actuals, expected):
     fake._ev_threshold, fake._ev_charger_kw = 7.0, 9.0
     result = EnergyForecast._aggregate(fake, predictions, actuals, None)
     assert (result["ev_today"], result["ev_yesterday"]) == (expected, expected)
+
+
+@pytest.mark.parametrize(
+    "now, last_actual, today, yesterday",
+    [
+        ("15:00", "today 14:00", 0.0, 0.0),
+        ("00:30", "yesterday 23:00", 0.0, 0.0),  # the reset at midnight
+        ("15:00", "yesterday 20:00", None, 0.0),
+        ("15:00", "two days ago", None, None),
+    ],
+)
+def test_charging_is_unknown_on_a_day_without_actuals(now, last_actual, today, yesterday):
+    from tests.test_energy_forecast import _FakeSelf
+
+    end = {
+        "today 14:00": "2026-12-23 14:00",
+        "yesterday 23:00": "2026-12-22 23:00",
+        "yesterday 20:00": "2026-12-22 20:00",
+        "two days ago": "2026-12-21 12:00",
+    }[last_actual]
+    actuals = pd.DataFrame({"timestamp": pd.date_range(end=end, periods=48, freq="1h"), "gross_kwh": 0.5})
+    start = pd.Timestamp(f"2026-12-23 {now}")
+    predictions = pd.DataFrame(
+        {"timestamp": pd.date_range(start.floor("1h"), periods=48, freq="1h"), "predicted_kwh": 1.0}
+    )
+    fake = _FakeSelf()
+    fake._ev_threshold, fake._ev_charger_kw = 7.0, 9.0
+    result = EnergyForecast._aggregate(fake, predictions, actuals, None, now_aware=start.tz_localize("Europe/Zurich"))
+    assert (result["ev_today"], result["ev_yesterday"]) == (today, yesterday)

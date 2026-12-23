@@ -115,3 +115,23 @@ def test_swapped_heating_thresholds_stop_the_start():
 def test_valid_heating_thresholds(on, off):
     app = _start({"heating_temp_on": on, "heating_temp_off": off})
     assert (app._heating_temp_on_cfg, app._heating_temp_off_cfg) == (on, off)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ({"entity_id": "climate.a"}, ["climate.a"]),
+        ([{"entity_id": "climate.a"}, "climate.b"], ["climate.a", "climate.b"]),
+        ({"climate.a": None, "climate.b": None}, ["climate.a", "climate.b"]),
+        (["climate.a", 5, {"name": "x"}], ["climate.a"]),
+    ],
+)
+@pytest.mark.parametrize(
+    "key, attribute",
+    [("climate_entities", "_climate_entities"), ("baseline_included_sensors", "_baseline_included_sensors")],
+)
+def test_entity_lists_hold_only_ids(key, attribute, value, expected):
+    app = _start({key: value})
+    assert getattr(app, attribute) == expected
+    skipped = [w for w in _warnings(app) if w.startswith(key) and "is not an entity id" in w]
+    assert len(skipped) == (2 if 5 in value else 0)
