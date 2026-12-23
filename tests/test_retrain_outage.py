@@ -387,6 +387,23 @@ def test_early_retrain_comes_before_the_prediction(tmp_path, monkeypatch, outage
     assert events == (["predict"] if outage else ["retrain", "predict"])
 
 
+def test_prediction_uses_the_heating_rules_of_the_new_model(tmp_path, monkeypatch):
+    """An early retrain also learns new heating thresholds."""
+    from tests.test_energy_forecast import TestUpdateSensorsWeatherOutage as Setup
+
+    helper = Setup()
+    stub = helper._setup(tmp_path, monkeypatch, helper._good_frame())
+    stub._heating_thresholds = SimpleNamespace(label_source="meter", version="old")
+    stub._heating_season_attr = lambda: None
+    stub._maybe_adaptive_retrain = lambda actuals: setattr(stub._heating_thresholds, "version", "new")
+    stub._build_heating_active_projection = lambda *a: (stub._heating_thresholds.version, 21.0, 17.0)
+    seen = {}
+    real = stub._ml_model.predict
+    stub._ml_model.predict = lambda *a, **k: seen.update(k) or real(*a, **k)
+    EnergyForecast._update_sensors(stub)
+    assert seen["heating_active_series"] == "new"
+
+
 def test_cancel_works_with_every_appdaemon_version():
     """4.2 knows no `silent` argument."""
     source = open(ef_mod.__file__).read()

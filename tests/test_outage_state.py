@@ -39,6 +39,7 @@ class App:
         self._mqtt_last: dict = {}
         self._mqtt_resent_at = self._mqtt_resend_timer = None
         self.subscribed: list[str] = []
+        self.broker_answer: object = (0, 1)  # accepted; None while the broker is away
 
     def __getattr__(self, name):
         try:
@@ -52,6 +53,7 @@ class App:
             return
         assert service == "mqtt/publish"
         self.sent.append(kwargs)
+        return self.broker_answer
 
     def set_state(self, entity, state, **kwargs):
         self.existing.add(entity)
@@ -140,6 +142,36 @@ def test_start_clears_retained_forecasts(tmp_path, clock):
     app._restore_forecast_state()
     cleared = {m["topic"] for m in app.sent if m["payload"] == "" and m["retain"] is True}
     assert cleared == {f"homeassistant/energy_forecast/sensor/{uid}/state" for uid in FORECAST_ENTITIES}
+
+
+class PahoAnswer:
+    """The MQTT library answers with an object like this, which is not a tuple."""
+
+    def __init__(self, *values):
+        self.values = values
+
+    def __getitem__(self, index):
+        return self.values[index]
+
+
+@pytest.mark.parametrize(
+    "answer, again", [(PahoAnswer(0, 1), False), (None, True), (PahoAnswer(4, 1), True), ("ERR", True), ({}, True)]
+)
+def test_retained_forecasts_are_cleared_until_it_worked_once(tmp_path, clock, answer, again):
+    """An empty message makes the hourly sensor unknown, so a normal start must not send one."""
+    first = App(tmp_path)
+    first.broker_answer = answer
+    first._restore_forecast_state()
+    second = App(tmp_path)
+    second._restore_forecast_state()
+    assert any(m["payload"] == "" for m in second.sent) is again
+
+
+def test_old_forecast_is_unavailable_before_its_state_is_cleared(tmp_path, clock):
+    """Home Assistant may take any message as a sign of life."""
+    app = App(tmp_path)
+    app._restore_forecast_state()
+    assert (app.sent[0]["topic"], app.sent[0]["payload"]) == (FORECAST_TOPIC, "offline")
 
 
 def test_initialize_restores_state_before_the_app_goes_online():

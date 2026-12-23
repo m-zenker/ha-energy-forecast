@@ -1021,11 +1021,20 @@ class EnergyForecast(hass.Hass):
 
     # ── MQTT Discovery ────────────────────────────────────────────────────────
 
-    def _mqtt_send(self, topic: str, payload: str, retain: bool = True) -> None:
-        """Publish one message and remember the last one of each topic for _mqtt_resend()."""
+    def _mqtt_send(self, topic: str, payload: str, retain: bool = True) -> bool:
+        """Publish one message and remember the last one of each topic for _mqtt_resend().
+
+        True if AppDaemon confirms that the broker connection took it; not every version tells.
+        """
         if payload:
             self._mqtt_last[topic] = (payload, retain)
-        self.call_service("mqtt/publish", topic=topic, payload=payload, retain=retain, namespace=self._mqtt_namespace)
+        result = self.call_service(
+            "mqtt/publish", topic=topic, payload=payload, retain=retain, namespace=self._mqtt_namespace
+        )
+        try:
+            return bool(result[0] == 0)  # the MQTT library's (result code, message number)
+        except (TypeError, LookupError):
+            return False
 
     def _mqtt_subscribe_status(self) -> None:
         try:
@@ -1432,21 +1441,28 @@ class EnergyForecast(hass.Hass):
         self._retrain_failed_since = _saved_time(saved, "retrain_failed_since")
         self._rolled_back_at = _saved_time(saved, "rolled_back_at")
         self._mqtt_intervals_discovered = saved.get("bands") is True
-        if self._mqtt_discovery:
-            self._mqtt_clear_retained_forecasts()
         age = self._forecast_age_s()
         current = self._ml_model.model is not None and age is not None and 0 <= age < _FORECAST_MAX_AGE_S
         self._set_forecast_available(current)
+        if self._mqtt_discovery and saved.get("retained_cleared") is not True:
+            self._mqtt_clear_retained_forecasts()
         if current:
             self._start_forecast_timer(_FORECAST_MAX_AGE_S - age)
 
     def _mqtt_clear_retained_forecasts(self) -> None:
-        """Remove the states that older versions retained: the broker would send them as if they were new."""
+        """Remove the states that older versions retained: the broker would send them as if they were new.
+
+        Done once, because an empty message also makes a sensor lose its value until the next update.
+        """
+        done = True
         for unique_id in FORECAST_ENTITIES:
             try:
-                self._mqtt_send(f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state", "")
+                done &= self._mqtt_send(f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state", "")
             except Exception as exc:  # noqa: BLE001
+                done = False
                 _LOGGER.warning("MQTT clear publish failed for %s: %s", unique_id, exc)
+        if done:
+            self._update_forecast_state(retained_cleared=True)
 
     def _forecast_age_s(self) -> float | None:
         """Seconds since the last successful update; None if there was none."""
@@ -1774,6 +1790,9 @@ class EnergyForecast(hass.Hass):
         try:
             if self._cached_forecast_df is None:
                 _LOGGER.warning("get_scenario called before first forecast cycle")
+                return
+            if self._forecast_available is False:
+                _LOGGER.warning("get_scenario: no current forecast, its inputs are too old")
                 return
 
             schedule = kwargs.get("schedule", {})
@@ -2730,18 +2749,6 @@ class EnergyForecast(hass.Hass):
         # fresh every hourly cycle, independent of the weekly/adaptive retrain ──
         self._fetch_physics_sensor_histories(recent_only=True, dhw_df=dhw_recent)
 
-        # ── Heating active projection (setpoint hysteresis) ──────────────────
-        heating_active_series = None
-        heating_setpoint_on = None
-        heating_setpoint_off = None
-        if self._heating_active_entity or self._heating_thresholds.label_source == "meter":
-            try:
-                heating_active_series, heating_setpoint_on, heating_setpoint_off = (
-                    self._build_heating_active_projection(forecast_df, climate_recent, sub_sensors_recent, now_ts)
-                )
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.warning("Heating active projection failed: %s", exc)
-
         # ── Hand-configured known-bad date ranges (hardware faults, etc.) ────
         # Applied to recent_actuals (feeds lag/rolling features for live
         # prediction) so an active fault doesn't feed the model corrupted
@@ -2767,6 +2774,18 @@ class EnergyForecast(hass.Hass):
             )
             self._maybe_adaptive_retrain(_actuals_for_retrain)
         model = self._ml_model  # one model for the whole update; a retrain may replace it meanwhile
+
+        # ── Heating active projection (after an early retrain, which learns new thresholds) ──────────────────
+        heating_active_series = None
+        heating_setpoint_on = None
+        heating_setpoint_off = None
+        if self._heating_active_entity or self._heating_thresholds.label_source == "meter":
+            try:
+                heating_active_series, heating_setpoint_on, heating_setpoint_off = (
+                    self._build_heating_active_projection(forecast_df, climate_recent, sub_sensors_recent, now_ts)
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("Heating active projection failed: %s", exc)
 
         # Cache inputs for scenario/what-if API (Stage 4)
         self._cached_forecast_df = forecast_df

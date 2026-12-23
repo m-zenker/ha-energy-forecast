@@ -35,7 +35,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Old forecasts no longer look current.** `apps/energy_forecast/energy_forecast.py` — the forecast sensors become `unavailable` after 3 hours without a successful update, and after a restart if the last forecast is older than that or no model can be used. Automations that read these sensors should handle `unavailable`.
 
-- `apps/energy_forecast/energy_forecast.py` — with `mqtt_discovery`, all entities and values are sent again after a restart of Home Assistant or the MQTT broker. Before, some stayed missing until AppDaemon restarted.
+- `apps/energy_forecast/energy_forecast.py` — with `mqtt_discovery`, all entities are sent again after a restart of Home Assistant or the MQTT broker. Before, some stayed missing until AppDaemon restarted.
 
 - **A failed retrain no longer changes anything.** `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py`, `apps/energy_forecast/physics.py` — a retrain works on a copy, and the app switches to the new model only when it is complete. Before, a failed one could already have changed the hot-water calibration and the heating thresholds.
 

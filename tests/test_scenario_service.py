@@ -59,6 +59,17 @@ class TestGetScenarioCb:
         assert any("before first" in r.message for r in caplog.records), "Expected a WARNING log when cache is None"
         app.fire_event.assert_not_called()
 
+    def test_expired_forecast_gives_no_scenario(self, caplog):
+        """The cached inputs are as old as the forecast that is no longer shown."""
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        app = _make_app(cached_df=_make_baseline_df())
+        app._forecast_available = False
+        EnergyForecast._get_scenario_cb(app, "homeassistant", "energy_forecast", "get_scenario", {"publish": True})
+        assert "no current forecast" in caplog.text
+        app._ml_model.predict_scenario.assert_not_called()
+        app.fire_event.assert_not_called()
+
     def test_fires_result_event_with_forecast(self):
         """With valid cache, fire_event should be called with 'forecast' payload."""
         from energy_forecast.energy_forecast import EnergyForecast
