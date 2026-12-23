@@ -5069,6 +5069,8 @@ class _FakeRetrain:
         self._heating_active_entity = None
         self._ml_model = MagicMock()
         self._ml_model.last_trained = datetime.min  # matches EnergyForecastModel's real default
+        self._ml_model.clone_for_training.return_value = self._ml_model
+        self._ml_model.train.return_value = True
         self._weight_halflife = 90.0
         self._holiday_canton = None
         self._holiday_country = "CH"
@@ -5498,7 +5500,7 @@ class _FakeUpdateSensors:
     # (energy_forecast.py:2267-2268) before touching self._lock/_retrain, and
     # _save_pred_history() writes through the PRED_HISTORY_PATH module global
     # that _patch_update_sensors_deps() redirects into tmp_path.
-    def _publish_thermal_pressure(self):
+    def _publish_thermal_pressure(self, model=None):
         from energy_forecast.energy_forecast import EnergyForecast
 
         return EnergyForecast._publish_thermal_pressure(self)
@@ -5524,7 +5526,7 @@ class _FakeUpdateSensors:
 
         return EnergyForecast._aggregate(self, *args, **kwargs)
 
-    def _publish(self, data):
+    def _publish(self, data, model=None):
         from energy_forecast.energy_forecast import EnergyForecast
 
         return EnergyForecast._publish(self, data)
@@ -6522,7 +6524,7 @@ class TestUpdateSensorsWeatherOutage:
 
         stub = self._setup(tmp_path, monkeypatch, self._good_frame())
 
-        def boom(data):
+        def boom(data, model=None):
             raise RuntimeError("publish failed")
 
         stub._publish = boom

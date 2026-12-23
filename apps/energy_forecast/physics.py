@@ -209,6 +209,10 @@ def _usable_override(date_str: Any, hour: Any, target_c: Any) -> bool:
         return False
 
 
+# The part of the schedule that calibrate() learns from the tank temperature.
+_LEARNED_SCHEDULE_KEYS = ("T_dhw_upper", "T_dhw_lower", "T_legionella", "legionella_dow", "legionella_hour")
+
+
 class ThermalPhysicsModel:
     """DHW tank / override / open-window model (no space-heating model).
 
@@ -237,6 +241,33 @@ class ThermalPhysicsModel:
     _calib_unread = False
     _schedule_unread = False
     _pending_commits: tuple[tuple[dict, str], ...] = ()  # (override, time) committed in the meantime
+    _writes_files = True  # False for the copy that a retrain works on
+
+    def clone_for_training(self) -> ThermalPhysicsModel:
+        """Return an independent copy that writes no files; adopt_calibration() takes over its result."""
+        clone = copy.deepcopy(self)
+        clone._writes_files = False
+        return clone
+
+    def adopt_calibration(self, trained: ThermalPhysicsModel) -> None:
+        """Take over what *trained* learned, and save it.
+
+        Commits made since the copy stay: only the learned keys of the schedule are taken over.
+        """
+        self._tau_hours = trained._tau_hours
+        if trained._calib.get("calibrated_at") == self._calib.get("calibrated_at"):
+            return  # this training had no calibration
+        self._calib = copy.deepcopy(trained._calib)
+        self._calib_unread = trained._calib_unread
+        with self._schedule_lock:
+            if self._schedule_unread:
+                self._load_schedule()
+            self._schedule.update({key: trained._schedule[key] for key in _LEARNED_SCHEDULE_KEYS})
+            try:
+                self._save_calibration()
+                self._save_schedule()
+            except OSError as exc:
+                _LOGGER.warning(f"Physics calibration not saved: {exc}")
 
     def __getstate__(self) -> dict:
         """State for deepcopy and pickle: without the lock, and with a schedule no commit is changing."""
@@ -282,7 +313,13 @@ class ThermalPhysicsModel:
             self._schedule_unread = False
             self._pending_commits = ()
 
+    def _save_calibration(self) -> None:
+        if self._writes_files and not self._calib_unread:
+            storage.write_json(self._calib, self._calibration_path, indent=2)
+
     def _save_schedule(self) -> None:
+        if not self._writes_files:
+            return
         if self._schedule_unread:
             _LOGGER.warning("DHW schedule not saved: the saved file cannot be read. It is saved with a later change.")
             return
@@ -956,8 +993,7 @@ class ThermalPhysicsModel:
                 self._calib["UA_dhw"] = ua_dhw
 
             self._calib["calibrated_at"] = pd.Timestamp.now().isoformat()
-            if not self._calib_unread:
-                storage.write_json(self._calib, self._calibration_path, indent=2)
+            self._save_calibration()
 
             with self._schedule_lock:
                 if self._schedule_unread:

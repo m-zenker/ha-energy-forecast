@@ -33,6 +33,7 @@ Persistence:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -386,6 +387,17 @@ class EnergyForecastModel:
 
     # ── Public API ────────────────────────────────────────────────────────────
 
+    def clone_for_training(self) -> EnergyForecastModel:
+        """Return a copy that train() can change while this one keeps serving forecasts.
+
+        Fitted estimators are shared: a training replaces them, it never changes them.
+        """
+        clone = copy.copy(self)
+        for name, value in self.__dict__.items():
+            if isinstance(value, dict | list | set):
+                setattr(clone, name, copy.copy(value))
+        return clone
+
     def train(
         self,
         energy_df: pd.DataFrame,  # naive timestamps, cols: timestamp, gross_kwh
@@ -411,7 +423,7 @@ class EnergyForecastModel:
         regime_mode: str = "soft_oof",  # "soft_oof": out-of-fold probabilities (#110); "hard": true daily labels
         regime_oof_cv: str = "blocked",  # soft_oof folds: "blocked" (contiguous, default) | "shuffled" (backtest only)
         drop_features: Sequence[str] = (),  # feature names to leave out of the model (#120); default: none
-    ) -> None:
+    ) -> bool:
         """Train/retrain the model on historical data."""
         import numpy as np
         import pandas as pd
@@ -811,7 +823,7 @@ class EnergyForecastModel:
 
         if len(df) < MIN_TRAINING_ROWS:
             _LOGGER.warning("Only %d clean rows — skipping (need ≥%d)", len(df), MIN_TRAINING_ROWS)
-            return
+            return False
 
         # ── Store medians for NaN-filling at predict time ───────────────────
         feature_medians = {col: float(df[col].median()) for col in feature_cols if col in df.columns}
@@ -1063,6 +1075,7 @@ class EnergyForecastModel:
             self._model_q10 = None
             self._model_q90 = None
             self._delete_quantile_files()
+        return True
 
     def _prepare_prediction_X(
         self,

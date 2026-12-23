@@ -52,12 +52,14 @@ def _run_retrain(tmp_path, monkeypatch, train):
 
 
 def test_skipped_training_keeps_the_adaptive_cooldown(tmp_path, monkeypatch):
-    """train() returns without training below MIN_TRAINING_ROWS; the 24 h cooldown must survive that."""
-    stub = _run_retrain(tmp_path, monkeypatch, lambda s: None)
+    """train() returns False without training below MIN_TRAINING_ROWS; the 24 h cooldown must survive that."""
+    stub = _run_retrain(tmp_path, monkeypatch, lambda s: False)
     assert stub._last_adaptive_retrain == pd.Timestamp("2024-06-01 12:00")
 
 
 def test_completed_training_moves_the_adaptive_cooldown(tmp_path, monkeypatch):
-    stub = _run_retrain(tmp_path, monkeypatch, lambda s: setattr(s._ml_model, "last_trained", datetime(2024, 7, 1)))
+    stub = _run_retrain(
+        tmp_path, monkeypatch, lambda s: setattr(s._ml_model, "last_trained", datetime(2024, 7, 1)) is None
+    )
     assert stub._last_adaptive_retrain == stub._last_trained_local()
     assert stub._last_adaptive_retrain > pd.Timestamp("2024-06-30")

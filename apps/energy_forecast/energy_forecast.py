@@ -350,7 +350,7 @@ def _capture_retrain_inputs(app, train_kwargs: dict) -> str | None:
         return None
 
 
-def _snapshot_predict_inputs(app, predict_kwargs: dict, now_local) -> dict | None:
+def _snapshot_predict_inputs(app, predict_kwargs: dict, now_local, model=None) -> dict | None:
     """Deep-copy the raw predict inputs before the model touches them (flag-gated; never raises)."""
     if not app._capture_inputs:
         return None
@@ -361,7 +361,7 @@ def _snapshot_predict_inputs(app, predict_kwargs: dict, now_local) -> dict | Non
             "physics_model": copy.deepcopy(physics) if physics is not None else None,
             "now_local": now_local,
             # Bookkeeping only: stripped in _write_predict_capture, never part of the pickled payload.
-            "_served_last_trained": str(app._ml_model.last_trained),
+            "_served_last_trained": str((app._ml_model if model is None else model).last_trained),
             "_retrain_running_at_snapshot": bool(app._retrain_running),
         }
     except Exception as exc:
@@ -2307,18 +2307,17 @@ class EnergyForecast(hass.Hass):
         learned_thresholds = heating_season.learn_thresholds(
             heating_label, heating_season.daily_mean_temp(weather_df), heating_label_source
         )
-        self._heating_thresholds = heating_season.resolve_thresholds(
+        new_thresholds = heating_season.resolve_thresholds(
             self._heating_temp_on_cfg, self._heating_temp_off_cfg, learned_thresholds
         )
-        heating_season.save_thresholds(self._heating_thresholds, self._heating_thresholds_path)
         _LOGGER.info(
             "Heating season: on < %.1f °C, off > %.1f °C daily mean (%s, label=%s, %d days, mismatch=%s)",
-            self._heating_thresholds.on_below,
-            self._heating_thresholds.off_above,
-            self._heating_thresholds.source,
-            self._heating_thresholds.label_source,
-            self._heating_thresholds.n_days,
-            self._heating_thresholds.mismatch_rate,
+            new_thresholds.on_below,
+            new_thresholds.off_above,
+            new_thresholds.source,
+            new_thresholds.label_source,
+            new_thresholds.n_days,
+            new_thresholds.mismatch_rate,
         )
         heating_feature_df = (
             heating_season.heating_feature_df(
@@ -2333,6 +2332,9 @@ class EnergyForecast(hass.Hass):
         # ── Physics: fetch DHW tank / heating buffer histories ──
         self._fetch_physics_sensor_histories(dhw_df=dhw_df)
 
+        # Work on copies: an update in the meantime, or after a failure, sees the old model complete.
+        new_model = self._ml_model.clone_for_training()
+        new_physics = self._physics_model.clone_for_training() if self._physics_model is not None else None
         train_kwargs = dict(
             energy_df=baseline_df,
             weather_df=weather_df,
@@ -2351,19 +2353,24 @@ class EnergyForecast(hass.Hass):
             room_areas=self._climate_room_areas or None,
             enable_regimes=self._enable_regimes,
             regime_count=self._regime_count,
-            physics_model=self._physics_model,
+            physics_model=new_physics,
             heating_buffer_temp_df=self._physics_heating_buffer_df,
             heating_feature_df=heating_feature_df,
             drop_features=self._drop_features,
         )
         capture_id = _capture_retrain_inputs(self, train_kwargs)
-        trained_before = self._ml_model.last_trained
-        self._ml_model.train(**train_kwargs)
+        trained = new_model.train(**train_kwargs)
+        if trained:
+            self._ml_model = new_model
+            if new_physics is not None:
+                self._physics_model.adopt_calibration(new_physics)
         if capture_id is not None:
             _finish_retrain_capture(self, capture_id)
-        if self._ml_model.last_trained != trained_before:
+        if trained:
             _LOGGER.info("Retrained. MAE: %s", self._ml_model.last_mae)
             self._last_adaptive_retrain = self._last_trained_local()
+            self._heating_thresholds = new_thresholds
+            heating_season.save_thresholds(new_thresholds, self._heating_thresholds_path)
         else:  # train() skipped (too few clean rows): keep the cooldown the caller set
             _LOGGER.info("Training skipped, the previous model stays in use.")
 
@@ -2381,6 +2388,8 @@ class EnergyForecast(hass.Hass):
     def _update_sensors(self, *, after_retrain: bool = False) -> None:
         import numpy as np
         import pandas as pd
+
+        model = self._ml_model  # one model for the whole update; a retrain may replace it meanwhile
 
         # ── Fetch weather forecast ────────────────────────────────────────────
         forecast_df = weather.fetch_forecast(
@@ -2645,13 +2654,13 @@ class EnergyForecast(hass.Hass):
             "setpoint_off": heating_setpoint_off,
             "heating_buffer_temp_recent": self._physics_heating_buffer_df,
         }
-        _capture_snapshot = _snapshot_predict_inputs(self, predict_kwargs, now_ts)
-        _prepared = self._ml_model._prepare_prediction_X(
+        _capture_snapshot = _snapshot_predict_inputs(self, predict_kwargs, now_ts, model)
+        _prepared = model._prepare_prediction_X(
             **predict_kwargs,
         )
-        _regime_info = dict(getattr(self._ml_model, "_last_regime_info", None) or {})
+        _regime_info = dict(getattr(model, "_last_regime_info", None) or {})
 
-        predictions = self._ml_model.predict(
+        predictions = model.predict(
             **predict_kwargs,
             _prepared=_prepared,
         )
@@ -2706,9 +2715,9 @@ class EnergyForecast(hass.Hass):
                     + _override_delta.reindex(pd.DatetimeIndex(predictions["timestamp"])).fillna(0.0).to_numpy(),
                 )
 
-        self._publish_thermal_pressure()
+        self._publish_thermal_pressure(model)
 
-        intervals = self._ml_model.predict_intervals(
+        intervals = model.predict_intervals(
             forecast_df,
             live_temp,
             recent_actuals,
@@ -2840,7 +2849,7 @@ class EnergyForecast(hass.Hass):
         shap_data: dict = {}
         if self._shap_top_n > 0:
             try:
-                shap_data = self._ml_model.shap_summary(
+                shap_data = model.shap_summary(
                     forecast_df,
                     live_temp,
                     recent_actuals,
@@ -2889,7 +2898,7 @@ class EnergyForecast(hass.Hass):
                 REGIME_LOG_PATH,
                 _build_regime_log_record(
                     pd.Timestamp.now(self._timezone).isoformat(),  # tz-aware: DST fall-back safe
-                    self._ml_model.last_trained,
+                    model.last_trained,
                     _tomorrow_local_date(_now_local),
                     round(float(aggregated["tomorrow"]), 3),
                     _regime_info,
@@ -2928,7 +2937,7 @@ class EnergyForecast(hass.Hass):
         aggregated["anomaly_residual"] = anomaly_residual
         aggregated["anomaly_std"] = anomaly_std
         aggregated["anomaly_n"] = anomaly_n
-        self._publish(aggregated)
+        self._publish(aggregated, model)
         self._forecast_published()
         if _weather_mode == "fresh":  # only after a successful publish (an exception above leaves it unset)
             self._last_good_weather_df = _fetched_df
@@ -3243,10 +3252,11 @@ class EnergyForecast(hass.Hass):
             except Exception:  # noqa: BLE001
                 pass
 
-    def _publish_thermal_pressure(self) -> None:
+    def _publish_thermal_pressure(self, model: EnergyForecastModel | None = None) -> None:
         """Publish current-hour thermal_pressure_net for the HP optimiser."""
-        value = self._ml_model._latest_thermal_pressure_net or 0.0
-        tau = self._ml_model._tau_hours  # pass None as-is; consumer distinguishes None vs 0.0
+        model = self._ml_model if model is None else model
+        value = model._latest_thermal_pressure_net or 0.0
+        tau = model._tau_hours  # pass None as-is; consumer distinguishes None vs 0.0
         attrs = {
             "tau_hours": tau,
             "unit_of_measurement": "°C·m²",
@@ -3296,8 +3306,8 @@ class EnergyForecast(hass.Hass):
                 replace=True,
             )
 
-    def _publish(self, data: dict) -> None:
-        model = self._ml_model
+    def _publish(self, data: dict, model: EnergyForecastModel | None = None) -> None:
+        model = self._ml_model if model is None else model
         trained_str = model.last_trained.strftime("%Y-%m-%d %H:%M") if model.last_trained != datetime.min else "never"
         base_attrs = {
             "unit_of_measurement": "kWh",
