@@ -47,6 +47,7 @@ from . import (
     model,
     physics,
     storage,
+    units,
     weather,
 )
 from .const import (
@@ -61,7 +62,6 @@ from .const import (
     PRED_HISTORY_PATH,
     PRESENCE_STATE_HOME,
     REGIME_LOG_PATH,
-    UNIT_TO_KWH,
     WEATHER_CACHE_MAX_H,
     drop_dst_duplicates,
     resolve_feature_groups,
@@ -289,9 +289,7 @@ def _build_shap_narrative(shap_features: dict[str, float]) -> str:
     return "Mainly driven by: " + "; ".join(parts) + "."
 
 
-_ENERGY_SENSOR_UNITS = {"kwh", "wh", "mwh"}
 _ENERGY_SENSOR_STATE_CLASSES = {"total_increasing", "total"}
-_TEMPERATURE_SENSOR_UNITS = {"°c", "°f"}
 _POWER_UNITS = {"kw", "w"}
 
 
@@ -307,8 +305,10 @@ def _describe_energy_mismatch(unit: str | None, state_class: str | None) -> str 
             "if your integration only exposes power)"
         )
     problems = []
-    if unit_l and unit_l not in _ENERGY_SENSOR_UNITS:
-        problems.append(f"unit_of_measurement={unit!r} (expected kWh/Wh/MWh)")
+    try:
+        units.energy_factor(unit)
+    except units.UnsupportedUnit:
+        problems.append(f"unit_of_measurement={unit!r} (expected {'/'.join(units.ENERGY_TO_KWH)})")
     if state_class_l and state_class_l not in _ENERGY_SENSOR_STATE_CLASSES:
         problems.append(f"state_class={state_class!r} (expected total_increasing/total)")
     return "; ".join(problems) if problems else None
@@ -316,10 +316,9 @@ def _describe_energy_mismatch(unit: str | None, state_class: str | None) -> str 
 
 def _describe_temperature_mismatch(unit: str | None, state_class: str | None = None) -> str | None:
     """Return a human-readable mismatch reason, or None if this looks like a valid temperature sensor."""
-    unit_l = (unit or "").strip().lower()
-    if unit_l and unit_l not in _TEMPERATURE_SENSOR_UNITS:
-        return f"unit_of_measurement={unit!r} (expected °C/°F)"
-    return None
+    if units.clean(unit) in ("", *units.TEMPERATURE_UNITS):
+        return None
+    return f"unit_of_measurement={unit!r} (expected {'/'.join(units.TEMPERATURE_UNITS)})"
 
 
 def _tracks_retrain(fn):
@@ -533,14 +532,15 @@ class EnergyForecast(hass.Hass):
         self._cache_path: Path = Path(self.args.get("cache_path", str(CACHE_PATH)))
         self._cache_path_15m: Path = self._cache_path.parent / "energy_history_15m.csv"
         _energy_unit: str = str(self.args.get("energy_unit", "kWh"))
-        if _energy_unit not in UNIT_TO_KWH:
+        try:
+            self._unit_multiplier: float = units.energy_factor(_energy_unit)
+        except units.UnsupportedUnit:
             _LOGGER.warning(
                 "energy_unit %r not recognised (valid: %s) — defaulting to kWh",
                 _energy_unit,
-                ", ".join(UNIT_TO_KWH),
+                ", ".join(units.ENERGY_TO_KWH),
             )
-            _energy_unit = "kWh"
-        self._unit_multiplier: float = UNIT_TO_KWH[_energy_unit]
+            self._unit_multiplier = 1.0
         if self._unit_multiplier != 1.0:
             _LOGGER.warning(
                 "energy_unit=%s: fetched values will be multiplied by %.4g. "

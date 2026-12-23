@@ -61,9 +61,6 @@ DEFICIT_STEADY_MIN_ROWS = 3  # fewer same-setpoint rows → steady deficit 0 (se
 HEATING_BUFFER_SMOOTH_H = 24
 DEFAULT_ROOM_AREA_M2 = 15.0  # m² — default per-room area when not configured
 
-# Supported energy sensor units and their kWh conversion factors.
-UNIT_TO_KWH: dict[str, float] = {"kWh": 1.0, "MWh": 1000.0, "Wh": 0.001}
-
 
 def strip_tz(df: Any, timezone: str = "Europe/Zurich") -> Any:
     """Convert the 'timestamp' column of a DataFrame to naive local time.

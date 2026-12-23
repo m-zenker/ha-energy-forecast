@@ -42,7 +42,7 @@ from pathlib import Path
 
 import hassapi as hass
 
-from . import storage
+from . import storage, units
 from .const import CACHE_PATH, resolve_timezone
 
 _LOGGER = logging.getLogger("energy_forecast")
@@ -81,9 +81,9 @@ class EnergyHistoryBackfill(hass.Hass):
         entity_id = self.args["energy_sensor"]
         db_path = self.args.get("ha_db_path", DEFAULT_DB_PATH)
         energy_unit: str = self.args.get("energy_unit", "kWh")
-        _UNIT_TO_KWH = {"kWh": 1.0, "MWh": 1000.0, "Wh": 0.001}
-        unit_multiplier: float = _UNIT_TO_KWH.get(energy_unit, 1.0)
-        if energy_unit not in _UNIT_TO_KWH:
+        try:
+            unit_multiplier = units.energy_factor(energy_unit)
+        except units.UnsupportedUnit:
             _LOGGER.warning("energy_unit %r not recognised — defaulting to kWh", energy_unit)
             unit_multiplier = 1.0
         timezone: str = resolve_timezone(self.args.get("timezone") or None, self.get_timezone(), _LOGGER)
