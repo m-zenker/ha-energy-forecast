@@ -181,3 +181,28 @@ def test_an_update_publishes_the_live_value(tmp_path, monkeypatch):
     EnergyForecast._update_sensors(stub)
     (state,) = [c["state"] for c in stub.set_state_calls if c["entity_id"] == f"sensor.{UID}"]
     assert float(state) == 2.0
+
+
+def test_an_error_here_does_not_stop_the_forecast(tmp_path, monkeypatch, caplog):
+    from tests.test_energy_forecast import TestUpdateSensorsWeatherOutage as Setup
+
+    helper = Setup()
+    stub = helper._setup(tmp_path, monkeypatch, helper._good_frame())
+
+    def broken():
+        raise RuntimeError("odd thermostat")
+
+    stub._read_live_rooms = broken
+    EnergyForecast._update_sensors(stub)
+    assert "sensor.energy_forecast_today" in {c["entity_id"] for c in stub.set_state_calls}
+    assert "Thermal pressure" in caplog.text
+
+
+def test_unit_in_mqtt_discovery():
+    from tests.test_energy_forecast_physics_config import _make_app
+
+    app = _make_app({"mqtt_discovery": True})
+    app.initialize()
+    EnergyForecast._mqtt_publish_all_discovery(app)
+    (call,) = [c for c in app._mqtt_publish_discovery.call_args_list if c.args[0] == UID]
+    assert call.args[2] == "°C"

@@ -136,7 +136,6 @@ def test_served_lag_equals_published_forecast(served):
         col = X[f"lag_{lag}h"].to_numpy()
         np.testing.assert_allclose(col[lag:], point[:-lag], rtol=0, atol=1e-9)
         np.testing.assert_allclose(col[:lag], actuals["gross_kwh"].to_numpy()[-lag:], rtol=0, atol=1e-9)
-    assert "thermal_pressure_net" in X.attrs
 
 
 def test_partial_current_hour_is_not_used(served):

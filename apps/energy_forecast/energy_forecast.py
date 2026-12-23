@@ -2889,7 +2889,10 @@ class EnergyForecast(hass.Hass):
                     + _override_delta.reindex(pd.DatetimeIndex(predictions["timestamp"])).fillna(0.0).to_numpy(),
                 )
 
-        self._publish_thermal_pressure(model, forecast_df, now_ts)
+        try:
+            self._publish_thermal_pressure(model, forecast_df, now_ts)
+        except Exception as exc:  # noqa: BLE001 — a side value must not stop the forecast
+            _LOGGER.warning("Thermal pressure not published: %s", exc)
 
         intervals = model.predict_intervals(
             forecast_df,

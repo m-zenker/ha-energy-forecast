@@ -352,7 +352,6 @@ class EnergyForecastModel:
         self._tau_anchor_ts: pd.Timestamp | None = None
         self._tau_long_anchor_hours: float | None = None
         self._tau_long_anchor_ts: pd.Timestamp | None = None
-        # Solar-compensated thermal pressure from last predict() call
         # Features this model was trained without (#120); informational, serving slices by feature_cols
         self._drop_features: tuple[str, ...] = ()
 
@@ -3203,7 +3202,7 @@ def _project_indoor_temps(
         # The hour-0 deficit is often transient (setpoint just stepped up, e.g. ~04–05 h): holding it for
         # 48 h swung the tomorrow forecast by +3–4 kWh for one hourly run (2026-10-19 replay). It now
         # decays to the room's steady same-setpoint deficit with DEFICIT_RECOVERY_TAU_H; d(0) = d0 keeps
-        # hour 0 (what the published sensors read) unchanged. Read the module global at call time — the
+        # hour 0 unchanged. Read the module global at call time — the
         # replay gate patches it to inf to reproduce the old constant-d0 floor.
         if on_arr[0]:
             initial_deficit = max(0.0, room_setpoint - t_in_start)
@@ -3219,8 +3218,7 @@ def _project_indoor_temps(
 
         # ── Deficit blend: live setpoint (near-term) → hysteresis-projected
         # setpoint (far-term) ────────────────────────────────────────────
-        # The published sensor reads hour 0 of this projection, so hour 0 (and
-        # the full-trust window around it) must reflect what the thermostat is
+        # Hour 0 (and the full-trust window around it) must reflect what the thermostat is
         # ACTUALLY set to right now — not what a seasonal on/off hysteresis model
         # thinks it *should* be set to. Beyond SENSOR_BLEND_HOURS we trust the
         # hysteresis projection fully, same rationale as the outdoor-temp blend
