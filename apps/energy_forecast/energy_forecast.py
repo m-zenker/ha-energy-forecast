@@ -86,6 +86,8 @@ RETRAIN_RETRY_NO_MODEL_S = 3600
 RETRAIN_BUSY_RETRY_S = 600  # another retrain or a rollback was running at the time of the retry
 RETRAIN_PROBLEM_AFTER_S = 24 * 3600  # with a model, HA is told only after this long without a success
 ROLLBACK_HOLD_H = 24  # after a rollback, no early or startup retrain brings the rejected model back
+ANOMALY_MAX_AGE_H = 3  # start of the newest hour with an actual; the sensor is off after that
+LIVE_TEMP_RANGE = (-60.0, 60.0)  # °C; a sensor outside of it is broken
 RETRAIN_PROBLEM_NOTIFICATION_ID = "hef_retrain_problem"
 MIN_WEATHER_SHARE = 0.9  # of the training hours that need a temperature; the archive was down otherwise
 MODEL_HEALTH_NOTIFICATION_ID = "hef_model_health"
@@ -2535,7 +2537,10 @@ class EnergyForecast(hass.Hass):
 
         # ── Weather-provider outage: reuse the last good frame, else median imputation ──
         # (plan 2026-12-03-empty-weather-hold). getattr defaults keep plain test stubs working.
+        # The one time of this update, read before the actuals: an update that crosses a full hour
+        # must not lose the hour between the last actual and the first prediction.
         _now_aware = pd.Timestamp.now(tz=self._timezone)
+        now_ts = _now_aware.tz_localize(None)
         _fetched_df = forecast_df
         _last_at = getattr(self, "_last_good_weather_at", None)
         forecast_df, _weather_mode = _select_forecast_frame(
@@ -2543,7 +2548,7 @@ class EnergyForecast(hass.Hass):
             getattr(self, "_last_good_weather_df", None),
             _last_at,
             _now_aware,
-            _now_aware.tz_localize(None),
+            now_ts,
         )
         if _weather_mode != "fresh":
             # WARNING when an outage starts and when it worsens (cached -> degraded), INFO while it stays the same.
@@ -2622,7 +2627,7 @@ class EnergyForecast(hass.Hass):
                         self, self._ev_charging_sensor, self._ev_charging_cache_path(), timezone=self._timezone
                     )
                     _ev_covered_until = self._ev_covered_until(
-                        pd.Timestamp.now(tz=self._timezone).tz_localize(None),
+                        now_ts,
                         _ev_recent.attrs.get("request_failed", False),
                     )
                     _ev_actuals_df = _strip_tz(_ev_recent, self._timezone)
@@ -2682,7 +2687,6 @@ class EnergyForecast(hass.Hass):
                 recent_actuals, _ = _subtract_sub_sensors(recent_actuals, self._subtract_only_dict(sub_sensors_recent))
 
         live_temp = self._read_live_temp()
-        now_ts = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
         away_series = self._build_away_prediction_series(now_ts)
         people_home_series = self._build_people_home_prediction_series(now_ts)
 
@@ -2733,7 +2737,7 @@ class EnergyForecast(hass.Hass):
         if self._heating_active_entity or self._heating_thresholds.label_source == "meter":
             try:
                 heating_active_series, heating_setpoint_on, heating_setpoint_off = (
-                    self._build_heating_active_projection(forecast_df, climate_recent, sub_sensors_recent)
+                    self._build_heating_active_projection(forecast_df, climate_recent, sub_sensors_recent, now_ts)
                 )
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("Heating active projection failed: %s", exc)
@@ -2795,6 +2799,7 @@ class EnergyForecast(hass.Hass):
         }
         _capture_snapshot = _snapshot_predict_inputs(self, predict_kwargs, now_ts, model)
         _prepared = model._prepare_prediction_X(
+            now=now_ts,
             **predict_kwargs,
         )
         _regime_info = dict(getattr(model, "_last_regime_info", None) or {})
@@ -2977,6 +2982,7 @@ class EnergyForecast(hass.Hass):
             self._pred_history,
             self._actuals_history,
             self._anomaly_sigma_threshold,
+            now_ts=now_ts,
         )
 
         # ── SHAP feature importance (#42) ─────────────────────────────────────
@@ -3016,6 +3022,7 @@ class EnergyForecast(hass.Hass):
             band_cal=band_cal,
             band_status=band_status,
             ev_covered_until=_ev_covered_until,
+            now_aware=_now_aware,
         )
         _bands = aggregated["bands"]
         self._last_band_log_key = _log_band_status(_bands, self._last_band_log_key)
@@ -3027,13 +3034,12 @@ class EnergyForecast(hass.Hass):
                 _bands["q_dn_pool"],
             )
         try:
-            _now_local = pd.Timestamp.now(self._timezone).tz_localize(None)
             _append_regime_log(
                 REGIME_LOG_PATH,
                 _build_regime_log_record(
-                    pd.Timestamp.now(self._timezone).isoformat(),  # tz-aware: DST fall-back safe
+                    _now_aware.isoformat(),  # tz-aware: DST fall-back safe
                     model.last_trained,
-                    _tomorrow_local_date(_now_local),
+                    _tomorrow_local_date(now_ts),
                     round(float(aggregated["tomorrow"]), 3),
                     _regime_info,
                 ),
@@ -3114,9 +3120,10 @@ class EnergyForecast(hass.Hass):
         if state in (None, "unavailable", "unknown"):
             return None
         try:
-            return float(state)
+            value = float(state)
         except (ValueError, TypeError):
             return None
+        return value if LIVE_TEMP_RANGE[0] <= value <= LIVE_TEMP_RANGE[1] else None  # also excludes nan
 
     @staticmethod
     def _parse_room_areas(raw: Any) -> dict[str, float]:
@@ -3238,6 +3245,7 @@ class EnergyForecast(hass.Hass):
         forecast_df: Any,
         climate_recent: dict[str, Any],
         sub_sensors_recent: dict | None = None,
+        now_ts: Any = None,
     ) -> tuple[Any, float, float]:
         """Return (heating_active_series, setpoint_on, setpoint_off) for 48-hour window.
 
@@ -3249,7 +3257,7 @@ class EnergyForecast(hass.Hass):
         import numpy as np
         import pandas as pd
 
-        now_naive = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
+        now_naive = pd.Timestamp.now(tz=self._timezone).tz_localize(None) if now_ts is None else now_ts
 
         prior_state, today_state = self._heating_prior_and_today(sub_sensors_recent)
         active = bool(today_state if today_state is not None else prior_state)
@@ -3812,11 +3820,13 @@ class EnergyForecast(hass.Hass):
         band_cal: BlockCalibration | None = None,
         band_status: str | None = None,
         ev_covered_until: Any = None,
+        now_aware: Any = None,
     ) -> dict:
         import numpy as np
         import pandas as pd
 
-        now_aware = pd.Timestamp.now(tz=self._timezone)
+        if now_aware is None:
+            now_aware = pd.Timestamp.now(tz=self._timezone)
         if now_aware.tzinfo is None:  # tests patch Timestamp.now with naive values
             now_aware = now_aware.tz_localize(self._timezone)
         else:
@@ -4828,6 +4838,7 @@ def _compute_anomaly(
     actuals_history: dict,  # {pd.Timestamp: float}            keep-last, floored 1h keys
     sigma_threshold: float,
     min_pairs: int = 10,
+    now_ts: Any = None,
 ) -> tuple[bool, float | None, float | None, int]:
     """Return (is_anomaly, latest_abs_residual, residual_std, n_pairs).
 
@@ -4865,4 +4876,6 @@ def _compute_anomaly(
         return False, round(abs(latest_residual), 4), round(std, 4), n
 
     is_anomaly = abs(latest_residual) > sigma_threshold * std
+    if now_ts is not None and now_ts - latest_ts > pd.Timedelta(hours=ANOMALY_MAX_AGE_H):
+        is_anomaly = False  # nothing is known about the consumption now
     return is_anomaly, round(abs(latest_residual), 4), round(std, 4), n

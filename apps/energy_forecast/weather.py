@@ -237,6 +237,8 @@ def fetch_forecast(
         # 3. Get Forecast (60min intervals)
         forecast_url = f"https://api.srgssr.ch/srf-meteo/v2/forecastpoint/{geo_id}"
         res = requests.get(forecast_url, headers=headers, timeout=10)
+        if res.status_code in (400, 404):
+            _srg_geo_id.pop(loc_key, None)  # the station number is no longer valid: look it up again next time
         res.raise_for_status()
         try:
             data = res.json()

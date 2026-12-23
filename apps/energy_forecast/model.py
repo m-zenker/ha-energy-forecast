@@ -1095,6 +1095,7 @@ class EnergyForecastModel:
         setpoint_off: float | None = None,
         heating_buffer_temp_recent: pd.DataFrame
         | None = None,  # cols: timestamp, heating_buffer_temp — most recent reading(s)
+        now: pd.Timestamp | None = None,  # naive local time of the update; default: the clock
     ):
         """Build the 48-hour feature matrix shared by predict() and predict_intervals().
 
@@ -1105,7 +1106,7 @@ class EnergyForecastModel:
         import pandas as pd
 
         self._last_regime_info = {}
-        now_naive = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
+        now_naive = pd.Timestamp.now(tz=self._timezone).tz_localize(None) if now is None else now
         future_hours = pd.date_range(start=now_naive.floor("1h"), periods=48, freq="1h")
 
         future_df = pd.DataFrame({"timestamp": future_hours, "gross_kwh": np.nan})
