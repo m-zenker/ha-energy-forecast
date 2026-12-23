@@ -196,3 +196,6 @@ ORIGIN_KNOWN_FILLS = True
 # Weather-provider outage (SRG and Open-Meteo both fail): reuse the last good forecast frame for at most this
 # many hours, as long as it still covers tomorrow; otherwise weather is imputed from training medians.
 WEATHER_CACHE_MAX_H = 24
+
+# Forecast entities become unavailable when no update has succeeded for this long (two missed hourly updates).
+FORECAST_MAX_AGE_H = 3

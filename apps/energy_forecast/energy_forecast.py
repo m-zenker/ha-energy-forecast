@@ -25,7 +25,7 @@ import logging
 import math
 import re
 import threading
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +53,7 @@ from .const import (
     CAPTURE_DIR,
     EV_CHARGING_THRESHOLD_KWH,
     EV_MIN_CHARGE_KWH,
+    FORECAST_MAX_AGE_H,
     GITHUB_RELEASES_URL,
     INTERVAL_CAL_Q_WARN,
     INTERVAL_CALIBRATION_LIVE,
@@ -85,6 +86,30 @@ MODEL_HEALTH_NOTIFICATION_ID = "hef_model_health"
 DAMAGED_FILES_NOTIFICATION_ID = "hef_damaged_files"
 MIN_HISTORY_HOURS = 48
 BLOCK_SLOTS = [f"{h:02d}_{h + 3:02d}" for h in range(0, 24, 3)]
+
+# Unique ids of the entities that show the forecast. They become unavailable when it is too old; all other
+# entities (accuracy, status, charging) stay available as long as the app runs.
+BAND_ENTITIES = tuple(
+    [f"energy_forecast_{key}_{side}" for key in ("next_3h", "today", "tomorrow") for side in ("low", "high")]
+    + [
+        f"energy_forecast_{day}_{slot}_{side}"
+        for day in ("today", "tomorrow")
+        for slot in BLOCK_SLOTS
+        for side in ("10th_pct", "90th_pct")
+    ]
+)
+FORECAST_ENTITIES = (
+    *(f"energy_forecast_{key}" for key in ("next_1h", "next_3h", "today", "tomorrow", "hourly")),
+    *(f"energy_forecast_{day}_{slot}" for day in ("today", "tomorrow") for slot in BLOCK_SLOTS),
+    *BAND_ENTITIES,
+    "energy_forecast_thermal_pressure_net",
+    *(f"energy_forecast_scenario_{key}" for key in ("today", "tomorrow", "delta_today")),
+    *(f"energy_forecast_scenario_today_{slot}" for slot in BLOCK_SLOTS),
+)
+_FORECAST_MAX_AGE_S = FORECAST_MAX_AGE_H * 3600
+# For a killed AppDaemon. A little later than the timer of the app, which acts first while it runs.
+_FORECAST_EXPIRE_AFTER_S = _FORECAST_MAX_AGE_S + 300
+
 ATTRIBUTION = "HA Energy Forecast — LightGBM + MeteoSwiss/Open-Meteo"
 
 # SHAP feature labels for narrative generation (#53)
@@ -424,6 +449,10 @@ def _room_area_m2(item: dict, default: float = 20.0) -> float:
     return default
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 def _notification_outcome(result: Any) -> str:
     """Return "sent", "failed" or "unknown" for the result of a notification service call.
 
@@ -686,16 +715,20 @@ class EnergyForecast(hass.Hass):
         self._validate_config()
         self._validate_sensor_types()
 
+        model_dir = Path(__file__).parent / "models"
+        self._ml_model = EnergyForecastModel(
+            model_dir, model_archive_count=self._model_archive_count, timezone=self._timezone
+        )
+        self._forecast_available: bool | None = None  # what HA was last told
+        self._forecast_timer: Any = None  # ends the forecast FORECAST_MAX_AGE_H after the last successful update
+        self._last_publish: datetime | None = None
+        # Before discovery and before the app goes online, so that no old forecast is shown in between.
+        self._restore_forecast_state()
         if self._mqtt_discovery:
             self._cleanup_legacy_states()  # remove ghost set_state entities
             self._mqtt_publish_all_discovery()
             self._retire_physics_sensors()
             self._mqtt_publish_availability("online")
-
-        model_dir = Path(__file__).parent / "models"
-        self._ml_model = EnergyForecastModel(
-            model_dir, model_archive_count=self._model_archive_count, timezone=self._timezone
-        )
         self._seed_adaptive_cooldown()
         self._lock = threading.Lock()
         self._ev_last_known_hour: Any = None  # last hour with a numeric wallbox state (_ev_covered_until)
@@ -713,7 +746,8 @@ class EnergyForecast(hass.Hass):
             self.register_service("energy_forecast/set_dhw_schedule", self._set_dhw_schedule_cb)
 
         self._check_setup()
-        self._publish_unavailable()
+        if not self._forecast_available:
+            self._publish_unavailable()
         self.run_in(self._maybe_startup_retrain, 10)
         self.run_every(self._retrain_cb, f"now+{RETRAIN_INTERVAL_S + 10}", RETRAIN_INTERVAL_S)
         self.run_in(self._update_cb, 130)
@@ -976,6 +1010,13 @@ class EnergyForecast(hass.Hass):
             payload["state_class"] = state_class
         if json_attributes_topic is not None:
             payload["json_attributes_topic"] = json_attributes_topic
+        if unique_id in FORECAST_ENTITIES:
+            payload["availability"] = [
+                {"topic": payload.pop("availability_topic")},
+                {"topic": f"{self._mqtt_discovery_prefix}/energy_forecast/forecast/availability"},
+            ]
+            payload["availability_mode"] = "all"
+            payload["expire_after"] = _FORECAST_EXPIRE_AFTER_S
         return payload
 
     def _build_binary_sensor_discovery_payload(
@@ -1087,7 +1128,11 @@ class EnergyForecast(hass.Hass):
                 _LOGGER.warning("MQTT retire publish failed for %s: %s", unique_id, exc)
 
     def _mqtt_set_sensor(self, unique_id: str, value: Any) -> None:
-        """Publish a numeric sensor state (NaN/Inf → 0.0) to the MQTT state topic."""
+        """Publish a numeric sensor state (NaN/Inf → 0.0) to the MQTT state topic.
+
+        Forecasts are not retained: Home Assistant would restart expire_after with every retained message
+        it receives again after a restart, and show an old forecast as current.
+        """
         try:
             val = float(value)
             if math.isnan(val) or math.isinf(val):
@@ -1097,7 +1142,7 @@ class EnergyForecast(hass.Hass):
                 "mqtt/publish",
                 topic=topic,
                 payload=str(val),
-                retain=True,
+                retain=unique_id not in FORECAST_ENTITIES,
                 namespace=self._mqtt_namespace,
             )
         except Exception as exc:  # noqa: BLE001
@@ -1111,7 +1156,7 @@ class EnergyForecast(hass.Hass):
                 "mqtt/publish",
                 topic=topic,
                 payload=value_str,
-                retain=True,
+                retain=unique_id not in FORECAST_ENTITIES,
                 namespace=self._mqtt_namespace,
             )
         except Exception as exc:  # noqa: BLE001
@@ -1131,10 +1176,10 @@ class EnergyForecast(hass.Hass):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT attributes publish failed for %s: %s", unique_id, exc)
 
-    def _mqtt_publish_availability(self, payload: str) -> None:
-        """Publish 'online' or 'offline' to the shared availability topic."""
+    def _mqtt_publish_availability(self, payload: str, scope: str = "") -> None:
+        """Publish 'online' or 'offline' for the app, or with scope "forecast/" for the forecast entities."""
         try:
-            topic = f"{self._mqtt_discovery_prefix}/energy_forecast/availability"
+            topic = f"{self._mqtt_discovery_prefix}/energy_forecast/{scope}availability"
             self.call_service(
                 "mqtt/publish",
                 topic=topic,
@@ -1275,6 +1320,134 @@ class EnergyForecast(hass.Hass):
             "measurement",
             json_attributes_topic=_tp_attrs_topic,
         )
+        if self._mqtt_intervals_discovered:  # seen in an earlier run
+            self._mqtt_publish_band_discovery()
+
+    def _mqtt_publish_band_discovery(self) -> None:
+        """Publish discovery configs for the P10/P90 entities."""
+        for key, label in [("next_3h", "Next 3h"), ("today", "Today"), ("tomorrow", "Tomorrow")]:
+            self._mqtt_publish_discovery(
+                f"energy_forecast_{key}_low",
+                f"{label} Low (10th pct)",
+                "kWh",
+                "mdi:arrow-down-bold",
+                None,
+                "measurement",
+            )
+            self._mqtt_publish_discovery(
+                f"energy_forecast_{key}_high",
+                f"{label} High (90th pct)",
+                "kWh",
+                "mdi:arrow-up-bold",
+                None,
+                "measurement",
+            )
+        for day in ("today", "tomorrow"):
+            for h in range(0, 24, 3):
+                slot = f"{h:02d}_{h + 3:02d}"
+                h_start, h_end = f"{h:02d}", f"{h + 3:02d}"
+                self._mqtt_publish_discovery(
+                    f"energy_forecast_{day}_{slot}_10th_pct",
+                    f"{day.title()} {h_start}:00–{h_end}:00 P10",
+                    "kWh",
+                    "mdi:calendar-clock",
+                    None,
+                    "measurement",
+                )
+                self._mqtt_publish_discovery(
+                    f"energy_forecast_{day}_{slot}_90th_pct",
+                    f"{day.title()} {h_start}:00–{h_end}:00 P90",
+                    "kWh",
+                    "mdi:calendar-clock",
+                    None,
+                    "measurement",
+                )
+
+    # ── Availability of the forecast ──────────────────────────────────────────
+
+    def _forecast_state_path(self) -> Path:
+        return self._cache_path.parent / "forecast_state.json"
+
+    def _update_forecast_state(self, **changes: Any) -> None:
+        """Save what the next start needs to know; a failure is logged and costs at most one alert."""
+        path = self._forecast_state_path()
+        try:
+            with storage.file_lock(path):
+                storage.write_json({**storage.read_json(path, {}), **changes}, path)
+        except (OSError, storage.StorageUnreadable, storage.StorageLocked) as exc:
+            _LOGGER.warning("Forecast state not saved: %s", exc)
+
+    def _restore_forecast_state(self) -> None:
+        """At a start, keep the forecast of the last run for the rest of its 3 h, or make it unavailable."""
+        try:
+            saved = storage.read_json(self._forecast_state_path(), {})
+        except storage.StorageUnreadable as exc:
+            _LOGGER.warning("Forecast state not loaded: %s", exc)
+            saved = {}
+        try:
+            self._last_publish = datetime.fromisoformat(saved["last_publish"]).astimezone(UTC)
+        except (KeyError, TypeError, ValueError):
+            self._last_publish = None
+        self._mqtt_intervals_discovered = saved.get("bands") is True
+        if self._mqtt_discovery:
+            self._mqtt_clear_retained_forecasts()
+        age = self._forecast_age_s()
+        current = self._ml_model.model is not None and age is not None and 0 <= age < _FORECAST_MAX_AGE_S
+        self._set_forecast_available(current)
+        if current:
+            self._start_forecast_timer(_FORECAST_MAX_AGE_S - age)
+
+    def _mqtt_clear_retained_forecasts(self) -> None:
+        """Remove the states that older versions retained: the broker would send them as if they were new."""
+        for unique_id in FORECAST_ENTITIES:
+            try:
+                self.call_service(
+                    "mqtt/publish",
+                    topic=f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state",
+                    payload="",
+                    retain=True,
+                    namespace=self._mqtt_namespace,
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("MQTT clear publish failed for %s: %s", unique_id, exc)
+
+    def _forecast_age_s(self) -> float | None:
+        """Seconds since the last successful update; None if there was none."""
+        return None if self._last_publish is None else (_utc_now() - self._last_publish).total_seconds()
+
+    def _forecast_published(self) -> None:
+        """After a successful update: the forecast is available, and ends in 3 h if no other one follows."""
+        self._last_publish = _utc_now()
+        self._set_forecast_available(True)
+        self._start_forecast_timer(_FORECAST_MAX_AGE_S)
+        self._update_forecast_state(last_publish=self._last_publish.isoformat())
+
+    def _start_forecast_timer(self, delay_s: float) -> None:
+        if self._forecast_timer is not None:
+            self.cancel_timer(self._forecast_timer, silent=True)
+        self._forecast_timer = self.run_in(self._forecast_expired_cb, delay_s)
+
+    def _forecast_expired_cb(self, kwargs: dict) -> None:
+        age = self._forecast_age_s()
+        if age is not None and age < _FORECAST_MAX_AGE_S - 60:
+            return  # an update succeeded while this call was waiting
+        self._forecast_timer = None
+        _LOGGER.warning("No successful update for %d h — the forecast entities are unavailable.", FORECAST_MAX_AGE_H)
+        self._set_forecast_available(False)
+
+    def _set_forecast_available(self, ok: bool) -> None:
+        """Tell HA whether the forecast entities may be used. Without MQTT, an update writes their values itself."""
+        self._forecast_available = ok
+        if self._mqtt_discovery:
+            self._mqtt_publish_availability("online" if ok else "offline", scope="forecast/")
+        elif not ok:
+            for unique_id in FORECAST_ENTITIES:
+                entity = f"sensor.{unique_id}"
+                try:
+                    if self.entity_exists(entity):
+                        self.set_state(entity, state="unavailable")
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.warning("Could not make %s unavailable: %s", entity, exc)
 
     def terminate(self) -> None:
         """AppDaemon lifecycle hook — publish offline availability on shutdown."""
@@ -1661,6 +1834,8 @@ class EnergyForecast(hass.Hass):
 
     def _update_cb(self, event_name=None, data=None, kwargs=None) -> None:
         if self._ml_model.model is None:
+            if self._forecast_available is not False:
+                self._set_forecast_available(False)
             self._report_model_health()
             self._report_damaged_files()
             return
@@ -2747,6 +2922,7 @@ class EnergyForecast(hass.Hass):
         aggregated["anomaly_std"] = anomaly_std
         aggregated["anomaly_n"] = anomaly_n
         self._publish(aggregated)
+        self._forecast_published()
         if _weather_mode == "fresh":  # only after a successful publish (an exception above leaves it unset)
             self._last_good_weather_df = _fetched_df
             self._last_good_weather_at = _now_aware
@@ -3227,44 +3403,9 @@ class EnergyForecast(hass.Hass):
             for key in ("next_3h", "today", "tomorrow")
         )
         if _any_intervals and self._mqtt_discovery and not self._mqtt_intervals_discovered:
-            for key, label in [("next_3h", "Next 3h"), ("today", "Today"), ("tomorrow", "Tomorrow")]:
-                self._mqtt_publish_discovery(
-                    f"energy_forecast_{key}_low",
-                    f"{label} Low (10th pct)",
-                    "kWh",
-                    "mdi:arrow-down-bold",
-                    None,
-                    "measurement",
-                )
-                self._mqtt_publish_discovery(
-                    f"energy_forecast_{key}_high",
-                    f"{label} High (90th pct)",
-                    "kWh",
-                    "mdi:arrow-up-bold",
-                    None,
-                    "measurement",
-                )
-            for day in ("today", "tomorrow"):
-                for h in range(0, 24, 3):
-                    slot = f"{h:02d}_{h + 3:02d}"
-                    h_start, h_end = f"{h:02d}", f"{h + 3:02d}"
-                    self._mqtt_publish_discovery(
-                        f"energy_forecast_{day}_{slot}_10th_pct",
-                        f"{day.title()} {h_start}:00–{h_end}:00 P10",
-                        "kWh",
-                        "mdi:calendar-clock",
-                        None,
-                        "measurement",
-                    )
-                    self._mqtt_publish_discovery(
-                        f"energy_forecast_{day}_{slot}_90th_pct",
-                        f"{day.title()} {h_start}:00–{h_end}:00 P90",
-                        "kWh",
-                        "mdi:calendar-clock",
-                        None,
-                        "measurement",
-                    )
+            self._mqtt_publish_band_discovery()
             self._mqtt_intervals_discovered = True
+            self._update_forecast_state(bands=True)  # discovered again at the next start
         for key, label in [("next_3h", "Next 3h"), ("today", "Today"), ("tomorrow", "Tomorrow")]:
             low = data.get(f"{key}_low")
             high = data.get(f"{key}_high")
@@ -3281,6 +3422,13 @@ class EnergyForecast(hass.Hass):
                     f"Energy Forecast {label} High (90th pct)",
                     icon="mdi:arrow-up-bold",
                 )
+
+        if not _any_intervals:  # the forecast has no bands (now): the last ones do not belong to it
+            for unique_id in BAND_ENTITIES:
+                if self._mqtt_discovery and self._mqtt_intervals_discovered:
+                    self._mqtt_set_sensor_raw(unique_id, "None")  # Home Assistant shows this as unknown
+                elif not self._mqtt_discovery and self.entity_exists(f"sensor.{unique_id}"):
+                    self.set_state(f"sensor.{unique_id}", state="unknown")
 
         # ── Forecast 3-hour blocks ────────────────────────────────────────────
         for day in ("today", "tomorrow"):

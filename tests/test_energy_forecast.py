@@ -1121,6 +1121,7 @@ class _FakeSelf:
     """
 
     def __init__(self):
+        self._forecast_available = False
         self._ml_model = MagicMock()
         self._ml_model.model = None  # prevents _update_sensors execution
         self._ml_model.retrain_reasons.return_value = []  # a bare MagicMock would be truthy
@@ -1630,6 +1631,14 @@ class _FakeMqttSelf:
     def remove_entity(self, entity_id: str) -> None:
         self._removed_entities.append(entity_id)
 
+    def _mqtt_publish_band_discovery(self) -> None:
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        EnergyForecast._mqtt_publish_band_discovery(self)
+
+    def _update_forecast_state(self, **changes) -> None:
+        pass
+
     def log(self, msg: str, level: str = "INFO") -> None:
         if level == "WARNING":
             self._warnings.append(msg)
@@ -1783,9 +1792,9 @@ class TestMqttSetSensor:
         assert fake._publishes[0]["payload"] == "0.0"
 
     def test_retain_is_true(self):
-        """mqtt_publish must always be called with retain=True."""
+        """mqtt_publish must be called with retain=True for everything but forecasts."""
         fake = _FakeMqttSelf()
-        fake._mqtt_set_sensor("energy_forecast_today", 1.5)
+        fake._mqtt_set_sensor("energy_forecast_mae_7d", 1.5)
         assert fake._publishes[0]["retain"] is True
 
 
@@ -2801,6 +2810,7 @@ class TestPublishBlockIntervalSensors:
         from energy_forecast.energy_forecast import EnergyForecast
 
         fake = _FakeMqttSelf(mqtt_discovery=False)
+        fake.entity_exists = lambda entity_id: False
         EnergyForecast._publish(fake, self._make_data(with_intervals=False))
 
         for day in ("today", "tomorrow"):
@@ -5418,6 +5428,12 @@ class _FakeUpdateSensors:
         self._ml_model = _FakeMLModelForUpdateSensors()
         self.set_state_calls = []
         self._excluded_range_warned = set()
+
+    def _forecast_published(self):
+        pass
+
+    def entity_exists(self, entity_id):
+        return False
 
     def log(self, msg, level="INFO"):
         pass
