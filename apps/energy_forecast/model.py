@@ -1800,6 +1800,8 @@ class EnergyForecastModel:
         if self._model_path.exists() and self._problem_of_set(self._model_dir) is None:
             snapshot = self._archive_current()
         try:
+            if snapshot is not None:
+                self._drop_unlisted_meta()
             self._save_run(signatures)
         except Exception:
             if snapshot is not None:
@@ -1820,7 +1822,6 @@ class EnergyForecastModel:
             self._appliance_signatures = signatures
             self._save_signatures()
         self._files = {}
-        self._drop_unlisted_meta()
         self._save_part("model", self._model_path, self.model)
 
         # Save regime components if present
@@ -1836,7 +1837,7 @@ class EnergyForecastModel:
         self._save_meta()
 
     def _drop_unlisted_meta(self) -> None:
-        """Delete metadata of an older version, which is already archived.
+        """Delete metadata of an older version, after it is archived.
 
         It has no list of files, so after a stop it would be used with the new model.
         """

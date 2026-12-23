@@ -340,6 +340,23 @@ def test_unusable_set_is_not_archived(d):
     assert _snapshots(d) == before
 
 
+def test_full_disk_at_the_first_save_after_an_update_keeps_the_model(d, monkeypatch):
+    """Neither the archive nor the new files can be written: the old metadata must stay."""
+    _without_file_list(d)
+    m = EnergyForecastModel(d)
+
+    def full(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(model_mod.shutil, "copy2", full)
+    monkeypatch.setattr(storage, "atomic_write", full)
+    with pytest.raises(OSError):
+        m._save({"washer": {}})
+    monkeypatch.undo()
+    served = EnergyForecastModel(d)
+    assert served.model is not None and served.load_failures == {}
+
+
 def test_failed_archive_copy_leaves_no_folder(d, monkeypatch):
     before = _snapshots(d)
     m = EnergyForecastModel(d)
