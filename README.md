@@ -670,7 +670,7 @@ These sensors carry `ev_threshold_kwh` and `ev_charger_kw` as attributes.
 
 | Entity ID | Description |
 |-----------|-------------|
-| `binary_sensor.energy_forecast_unusual_consumption` | `on` when the latest actual consumption deviates more than `anomaly_sigma_threshold` std-deviations from the stored day-ahead prediction. `off` during cold-start (< 10 matched hours). Same actuals definition as `mae_7d`. Attributes: `residual_kwh`, `residual_std_kwh`, `sigma_threshold`, `n_pairs`. |
+| `binary_sensor.energy_forecast_unusual_consumption` | `on` when the latest actual consumption deviates more than `anomaly_sigma_threshold` std-deviations from the stored day-ahead prediction. `off` during cold-start (< 10 matched hours) and when the newest actual is more than 3 hours old. Same actuals definition as `mae_7d`. Attributes: `residual_kwh`, `residual_std_kwh`, `sigma_threshold`, `n_pairs`. |
 
 ### Physics diagnostics (when `physics:` is configured)
 
@@ -725,7 +725,7 @@ fetch_forecast()  [SRG-SSR → Open-Meteo fallback]
 | Sensor update | ~2 minutes after startup |
 | Retrain | Every 7 days (168 hours) |
 | Sensor update | Every hour |
-| Adaptive retrain | Any hourly update where live day-ahead MAE exceeds `adaptive_retrain_threshold` × CV MAE (≥ 24 matched pairs required; 24h cooldown between triggers) |
+| Adaptive retrain | Any hourly update where live day-ahead MAE exceeds `adaptive_retrain_threshold` × CV MAE (≥ 24 matched pairs of the current model required; 24h cooldown between triggers and after a rollback) |
 
 ### Features used
 
@@ -803,9 +803,23 @@ Times in the history files must look like `2026-01-31 14:00:00`. If you edit a f
 
 After such a notification, check the free space and the health of the disk. If you can repair a copy, stop AppDaemon, put it back under the original name, and start AppDaemon again. You can delete the copies at any time.
 
+### What happens during an outage
+
+| Problem | What the app does |
+|---------|-------------------|
+| No successful update for 3 hours | The forecast sensors become `unavailable`, so nothing plans with an old forecast. They return with the next successful update. |
+| Restart of AppDaemon | A forecast younger than 3 hours stays. An older one, or any forecast without a usable model, is `unavailable` until the first successful update. |
+| Restart of Home Assistant or the MQTT broker | With `mqtt_discovery`, all entities and their last values are sent again. |
+| Weather forecast not reachable | The last weather forecast is used while it is recent enough. After that, typical values replace the weather. |
+| Weather archive not reachable during a retrain | No training, because a model trained without weather would be worse. The current model stays in use. |
+| Retrain fails for any reason | The current model and everything learned with it stay unchanged. The app tries again after 6 hours, or every hour if there is no model yet. |
+| No successful retrain for 24 hours, or no model at all | One Home Assistant notification with the reason. It disappears after the next successful retrain. |
+| You roll back the model | For 24 hours, neither an early retrain nor a restart brings a new model. The weekly retrain and `RELOAD_ENERGY_MODEL` still do, and so does a start with a model file that cannot be used. |
+
+An early retrain looks only at forecasts made by the current model and needs at least 24 of them with actual consumption, so a new model is not judged by the mistakes of the previous one.
+
 ### Fallback chain
 
-- **Weather API failure**: if the Open-Meteo request fails, the previous forecast is reused until the next successful fetch.
 - **Corrupt model pickle**: if the SHA-256 sidecar check fails at startup, a warning is logged, the newest archived model that loads is used, and a retrain is started automatically.
 
 ---
@@ -855,7 +869,7 @@ Backfill complete — remove 'energy_history_backfill' from apps.yaml and delete
 | [SRG-SSR Forecast API](https://developer.srgssr.ch) | 7-day hourly forecast | Free API key |
 | [Open-Meteo Forecast](https://open-meteo.com/) | Forecast fallback | Nothing (free, no key) |
 
-Both SRG-SSR and Open-Meteo provide temperature, precipitation, sunshine, and wind data. SRG-SSR offers higher spatial resolution for Swiss locations. When SRG-SSR credentials are configured, the app resolves the nearest weather station from your `latitude`/`longitude` (via the v2 `/geolocations` endpoint), then fetches a 7-day hourly forecast from `/forecastpoint/{id}`. Open-Meteo is supplemented for cloud cover and direct radiation, and to anchor the 3-day rolling temperature feature with measured history. If credentials are not configured, or if any SRG-SSR request fails, Open-Meteo is used automatically — the app will never fail to produce a forecast due to a weather API issue.
+Both SRG-SSR and Open-Meteo provide temperature, precipitation, sunshine, and wind data. SRG-SSR offers higher spatial resolution for Swiss locations. When SRG-SSR credentials are configured, the app resolves the nearest weather station from your `latitude`/`longitude` (via the v2 `/geolocations` endpoint), then fetches a 7-day hourly forecast from `/forecastpoint/{id}`. Open-Meteo is supplemented for cloud cover and direct radiation, and to anchor the 3-day rolling temperature feature with measured history. If credentials are not configured, or if any SRG-SSR request fails, Open-Meteo is used automatically. If Open-Meteo is down as well, see [What happens during an outage](#what-happens-during-an-outage).
 
 ---
 
@@ -1340,7 +1354,7 @@ Dashboard YAML files are in the `dashboard/` directory. To import them into Home
 - Use the [backfill tool](#backfilling-history) to import history from the HA SQLite DB.
 
 **`Insufficient history (N h). Skipping.`**
-- Fewer than 48 hours of data are available (training additionally needs ≥ 100 clean rows). The app will retry on the next training cycle. Normal on a new install — history accumulates automatically.
+- Fewer than 48 hours of data are available (training additionally needs ≥ 100 clean rows). The app tries again every hour. Normal on a new install — history accumulates automatically.
 - **New installs:** run the [backfill tool](#backfilling-history) to import existing HA history before the first training run. Without it, you will not receive a forecast until at least 48 hours of history and 100 clean hourly rows have been collected.
 
 **`ML engine: sklearn GBR` instead of LightGBM**

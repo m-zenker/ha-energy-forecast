@@ -33,6 +33,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Old forecasts no longer look current.** `apps/energy_forecast/energy_forecast.py` — the forecast sensors become `unavailable` after 3 hours without a successful update, and after a restart if the last forecast is older than that or no model can be used. Automations that read these sensors should handle `unavailable`.
+
+- `apps/energy_forecast/energy_forecast.py` — with `mqtt_discovery`, all entities and values are sent again after a restart of Home Assistant or the MQTT broker. Before, some stayed missing until AppDaemon restarted.
+
+- **A failed retrain no longer changes anything.** `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py`, `apps/energy_forecast/physics.py` — a retrain works on a copy, and the app switches to the new model only when it is complete. Before, a failed one could already have changed the hot-water calibration and the heating thresholds.
+
+- `apps/energy_forecast/energy_forecast.py` — if the weather archive cannot be reached, the current model is kept. Before, the app trained a worse one with typical weather values. A failed retrain is tried again after 6 hours, or every hour without a model, and a Home Assistant notification gives the reason after 24 hours, or at once without a model.
+
+- `apps/energy_forecast/energy_forecast.py` — after a rollback, early retrains and the retrain at startup pause for 24 hours. Before, they could undo the rollback within the hour. An early retrain now also counts only forecasts made by the current model.
+
+- `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py` — an update that runs across a full hour no longer loses that hour in `today`.
+
+- `apps/energy_forecast/energy_forecast.py` — the unusual-consumption sensor switches off when there are no new consumption values for 3 hours, and an outdoor temperature that is not a number or outside -60 to 60 °C is ignored.
+
+- `apps/energy_forecast/weather.py` — an SRG-SSR station number that is no longer valid is looked up again. Before, that needed a restart.
+
 - **Saved history is protected.** `apps/energy_forecast/storage.py` (new) — all history, model and state files are now replaced in one step, so a restart or a full disk no longer leaves half a file. A damaged file is no longer overwritten with an empty one: the readable rows are kept, a copy is saved next to it, and one Home Assistant notification names the files. A file that cannot be read, or in which nothing can be read, is not written, and a retrain that needs it is skipped. See "Damaged files" in the README.
 
 - `apps/energy_forecast/energy_history_backfill.py` — imported history is no longer lost when the first training saves the same file at the same time.
