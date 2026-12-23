@@ -1,6 +1,6 @@
 # Findings blog: design
 
-**Date:** 2026-12-23 · **Status:** awaiting owner approval
+**Date:** 2026-12-23 · **Status:** independently reviewed once, awaiting owner approval
 **Replaces:** the bi-weekly prompts in `2026-06-22-community-engagement-design.md`
 
 ## Why
@@ -10,7 +10,7 @@ threads got no replies; a concrete problem thread got 16.
 
 ## Goals
 - One post per finding: interesting to an average reader, sound enough for a forecaster.
-- Claude is the main author. Owner effort: one read per post, then publish.
+- Claude is the main author. Owner effort: one read and one Discussion post per finding, plus replies.
 
 ## Non-goals
 Whitepapers, a fixed cadence, code tutorials, release notes.
@@ -33,51 +33,74 @@ Overclaiming from one house; leaking household routines; hiding the AI authorshi
 Byline (decided): written by Claude from Martin's experiments, reviewed and approved by Martin.
 
 ## Production steps
-1. **Claims sheet:** every claim with source file, window, interval, and exploratory/confirmed label.
-2. **Recompute** each number from saved result rows, not from memory notes. A mismatch blocks the post.
-3. **Draft** text and charts.
-4. **Review** by three independent reviewers: forecasting statistician, HA user without ML background, and a
-   sceptic for overclaiming and privacy. Repeat until no serious objection remains; after three rounds, open
-   objections go to the owner.
-5. **Owner** reads, corrects or vetoes, and explicitly approves publishing.
+1. **Claims table (scripted):** every number recomputed from saved result rows, never copied from memory notes,
+   with source file, window, block count, interval and exploratory/confirmed label. A mismatch blocks the post.
+2. **Draft** text and charts.
+3. **Review** by three independent reviewers:
+   - forecasting statistician, who gets the row files, recomputes the headline numbers and must answer: was either
+     model developed on this window? Are the rule fixed in advance and its outcome stated? Are all its metrics
+     shown? Is there a naive baseline? How many blocks?
+   - HA user without ML background
+   - sceptic for overclaiming and privacy
+   At most two rounds; open objections then go to the owner. Any changed number is reviewed again.
+4. **Owner** reads, corrects or vetoes, and explicitly approves publishing.
 
 ## Soundness rules
-- Exploratory unless the rule was fixed before the data was seen. Reused windows are named.
-- An interval that includes zero is reported as "no clear difference", never as a win.
+- Exploratory unless the rule was fixed before the data was seen and neither model was developed on that data.
+- State the pre-registered rule and its outcome, including "inconclusive". Other metrics are labelled secondary.
+- An interval that includes zero is "no clear difference". Below 10 week blocks nothing is called clear, only
+  "suggestive". Say how many comparisons were made.
+- Always show a naive baseline, the bias, and absolute kWh next to percentages.
 - Claims are about this house. Intervals cover variation over time, not across homes.
 
 ## Privacy rules
-- No raw or dated hourly/daily series; only window-level aggregates and average profiles.
-- No location, names, absences or holidays. The public-hygiene check must pass.
-- **Every branch pushed to Forgejo becomes public through the GitHub mirror.** Drafts, claims sheets and review
-  notes stay local until the owner approves publishing.
+- Publish error metrics only, by window or lead time.
+- No load profiles by clock hour or weekday (they are the household routine), no dated series, no list of dropped
+  days. An exception needs the owner's decision per post.
+- Charts are static images without embedded data. No location, names, absences or holidays.
+- The hygiene check cannot detect routines or read images, so the sceptic checks both by eye.
+- **Every branch pushed to Forgejo becomes public through the GitHub mirror**, this spec included once its branch
+  is pushed or merged. Drafts, claims tables and review notes stay local until the owner approves publishing.
 
 ## Hosting (Claude's call)
 - Orphan `gh-pages` branch in this repo, plain Markdown on GitHub's built-in Jekyll. Publishing does not touch
-  `dev`, `main` or a deploy, and the internal files in `docs/` are not rendered as a site.
+  `dev`, `main` or a deploy.
+- The branch carries its own copy of the pre-commit config and hygiene checker, excluded from the site. The
+  checker runs with the local denylist before every push; CI does not cover this branch.
+- Pushing publishes at once and cannot be fully undone: one squashed commit per post, only after approval. Never
+  edit on GitHub.
 - The owner enables Pages once in the GitHub settings; no GitHub login exists in this environment.
-- Per post: one Discussion for comments and a short forum note, both posted by the owner. The owner writes the
-  forum note in their own words, after checking the forum's current AI rules.
+- Per post: one Discussion for comments, posted by the owner. A forum note is optional, in the owner's own words,
+  after checking the forum's current AI rules.
 
-## Pilot: "Can a pretrained AI model beat one trained on my house?"
-Source: `data/backtest/chronos/`, `backtest/experiments/chronos_baseline.py`.
-Chronos-2 against the hef model, day-ahead, change in error with 95 % interval (positive = Chronos worse):
+## Pilot: "An AI that had never seen my house matched my own model, until I fixed a bug"
+Working title. Source: `data/backtest/chronos/`, `data/backtest/origin_known_fills_{gate,noharm}/`,
+`backtest/experiments/chronos_baseline.py`. Chronos-2 against hef, day-ahead, positive = Chronos worse, 95 %
+week-block bootstrap. "Fix" = the serve-time fills shipped 2026-12-10.
 
-| | Jan-Mar 2026 (66 days) | Nov-Dec 2026 (30 days) |
+| | Jan-Mar 2026, 66 days, 12 blocks | Nov-Dec 2026, 25 days, 4 blocks |
 |---|---|---|
-| Hourly error | -1.5 % [-3.8, +0.3] | -7.4 % [-12.9, -2.8] |
-| 3 h block error | +4.8 % [-4.1, +14.1] | +2.0 % [-14.9, +22.1] |
-| Daily total error | +20.9 % [-3.5, +61.7] | +91.3 % [+21.2, +190.0] |
+| 3 h blocks, before fix | +0.5 % [-9.8, +11.3] | -14.6 % [-25.7, -7.2] |
+| 3 h blocks, after fix | +4.8 % [-4.1, +13.9] | -0.1 % [-22.8, +17.4] |
+| Daily total, before fix | +10.4 % [-19.1, +62.8] | -9.1 % [-39.0, +12.6] |
+| Daily total, after fix | +20.9 % [-4.2, +59.6] | +65.1 % [-14.9, +171.3] |
 
-- Reading: no simple winner. Chronos was better by the hour and worse on daily totals, each clear only in the
-  second window. "hef wins" is not supported on 3 h blocks.
-- Averaging both models looked best on 3 h blocks, but both windows were reused: exploratory.
-- The claims sheet must settle what weather and history each model saw, and whether the comparison is fair.
+- **Not a fair race after the fix:** the fix was developed on target days 11-10..12-08, so the Nov-Dec "after" rows
+  flatter hef. Jan-Mar was its no-harm check, so it is reused as well. Everything here is exploratory.
+- **Pre-registered rule (2026-12-17):** Chronos within 2 % of hef on 3 h blocks in both windows, or hef clearly
+  better. Neither was met: inconclusive. Chronos failed the energy-manager score in both windows.
+- **Hourly error** (Chronos -1.5 % and -8.4 % after the fix) is secondary: it rewards forecasting too low, and
+  Chronos runs low by 2.0 and 3.5 kWh/day.
+- **Must be in the post:** both models got actual rather than forecast weather; Chronos got 28 days of history and
+  no tuning; hef retrains on all history; daily totals add hourly medians, which penalises Chronos; 12 of 78
+  Jan-Mar days were dropped for missing meter hours.
+- **Framing:** zero-shot against tuned, in one house. Not a ranking of the models.
+- The test ran after the fix, so do not claim that Chronos found the bug.
 
 ## Later candidates
 - The improvement that passed, then failed on fresh data (NaN-lag rows).
-- The model was fine, its inputs were not (serve-time fills): only after its holdout verdict.
+- The model was fine, its inputs were not: the fix in detail, only after its holdout verdict.
 
 ## Success
-After three posts: at least one substantive outside reply on a finding, and the owner still finds the effort
-worth it. Otherwise stop.
+Review after three posts or on 2027-06-30, whichever comes first (date proposed by Claude). Continue only with at
+least one substantive outside reply on a finding and if the owner still finds the effort worth it.
