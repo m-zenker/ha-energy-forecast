@@ -279,6 +279,13 @@ class ThermalPhysicsModel:
             for override, committed_at in self._pending_commits:
                 self._apply_commit(schedule, override, committed_at)
             self._schedule = schedule
+            if self._pending_commits:
+                try:
+                    storage.write_json(schedule, self._schedule_path, indent=2)
+                except OSError as exc:  # still marked as unread: the next use tries both again
+                    _LOGGER.warning(f"DHW schedule not saved, trying again with the next use: {exc}")
+                    self._schedule_unread = True
+                    return
             self._schedule_unread = False
             self._pending_commits = ()
 

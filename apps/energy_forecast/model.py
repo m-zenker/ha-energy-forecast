@@ -383,6 +383,8 @@ class EnergyForecastModel:
         self._model_archive_count: int = model_archive_count
 
         self._load()
+        if self.model is None and self.load_failures:
+            self._load_from_snapshot()
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -1654,18 +1656,14 @@ class EnergyForecastModel:
 
     # ── Persistence ───────────────────────────────────────────────────────────
 
-    def _archive_current(self) -> None:
-        """Copy the current model files to a timestamped archive subdirectory.
+    def _archive_current(self) -> Path | None:
+        """Copy the current model files to a timestamped archive folder and return it; None if that failed.
 
-        Called before overwriting the active model files.  Skipped when no
-        model exists yet (first-ever save).  Prunes the oldest archive
-        directories beyond self._model_archive_count.
+        Called before overwriting the active model files. _prune_archive() removes the oldest folders.
         """
-        if not self._model_path.exists():
-            return  # nothing to archive on first save
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+        snap_dir = self._archive_dir / stamp
         try:
-            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-            snap_dir = self._archive_dir / stamp
             snap_dir.mkdir(parents=True, exist_ok=True)
             _artifacts = [
                 self._model_path,
@@ -1685,12 +1683,20 @@ class EnergyForecastModel:
                 sidecar = src.with_suffix(src.suffix + ".sha256")
                 if sidecar.exists():
                     shutil.copy2(sidecar, snap_dir / sidecar.name)
-            # Prune oldest archives beyond the configured limit
-            dirs = sorted(self._archive_dir.iterdir())
-            while len(dirs) > self._model_archive_count:
-                shutil.rmtree(dirs.pop(0))
+            return snap_dir
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Model archive failed (save will continue): %s", exc)
+            shutil.rmtree(snap_dir, ignore_errors=True)  # an incomplete one would push out a good one
+            return None
+
+    def _prune_archive(self) -> None:
+        """Remove the oldest archive folders beyond the configured number."""
+        try:
+            dirs = sorted(self._archive_dir.iterdir()) if self._archive_dir.exists() else []
+            while len(dirs) > self._model_archive_count:
+                shutil.rmtree(dirs.pop(0))
+        except OSError as exc:
+            _LOGGER.warning("Old model archives not removed: %s", exc)
 
     def _remove_files_missing_in(self, snapshot: Path) -> None:
         """Delete current model files that *snapshot* does not have: they belong to the model being replaced."""
@@ -1711,23 +1717,56 @@ class EnergyForecastModel:
         """Return the newest archive folder whose main model and metadata load and are from one run."""
         folders = [d for d in self._archive_dir.iterdir() if d.is_dir()] if self._archive_dir.exists() else []
         if not folders:
-            _LOGGER.warning("rollback_model: no archive available — nothing to restore.")
+            _LOGGER.warning("No model archive available — nothing to restore.")
         for folder in sorted(folders, reverse=True):
-            name = self._meta_path.name
-            try:
-                files = _read_pickle(folder / name).get("files")
-                name = self._model_path.name
-                _read_pickle(folder / name, files)
+            problem = self._problem_of_set(folder)
+            if problem is None:
                 return folder
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.error(
-                    "rollback_model: %s in archive %s cannot be loaded (%s: %s) — not used.",
-                    name,
-                    folder.name,
-                    type(exc).__name__,
-                    exc,
-                )
+            _LOGGER.error("Model archive %s is not used: %s", folder.name, problem)
         return None
+
+    def _problem_of_set(self, folder: Path) -> str | None:
+        """Why the main model and metadata in *folder* cannot be used together; None if they can."""
+        name = self._meta_path.name
+        try:
+            files = _read_pickle(folder / name).get("files")
+            name = self._model_path.name
+            _read_pickle(folder / name, files)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            return f"{name} cannot be loaded ({type(exc).__name__}: {exc})"
+
+    def _load_from_snapshot(self) -> None:
+        """After a start without a usable model: go on with the newest archived one until the next retrain."""
+        failures = self.load_failures
+        snapshot = self._newest_usable_snapshot()
+        if snapshot is None:
+            return
+        try:
+            self._restore(snapshot)
+        except OSError as exc:
+            _LOGGER.error("The archived model %s could not be restored: %s", snapshot.name, exc)
+            return
+        self._load()
+        # Kept until the files are written again, so that the next retrain does not wait for a week.
+        for part, error in failures.items():
+            self.load_failures.setdefault(part, f"{error} (using the snapshot {snapshot.name})")
+        _LOGGER.warning("The saved model cannot be used — going on with the archived one from %s.", snapshot.name)
+
+    def _restore(self, snapshot: Path) -> None:
+        """Replace the current model files by those of *snapshot*."""
+        # Copy everything first: a full disk must not leave a mix of two models or none at all.
+        staging = self._model_dir / ".rollback"
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            staging.mkdir()
+            for src in snapshot.iterdir():
+                shutil.copy2(src, staging / src.name)
+            for src in list(staging.iterdir()):
+                os.replace(src, self._model_dir / src.name)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        self._remove_files_missing_in(snapshot)
 
     def rollback_model(self) -> bool:
         """Restore the newest archived model that loads, with its appliance profiles, and reload it.
@@ -1740,18 +1779,7 @@ class EnergyForecastModel:
             if snapshot is None:
                 return False
             _LOGGER.warning("rollback_model: restoring from archive %s", snapshot.name)
-            # Copy everything first: a full disk must not leave a mix of two models or none at all.
-            staging = self._model_dir / ".rollback"
-            shutil.rmtree(staging, ignore_errors=True)
-            try:
-                staging.mkdir()
-                for src in snapshot.iterdir():
-                    shutil.copy2(src, staging / src.name)
-                for src in list(staging.iterdir()):
-                    os.replace(src, self._model_dir / src.name)
-            finally:
-                shutil.rmtree(staging, ignore_errors=True)
-            self._remove_files_missing_in(snapshot)
+            self._restore(snapshot)
             self._load()
             return True
         except Exception as exc:  # noqa: BLE001
@@ -1762,8 +1790,28 @@ class EnergyForecastModel:
         """Archive the current files, then save this training run; the band files follow later.
 
         The metadata is written after the parts it lists. Until then they do not match and are not loaded.
+        If a write fails, the archived files are put back and the error is raised.
         """
-        self._archive_current()
+        snapshot = None
+        if self._model_path.exists() and self._problem_of_set(self._model_dir) is None:
+            snapshot = self._archive_current()
+        try:
+            self._save_run(signatures)
+        except Exception:
+            if snapshot is not None:
+                self._undo_save(snapshot)
+            raise
+        self._prune_archive()
+
+    def _undo_save(self, snapshot: Path) -> None:
+        try:
+            self._restore(snapshot)
+            shutil.rmtree(snapshot, ignore_errors=True)  # the same files again
+            _LOGGER.warning("The new model could not be saved — the previous files are back.")
+        except OSError as exc:
+            _LOGGER.error("The previous model files could not be put back, they are in %s: %s", snapshot, exc)
+
+    def _save_run(self, signatures: dict | None) -> None:
         if signatures is not None:
             self._appliance_signatures = signatures
             self._save_signatures()
@@ -1818,6 +1866,8 @@ class EnergyForecastModel:
             "weather_tail": self._weather_tail,
             "heating_buffer_smooth_h": self._heating_buffer_smooth_h,
         }
+        # Without its hash file the metadata is still accepted, with an outdated one the model is lost.
+        self._meta_path.with_suffix(self._meta_path.suffix + ".sha256").unlink(missing_ok=True)
         _write_sidecar(self._meta_path, storage.write_pickle(meta, self._meta_path))
         self.load_failures.pop("meta", None)
 
