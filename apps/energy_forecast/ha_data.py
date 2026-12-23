@@ -11,13 +11,13 @@ import logging
 import re
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     import hassapi as hass
     import pandas as pd
 
-from . import storage
+from . import storage, units
 from .const import (
     CACHE_PATH,
     CACHE_PATH_15M,
@@ -404,19 +404,15 @@ def _raw_to_kwh_diff(
     resolution: str,
     max_kwh: float,
     timezone: str = "Europe/Zurich",
-    unit_multiplier: float = 1.0,
     end_time: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Convert raw cumulative meter readings to per-slot kWh differences.
 
     Args:
-        raw_ha:          DataFrame with columns [timestamp (tz-aware), value].
+        raw_ha:          DataFrame with columns [timestamp (tz-aware), value (kWh)].
         resolution:      Pandas offset string, e.g. "1h" or "15min".
-        max_kwh:         Per-slot upper bound (in kWh, applied after conversion);
-                         slots above this are filtered out.
+        max_kwh:         Per-slot upper bound; slots above this are filtered out.
         timezone:        Timezone to convert to before stripping tzinfo.
-        unit_multiplier: Factor to convert raw diff values to kWh.
-                         1.0 for kWh sensors, 1000.0 for MWh, 0.001 for Wh.
         end_time:        Optional tz-aware timestamp (same tz as raw_ha) through
                          which the resampled series is extended before
                          forward-filling. Without it, resample() stops at the
@@ -450,8 +446,6 @@ def _raw_to_kwh_diff(
     raw_diff = slotted.diff()
     diff = raw_diff.clip(lower=0).reset_index()
     diff.columns = ["timestamp", "gross_kwh"]
-    if unit_multiplier != 1.0:
-        diff["gross_kwh"] = diff["gross_kwh"] * unit_multiplier
     if diff["timestamp"].dt.tz is not None:
         diff["timestamp"] = diff["timestamp"].dt.tz_convert(timezone).dt.tz_localize(None)
     keep = (raw_diff.to_numpy() >= 0) & (diff["gross_kwh"] < max_kwh)
@@ -523,13 +517,13 @@ def fetch_energy_history(
     entity_id: str,
     cache_path: Path = CACHE_PATH,
     timezone: str = "Europe/Zurich",
-    unit_multiplier: float = 1.0,
+    energy_unit: str | None = None,  # overrides the unit of the sensor
 ) -> pd.DataFrame:
     """Pull grid-import history, merging local CSV with fresh HA data."""
     import pandas as pd
 
     # 1. Fetch fresh data from HA
-    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone)
+    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone, quantity="energy", unit_override=energy_unit)
 
     if raw_ha.empty:
         _LOGGER.warning(
@@ -543,7 +537,6 @@ def fetch_energy_history(
         "1h",
         MAX_HOURLY_KWH,
         timezone=timezone,
-        unit_multiplier=unit_multiplier,
         end_time=pd.Timestamp.now(tz=timezone),
     )
 
@@ -575,7 +568,7 @@ def fetch_recent_energy(
     entity_id: str,
     cache_path: Path = CACHE_PATH,
     timezone: str = "Europe/Zurich",
-    unit_multiplier: float = 1.0,
+    energy_unit: str | None = None,  # overrides the unit of the sensor
 ) -> pd.DataFrame:
     """Lightweight update for hourly sensor refreshes.
 
@@ -591,7 +584,7 @@ def fetch_recent_energy(
 
     # 1. Fetch only the last 2 days from HA — enough to cover `hours`
     #    plus a small overlap buffer for the diff() boundary.
-    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone)
+    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone, quantity="energy", unit_override=energy_unit)
 
     # 2. Process into hourly kWh and keep only the recent window
     df_new = _raw_to_kwh_diff(
@@ -599,7 +592,6 @@ def fetch_recent_energy(
         "1h",
         MAX_HOURLY_KWH,
         timezone=timezone,
-        unit_multiplier=unit_multiplier,
         end_time=pd.Timestamp.now(tz=timezone),
     )
 
@@ -631,7 +623,7 @@ def fetch_energy_history_15m(
     entity_id: str,
     cache_path: Path = CACHE_PATH_15M,
     timezone: str = "Europe/Zurich",
-    unit_multiplier: float = 1.0,
+    energy_unit: str | None = None,  # overrides the unit of the sensor
 ) -> pd.DataFrame:
     """Pull grid-import history at 15-min resolution, merging local CSV with fresh HA data.
 
@@ -641,7 +633,7 @@ def fetch_energy_history_15m(
     """
     import pandas as pd
 
-    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone)
+    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone, quantity="energy", unit_override=energy_unit)
 
     if raw_ha.empty:
         _LOGGER.warning(
@@ -654,7 +646,6 @@ def fetch_energy_history_15m(
         "15min",
         MAX_15MIN_KWH,
         timezone=timezone,
-        unit_multiplier=unit_multiplier,
         end_time=pd.Timestamp.now(tz=timezone),
     )
 
@@ -682,7 +673,7 @@ def fetch_recent_energy_15m(
     entity_id: str,
     cache_path: Path = CACHE_PATH_15M,
     timezone: str = "Europe/Zurich",
-    unit_multiplier: float = 1.0,
+    energy_unit: str | None = None,  # overrides the unit of the sensor
 ) -> None:
     """Lightweight 15-minute cache update. Appends new slots without a full resync.
 
@@ -691,14 +682,13 @@ def fetch_recent_energy_15m(
     """
     import pandas as pd
 
-    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone)
+    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone, quantity="energy", unit_override=energy_unit)
 
     df_new = _raw_to_kwh_diff(
         raw_ha,
         "15min",
         MAX_15MIN_KWH,
         timezone=timezone,
-        unit_multiplier=unit_multiplier,
         end_time=pd.Timestamp.now(tz=timezone),
     )
 
@@ -1016,7 +1006,7 @@ def fetch_sub_sensor_history(
     """
     import pandas as pd
 
-    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone)
+    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone, quantity="energy")
 
     if not raw_ha.empty:
         diff = _hourly_counter_increments(raw_ha)
@@ -1068,7 +1058,7 @@ def fetch_recent_sub_sensor(
     """
     import pandas as pd
 
-    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone)
+    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone, quantity="energy")
 
     if not raw_ha.empty:
         diff = _hourly_counter_increments(raw_ha)
@@ -1107,7 +1097,7 @@ def fetch_generic_sensor_history(
     """Pull generic sensor history (absolute values), merging local CSV cache with fresh HA data."""
     import pandas as pd
 
-    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone)
+    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone, quantity=_quantity_of(column_name))
 
     if not raw_ha.empty:
         hourly = raw_ha.set_index("timestamp")["value"].resample("1h").last().ffill().reset_index()
@@ -1146,7 +1136,7 @@ def fetch_recent_generic_sensor(
     """
     import pandas as pd
 
-    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone)
+    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone, quantity=_quantity_of(column_name))
 
     if not raw_ha.empty:
         hourly = raw_ha.set_index("timestamp")["value"].resample("1h").last().ffill().reset_index()
@@ -1233,7 +1223,7 @@ def fetch_climate_history(
     """Pull climate current_temperature and setpoint history, merging local cache with fresh HA data."""
     import pandas as pd
 
-    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone, include_attributes=True)
+    raw_ha = _fetch_history(app, entity_id, days=30, timezone=timezone, include_attributes=True, quantity="temperature")
 
     df_new = _fresh_climate(raw_ha)
 
@@ -1270,7 +1260,7 @@ def fetch_recent_climate(
     """Lightweight update for climate hourly refreshes."""
     import pandas as pd
 
-    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone, include_attributes=True)
+    raw_ha = _fetch_history(app, entity_id, days=2, timezone=timezone, include_attributes=True, quantity="temperature")
 
     df_new = _fresh_climate(raw_ha)
 
@@ -1563,10 +1553,98 @@ def _history_states(raw: Any, entity_id: str) -> list[dict] | None:
     return None
 
 
+Quantity = Literal["energy", "temperature"]
+_TEMPERATURE_COLUMNS = frozenset({"buffer_temp", "heating_buffer_temp"})
+_warned_units: set[tuple[str, str]] = set()  # one warning per entity and reason
+
+
+def _quantity_of(column_name: str) -> Quantity | None:
+    """What a generic sensor measures; None (an on/off state, a COP) is never converted."""
+    return "temperature" if column_name in _TEMPERATURE_COLUMNS else None
+
+
+def _warn_unit(entity_id: str, reason: str, message: str) -> None:
+    if (entity_id, reason) not in _warned_units:
+        _warned_units.add((entity_id, reason))
+        _LOGGER.warning("%s %s", entity_id, message)
+
+
+def convert(values: Any, unit: Any, quantity: Quantity) -> Any:
+    """Values in kWh or °C; the same object if there is nothing to convert. Raises UnsupportedUnit."""
+    if quantity == "temperature":
+        return units.to_celsius(values, unit)
+    factor = units.energy_factor(unit)
+    return values if factor == 1.0 else values * factor
+
+
+def _to_standard_unit(
+    app: hass.Hass, entity_id: str, df: pd.DataFrame, row_units: pd.Series, quantity: Quantity, override: str | None
+) -> pd.DataFrame:
+    """Convert every row by its own unit, because the unit of a sensor can change within the window.
+
+    A row without one takes the unit of the row before it, then the current one of the entity. Rows in a unit that
+    cannot be converted are left out if the sensor has a usable unit by now; otherwise UnsupportedUnit is raised.
+    """
+    if override:
+        df["value"] = convert(df["value"], override, quantity)
+        return df
+    row_units = row_units.astype(object).ffill()
+    if row_units.isna().any():
+        current = units.clean(app.get_state(entity_id, attribute="unit_of_measurement"))
+        if not current and row_units.isna().all():
+            _warn_unit(entity_id, "none", f"has no unit; {'kWh' if quantity == 'energy' else '°C'} is assumed.")
+        row_units = row_units.where(row_units.notna(), current)
+    convert(0.0, row_units.iloc[-1], quantity)  # raises if the sensor is unusable now
+    unusable = []
+    for unit in row_units.unique():
+        rows = row_units == unit
+        try:
+            converted = convert(df.loc[rows, "value"], unit, quantity)
+        except units.UnsupportedUnit:
+            unusable.append(unit)
+            continue
+        if rows.all():
+            df["value"] = converted
+        else:
+            df.loc[rows, "value"] = converted
+    if unusable:
+        _warn_unit(entity_id, str(unusable), f"has older values in {', '.join(unusable)}; they are left out.")
+        df = df[~row_units.isin(unusable)].reset_index(drop=True)
+    return df
+
+
+def climate_unit(app: hass.Hass) -> str:
+    """Temperature unit of Home Assistant, in which it gives the values of thermostats; empty if unknown."""
+    try:
+        return units.clean(app.get_plugin_config()["unit_system"]["temperature"])
+    except Exception:  # noqa: BLE001 — not every AppDaemon version or namespace has it
+        return ""
+
+
+def _climate_to_celsius(app: hass.Hass, df: pd.DataFrame) -> pd.DataFrame:
+    import pandas as pd
+
+    unit = climate_unit(app)
+    if unit in ("", "°C"):
+        return df
+    for column in ("current_temperature", "temperature"):
+        if column in df.columns:
+            df[column] = units.to_celsius(pd.to_numeric(df[column], errors="coerce"), unit)
+    return df
+
+
 def _fetch_history(
-    app: hass.Hass, entity_id: str, days: int, timezone: str = "Europe/Zurich", include_attributes: bool = False
+    app: hass.Hass,
+    entity_id: str,
+    days: int,
+    timezone: str = "Europe/Zurich",
+    include_attributes: bool = False,
+    quantity: Quantity | None = None,
+    unit_override: str | None = None,
 ) -> pd.DataFrame:
     """Internal helper to call AppDaemon's get_history API.
+
+    With *quantity*, the values are returned in kWh or °C (see _to_standard_unit).
 
     Windows longer than _HISTORY_CHUNK_DAYS are fetched as contiguous chunks.
     All-or-nothing: if any chunk fails, an empty DataFrame is returned — a missing
@@ -1636,11 +1714,17 @@ def _fetch_history(
                         val = 0.0
                     else:
                         val = float(raw_state)
-                    rows.append({"timestamp": ts, "value": val})
+                    unit = (state.get("attributes") or {}).get("unit_of_measurement")
+                    rows.append({"timestamp": ts, "value": val, "unit": units.clean(unit) or None})
             except (ValueError, KeyError, TypeError):
                 continue
 
     df = pd.DataFrame(rows)
     if len(windows) > 1 and not df.empty:
         df = df.drop_duplicates(subset=["timestamp"], keep="first").sort_values("timestamp").reset_index(drop=True)
-    return df
+    if df.empty:
+        return df
+    if include_attributes:
+        return _climate_to_celsius(app, df) if quantity == "temperature" else df
+    row_units = df.pop("unit")
+    return df if quantity is None else _to_standard_unit(app, entity_id, df, row_units, quantity, unit_override)

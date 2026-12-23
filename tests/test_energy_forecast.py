@@ -4971,7 +4971,7 @@ class _FakeRetrain(_RetrainParts):
         self._enable_regimes = False
         self._regime_count = 3
         self._climate_room_areas = None
-        self._unit_multiplier = 1.0
+        self._energy_unit = None
         self._physics_model = None
         self._physics_heating_buffer_df = None
         self._physics_config: dict = {}
@@ -5300,7 +5300,7 @@ class _FakeUpdateSensors:
         self._cache_path = cache_path
         self._cache_path_15m = cache_path.parent / "energy_history_15m.csv"
         self._timezone = "Europe/Zurich"
-        self._unit_multiplier = 1.0
+        self._energy_unit = None
         self._ev_threshold = 7.0
         self._ev_charger_kw = 9.0
         self._ev_charging_sensor = None

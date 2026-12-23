@@ -201,7 +201,7 @@ def test_unreadable_history_cancels_retrain(tmp_path):
     from energy_forecast.energy_forecast import EnergyForecast
 
     app = MagicMock()
-    app._cache_path, app._timezone, app._unit_multiplier = tmp_path / "energy_history.csv", TZ, 1.0
+    app._cache_path, app._timezone, app._energy_unit = tmp_path / "energy_history.csv", TZ, None
     app._cache_path.mkdir()  # reading a folder is an OSError, whatever the user's rights
     with pytest.raises(storage.StorageUnreadable):
         EnergyForecast._retrain(app)

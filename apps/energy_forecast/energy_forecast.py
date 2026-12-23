@@ -531,24 +531,12 @@ class EnergyForecast(hass.Hass):
         self._drop_features: tuple[str, ...] = resolve_feature_groups(self._drop_feature_groups)
         self._cache_path: Path = Path(self.args.get("cache_path", str(CACHE_PATH)))
         self._cache_path_15m: Path = self._cache_path.parent / "energy_history_15m.csv"
-        _energy_unit: str = str(self.args.get("energy_unit", "kWh"))
+        # Only a given setting counts: it is used for the main meter, whatever Home Assistant says about its unit.
+        self._energy_unit: str | None = units.clean(self.args.get("energy_unit")) or None
         try:
-            self._unit_multiplier: float = units.energy_factor(_energy_unit)
-        except units.UnsupportedUnit:
-            _LOGGER.warning(
-                "energy_unit %r not recognised (valid: %s) — defaulting to kWh",
-                _energy_unit,
-                ", ".join(units.ENERGY_TO_KWH),
-            )
-            self._unit_multiplier = 1.0
-        if self._unit_multiplier != 1.0:
-            _LOGGER.warning(
-                "energy_unit=%s: fetched values will be multiplied by %.4g. "
-                "If energy_history.csv was built without this setting, delete it "
-                "so it rebuilds with correct kWh values.",
-                _energy_unit,
-                self._unit_multiplier,
-            )
+            units.energy_factor(self._energy_unit)
+        except units.UnsupportedUnit as exc:
+            raise units.UnsupportedUnit(f"energy_unit: {exc}") from None
         self._timezone: str = resolve_timezone(self.args.get("timezone") or None, self.get_timezone(), _LOGGER)
         self._holiday_canton: str | None = self.args.get("holiday_canton") or None
         self._holiday_country: str = str(self.args.get("holiday_country", "CH")).upper()
@@ -2165,7 +2153,7 @@ class EnergyForecast(hass.Hass):
             self._energy_sensor,
             cache_path=self._cache_path,
             timezone=self._timezone,
-            unit_multiplier=self._unit_multiplier,
+            energy_unit=self._energy_unit,
         )
 
         if len(energy_df) < MIN_HISTORY_HOURS:
@@ -2540,7 +2528,7 @@ class EnergyForecast(hass.Hass):
                 self._energy_sensor,
                 cache_path=self._cache_path_15m,
                 timezone=self._timezone,
-                unit_multiplier=self._unit_multiplier,
+                energy_unit=self._energy_unit,
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("15m cache update failed (non-fatal): %s", exc)
@@ -2611,7 +2599,7 @@ class EnergyForecast(hass.Hass):
                 self._energy_sensor,
                 cache_path=self._cache_path,
                 timezone=self._timezone,
-                unit_multiplier=self._unit_multiplier,
+                energy_unit=self._energy_unit,
             )
             full_actuals = _strip_tz(full_actuals, self._timezone)
 
@@ -3123,7 +3111,7 @@ class EnergyForecast(hass.Hass):
                 self._energy_sensor,
                 cache_path=self._cache_path_15m,
                 timezone=self._timezone,
-                unit_multiplier=self._unit_multiplier,
+                energy_unit=self._energy_unit,
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("15m cache hourly update failed (non-fatal): %s", exc)
@@ -3153,7 +3141,8 @@ class EnergyForecast(hass.Hass):
         if state in (None, "unavailable", "unknown"):
             return None
         try:
-            value = float(state)
+            unit = self.get_state(self._outdoor_sensor, attribute="unit_of_measurement")
+            value = units.to_celsius(float(state), unit)
         except (ValueError, TypeError):
             return None
         return value if LIVE_TEMP_RANGE[0] <= value <= LIVE_TEMP_RANGE[1] else None  # also excludes nan
@@ -3430,6 +3419,7 @@ class EnergyForecast(hass.Hass):
     def _read_live_rooms(self) -> dict[str, RoomNow | None]:
         """Temperature and setpoint of each room as Home Assistant shows them; None without a usable reading."""
         rooms: dict[str, RoomNow | None] = {}
+        unit = ha_data.climate_unit(self) if self._climate_entities else ""
         for entity_id in self._climate_entities:
             rooms[entity_id] = None
             try:
@@ -3437,7 +3427,8 @@ class EnergyForecast(hass.Hass):
                 if full.get("state") in (None, "unavailable", "unknown"):
                     continue
                 attributes = full.get("attributes") or {}
-                room = RoomNow(float(attributes["current_temperature"]), float(attributes["temperature"]))
+                current, setpoint = float(attributes["current_temperature"]), float(attributes["temperature"])
+                room = RoomNow(units.to_celsius(current, unit), units.to_celsius(setpoint, unit))
                 if math.isfinite(room.current_temp) and math.isfinite(room.setpoint):
                     rooms[entity_id] = room
             except (KeyError, TypeError, ValueError):

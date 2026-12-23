@@ -32,7 +32,9 @@ def test_unusual_consumption_ends_without_new_actuals(age_h, expected):
     [("-12.5", -12.5), ("60", 60.0), ("nan", None), ("inf", None), ("-61", None), ("85.0", None), ("abc", None)],
 )
 def test_live_temperature_must_be_plausible(state, expected):
-    app = SimpleNamespace(_outdoor_sensor="sensor.outdoor", get_state=lambda entity: state)
+    app = SimpleNamespace(
+        _outdoor_sensor="sensor.outdoor", get_state=lambda entity, attribute=None: None if attribute else state
+    )
     assert EnergyForecast._read_live_temp(app) == expected
 
 
