@@ -1,6 +1,6 @@
 # Findings blog: design
 
-**Date:** 2026-12-23 · **Status:** independently reviewed once, awaiting owner approval
+**Date:** 2026-12-23 · **Status:** independently reviewed once, approved by owner 2026-12-23
 **Replaces:** the bi-weekly prompts in `2026-06-22-community-engagement-design.md`
 
 ## Why
