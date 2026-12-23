@@ -10,11 +10,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Breaking:** a value that is not known is now shown as `unknown` instead of 0. This applies to the forecast totals, blocks and bands, the model error, the accuracy sensors (some of them were `unavailable` before), the charging sensors and the scenario sensors. In the `forecast` attribute of the hourly sensor, an hour without a value is left out. Check automations and templates that expect a number.
+
+- **Breaking:** `shap_top_features` now holds the share of each driver from 0 to 1, and `shap_narrative` shows it in percent. Before, the numbers were labelled kWh but were not. `dashboard/shap-importance.yaml` is adapted.
+
+- **Breaking:** the charging sensor for today has the state class `total_increasing`, so Home Assistant handles its reset at midnight. The one for yesterday has no state class any more, because it is not a counter; Home Assistant may offer to delete its long-term statistics.
+
+- With `mqtt_discovery`, new installations get the entity ids listed in the README, whatever the Home Assistant version. Entities that already exist keep their ids and history.
+
+- **Breaking:** `physics: false` switches the physics model off; before, it switched it on. A text, a number or a list there also switches it off, with a warning. A `heating_temp_on` above `heating_temp_off` stops the start with an error.
+
+- Settings that take a list also accept a single value or a text with commas. `weight_halflife_days: 0` switches the weighting off instead of stopping the start. A sensor in `baseline_included_sensors` that is not in `sub_energy_sensors` gives a warning.
+
 - **Breaking:** the thermal pressure sensor now has the unit `°C`, which it always was, instead of `°C·m²`. Home Assistant may ask you once whether to convert its long-term statistics; choose to change the unit without converting the values. Until you do, it records no new long-term statistics for this sensor.
 
 - `apps/energy_forecast/model.py` — the `lag_24h … NaN values` WARNING no longer fires on every prediction. Of the 48 horizon rows, 24 look up `lag_24h` in the future and are NaN by construction; the warning now counts only NaNs beyond those and fires when more than half of the remaining rows are missing (a real gap in `recent_actuals`). It is also logged once per distinct NaN count, so a burst of `get_scenario` calls (EM's legionella candidate walk scores up to 24 hours back-to-back) no longer repeats the identical line. Lags of 48 h and longer behave as before. Log-only, no change to predictions.
 
 ### Added
+
+- `apps/energy_forecast/energy_history_backfill.py` — new setting `cache_path` for the import tool. Use the same value as in the main app; before, the imported history went to the default place and was not used.
 
 - `apps/energy_forecast/energy_forecast.py` — the hourly forecast sensor (`sensor.ha_energy_forecast_hourly`) now also publishes `history`: the last 48 complete hours as `{start, forecast_day_ahead, actual}` plus `history_basis`. `forecast_day_ahead` is the first stored forecast for that hour (at most 25 h ahead, the value the 7/30-day MAE scores); `actual` is the baseline consumption on the training-target basis (EV and appliance sub-meters subtracted, EV-excluded hours `null`), `null` throughout while the actuals are still on the legacy basis (`history_basis: raw`). Missing hours stay `null` (never zero-filled), the spring-forward hour is dropped, and a failure building the history only logs a warning and never blocks the forecast publish. Additive attribute: the `forecast` attribute and the model are unchanged. Read by the EM dashboard consumption chart (past hours).
 - `backtest/experiments/chronos_baseline.py` — offline benchmark that compares the LightGBM forecast with pretrained forecasting models used without any training on this house (Chronos-2 with weather and calendar inputs, Chronos-Bolt on consumption history only). It reuses the forecast times of two earlier backtest windows and scores all arms with the existing backtest scorers. The models run in a separate Python env with PyTorch, so neither project env gains a dependency. The steps are documented in `backtest/README.md`. Backtest tooling, nothing to deploy.
@@ -34,6 +48,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
 
 ### Fixed
+
+- `apps/energy_forecast/model.py`, `apps/energy_forecast/energy_forecast.py` — on the day the clocks go forward, the hour that does not exist is no longer part of the forecast. It added about an hour of consumption to that day. A scheduled appliance run across the change now covers the right hours.
+
+- `apps/energy_forecast/ha_data.py`, `apps/energy_forecast/weather.py`, `apps/energy_forecast/const.py` — excluded ranges and SRG-SSR forecasts around a clock change work with pandas 2 as well as pandas 3.
+
+- `apps/energy_forecast/energy_forecast.py` — if pandas or numpy is missing, the setup status sensor says so. Before, the app failed to load without a message in Home Assistant.
+
+- `dashboard/` — the ids of the bands and of the unusual-consumption sensor match the entities that the app creates.
 
 - **Every sensor is converted by its own unit.** `apps/energy_forecast/units.py`, `apps/energy_forecast/ha_data.py` — before, only the main meter was converted, and only with `energy_unit`. A solar, battery or appliance meter in Wh or MWh, and a temperature in °F, was used as if it were kWh or °C. Now every reading is converted to kWh or °C, also if the unit of a sensor changes. The import tool uses the unit of the statistics if `energy_unit` is not set. A sensor with an unusable unit, for example kW, is shown in `sensor.energy_forecast_setup_status` as `unsupported_unit`; if it is one of the main meters, there is no training and no forecast until it is corrected. With sensors in kWh and °C nothing changes.
 
