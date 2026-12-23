@@ -14,6 +14,7 @@ an orphan `gh-pages` branch, pushed only after the owner approves.
 **Spec:** `docs/superpowers/specs/2026-12-23-findings-blog-design.md`
 
 ## Global Constraints
+- No Claude session link in commit messages on either branch (owner 2026-12-23).
 - **Push nothing** (either branch) before the owner's explicit approval in Task 5: the mirror makes it public.
 - Main checkout: `HEF=/home/jovyan/work/ha-energy-forecast`. Code goes in `$HEF/.worktrees/findings-blog` (branch
   `docs/findings-blog`). Drafts, claims and reviews go in `$HEF/data/blog/pretrained-ai/`.
@@ -165,9 +166,9 @@ def test_compare_sign_and_absolute_kwh():
 - [ ] **Step 1: Hand over** the post, chart, open objections and a draft Discussion text. Ask for explicit approval
   to publish. **Stop here until it is given.** On a veto, nothing is pushed.
 - [ ] **Step 2: Assemble.** Copy the post to `_posts/<publish date>-pretrained-ai-vs-my-model.md` with front matter
-  (`layout: post`, `title`, `date`) and `chart.json` and `chart.png` to `assets/pretrained-ai/`, both referenced through
-  `relative_url`. Load vega, vega-lite and vega-embed from jsDelivr at pinned exact versions; the PNG with alt text
-  shows until the chart has loaded, and stays if it cannot. Squash the branch to one commit and run
+  (`layout: post`, `title`, `date`) and `chart.json` and `chart.png` to `assets/pretrained-ai/`, both embedded with
+  `_includes/vega-chart.html`, which loads the self-hosted scripts in `assets/vendor/` (owner 2026-12-23: no third
+  party). The PNG with alt text shows until the chart has loaded, and stays if it cannot. Squash the branch to one commit and run
   the checker over `git ls-files`.
 - [ ] **Step 3: Push** `gh-pages` (plain push). If auto mode refuses, give the owner the exact `!` command.
 - [ ] **Step 4: Owner enables Pages** on GitHub: Settings → Pages → Deploy from a branch → `gh-pages`, `/ (root)`.
@@ -182,5 +183,5 @@ def test_compare_sign_and_absolute_kwh():
   correct `project_chronos_baseline_2026_12_17.md`: "base wins" is not supported on 3 h blocks, and Nov-Dec overlaps
   the fix's development days.
 - [ ] **Step 2: Schedule the stop-or-continue review** as a dated check in `~/.claude/pm/checks/ha-energy-forecast.md`.
-- [ ] **Step 3: Ask the owner** whether to merge `docs/findings-blog` into `train/next`. That makes the spec and
-  this plan public.
+- [ ] **Step 3: Merge `docs/findings-blog` into `train/next`** when the post is published, not before. The owner agreed
+  on 2026-12-23 that spec, plan and `claims.py` may be public.

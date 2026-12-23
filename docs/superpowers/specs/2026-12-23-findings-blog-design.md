@@ -58,7 +58,8 @@ Byline (decided): written by Claude from Martin's experiments, reviewed and appr
 - No load profiles by clock hour or weekday (they are the household routine), no dated series, no list of dropped
   days. An exception needs the owner's decision per post.
 - Charts are Vega-Altair and may be interactive (owner 2026-12-23). An interactive chart embeds its data, so it may
-  hold only the aggregated error figures already in the post's table. A static PNG is the fallback.
+  hold only the aggregated error figures already in the post's table. A static PNG is the fallback. The chart
+  scripts are hosted on the blog, so reading a post sends nothing to a third party.
 - No location, names, absences or holidays.
 - The hygiene check cannot detect routines or read images, so the sceptic checks both by eye.
 - **Every branch pushed to Forgejo becomes public through the GitHub mirror**, this spec included once its branch
