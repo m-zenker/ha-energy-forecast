@@ -19,8 +19,11 @@ import logging
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
+try:
+    import numpy as np
+    import pandas as pd
+except ImportError:  # the app reports it in the setup status
+    np = pd = None
 
 from . import storage
 
@@ -32,7 +35,7 @@ METER_DAY_KWH = 0.5
 MIN_LABEL_DAYS = 60
 MIN_TRANSITIONS = 4
 MIN_DAY_HOURS = 12
-_GRID = np.round(np.arange(5.0, 18.01, 0.5), 1)
+_GRID = tuple(5.0 + 0.5 * step for step in range(27))  # 5 to 18 °C
 
 
 @dataclass(frozen=True)
@@ -117,7 +120,7 @@ def learn_thresholds(label: pd.Series, day_means: pd.Series, label_source: str) 
     prior = int(y[0])
     best: tuple[float, float, float] | None = None
     for on in _GRID:
-        for off in _GRID[_GRID >= on]:
+        for off in (g for g in _GRID if g >= on):
             err = float((simulate_rule(means, prior, on, off).values != y).mean())
             if best is None or err < best[0]:
                 best = (err, float(on), float(off))

@@ -544,6 +544,53 @@ def _notification_outcome(result: Any) -> str:
     return "sent"
 
 
+_REQUIRED_PACKAGES = (
+    ("pandas", "pandas"),
+    ("numpy", "numpy"),
+    ("sklearn", "scikit-learn"),
+    ("requests", "requests"),
+    ("holidays", "holidays"),
+)
+
+
+def _missing_packages() -> list[str]:
+    """The pip names of the required packages that cannot be imported."""
+    missing: list[str] = []
+    for module, pip_name in _REQUIRED_PACKAGES:
+        try:
+            __import__(module)
+        except ImportError as exc:
+            _LOGGER.debug("Import of %s failed: %s", module, exc)
+            missing.append(pip_name)
+    return missing
+
+
+def _listen_mqtt(app: Any) -> None:
+    """Send the messages again when Home Assistant or the broker connection comes back (_mqtt_event_cb)."""
+    app.listen_event(
+        app._mqtt_event_cb,
+        "MQTT_MESSAGE",
+        topic=f"{app._mqtt_discovery_prefix}/status",
+        namespace=app._mqtt_namespace,
+    )
+    # The plugin reports its connection as the same event, with the topic None.
+    app.listen_event(app._mqtt_event_cb, "MQTT_MESSAGE", topic=None, namespace=app._mqtt_namespace)
+    app._mqtt_subscribe_status()
+
+
+def _start_without_pandas(app: Any) -> None:
+    """Show that pandas or numpy is missing and take the forecast away; no timer or service is started."""
+    app._forecast_available = False
+    if app._mqtt_discovery:
+        app._mqtt_publish_all_discovery()
+        app._mqtt_publish_availability("online")
+        app._mqtt_publish_availability("offline", "forecast/")
+        _listen_mqtt(app)
+    app._check_setup()
+    app._publish_unavailable()
+    _LOGGER.error("No forecast without pandas and numpy. Install them and restart AppDaemon.")
+
+
 class EnergyForecast(hass.Hass):
     """AppDaemon app that forecasts household energy consumption."""
 
@@ -556,6 +603,20 @@ class EnergyForecast(hass.Hass):
             module._LOGGER = self.logger
 
         _LOGGER.info("HA Energy Forecast initialising…")
+
+        # MQTT Discovery (opt-in)
+        self._mqtt_discovery: bool = bool(self.args.get("mqtt_discovery", False))
+        self._mqtt_namespace: str = str(self.args.get("mqtt_namespace", "mqtt"))
+        self._mqtt_discovery_prefix: str = str(self.args.get("mqtt_discovery_prefix", "homeassistant"))
+        self._mqtt_intervals_discovered: bool = False
+        self._mqtt_last: dict[str, tuple[str, bool]] = {}  # topic -> last payload and retain flag
+        self._mqtt_resent_at: datetime | None = None
+        self._mqtt_resend_timer: Any = None
+        self._unsupported_units: dict[str, str] = {}  # entity -> unit, as last shown in the setup status
+        self._missing_packages: list[str] = _missing_packages()
+        if {"pandas", "numpy"} & set(self._missing_packages):
+            _start_without_pandas(self)
+            return
 
         self._energy_sensor: str = self.args["energy_sensor"]
         self._outdoor_sensor: str | None = self.args.get("outdoor_temp_sensor")
@@ -781,20 +842,10 @@ class EnergyForecast(hass.Hass):
         self._cached_away_df: Any = None
         self._cached_heating_sub_meter_df: Any = None
 
-        # MQTT Discovery (opt-in)
-        self._mqtt_discovery: bool = bool(self.args.get("mqtt_discovery", False))
-        self._mqtt_namespace: str = str(self.args.get("mqtt_namespace", "mqtt"))
-        self._mqtt_discovery_prefix: str = str(self.args.get("mqtt_discovery_prefix", "homeassistant"))
-        self._mqtt_intervals_discovered: bool = False
         self._scenario_mqtt_discovered: bool = False
-        self._mqtt_last: dict[str, tuple[str, bool]] = {}  # topic -> last payload and retain flag
-        self._mqtt_resent_at: datetime | None = None
-        self._mqtt_resend_timer: Any = None
 
-        self._missing_packages: list[str] = []
         self._histories_pending = False  # some wait for the unit of their sensor
         self._retrain_first = False  # a history was converted: the model learned the old values
-        self._unsupported_units: dict[str, str] = {}  # entity -> unit, as last shown in the setup status
         self._validate_config()
         self._validate_sensor_types()
 
@@ -828,15 +879,7 @@ class EnergyForecast(hass.Hass):
         self._retrain_success_seen = False  # since the start of the app
 
         if self._mqtt_discovery:
-            self.listen_event(
-                self._mqtt_event_cb,
-                "MQTT_MESSAGE",
-                topic=f"{self._mqtt_discovery_prefix}/status",
-                namespace=self._mqtt_namespace,
-            )
-            # The plugin reports its connection as the same event, with the topic None.
-            self.listen_event(self._mqtt_event_cb, "MQTT_MESSAGE", topic=None, namespace=self._mqtt_namespace)
-            self._mqtt_subscribe_status()
+            _listen_mqtt(self)
         self.listen_event(self._retrain_cb, "RELOAD_ENERGY_MODEL")
         self.listen_event(self._rollback_model_cb, "energy_forecast_rollback_model")
         self.register_service("energy_forecast/get_scenario", self._get_scenario_cb)
@@ -1122,21 +1165,7 @@ class EnergyForecast(hass.Hass):
         attributes list which ones failed, so users can diagnose install issues from
         HA dev tools without reading AppDaemon logs.
         """
-        _REQUIRED = [
-            ("pandas", "pandas"),
-            ("numpy", "numpy"),
-            ("sklearn", "scikit-learn"),
-            ("requests", "requests"),
-            ("holidays", "holidays"),
-        ]
-        missing: list[str] = []
-        for module, pip_name in _REQUIRED:
-            try:
-                __import__(module)
-            except ImportError as exc:
-                _LOGGER.debug("Import of %s failed: %s", module, exc)
-                missing.append(pip_name)
-
+        missing = _missing_packages()
         if missing:
             _LOGGER.warning(
                 "Setup check: missing packages — %s. Install them via AppDaemon add-on configuration.",

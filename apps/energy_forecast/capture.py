@@ -19,7 +19,10 @@ import warnings
 from pathlib import Path
 from typing import Literal
 
-import pandas as pd
+try:
+    import pandas as pd
+except ImportError:  # the app reports it in the setup status
+    pd = None
 
 _LOGGER = logging.getLogger("energy_forecast")
 

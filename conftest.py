@@ -43,10 +43,10 @@ def _clear_srg_caches():
 def _restore_module_loggers():
     """initialize() puts the app's logger into every module; in tests that is a MagicMock, which would
     break caplog assertions in all later tests."""
-    from energy_forecast import capture, clustering, ha_data, heating_season, model, physics, storage, weather
+    from energy_forecast import capture, clustering, ha_data, heating_season, model, physics, settings, storage, weather
     from energy_forecast import energy_forecast as ef_mod
 
-    modules = (ef_mod, capture, clustering, ha_data, heating_season, model, physics, storage, weather)
+    modules = (ef_mod, capture, clustering, ha_data, heating_season, model, physics, settings, storage, weather)
     loggers = [m._LOGGER for m in modules]
     yield
     for module, logger in zip(modules, loggers):

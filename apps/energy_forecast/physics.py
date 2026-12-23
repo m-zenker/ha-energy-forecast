@@ -13,8 +13,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
-import numpy as np
-import pandas as pd
+try:
+    import numpy as np
+    import pandas as pd
+except ImportError:  # the app reports it in the setup status
+    np = pd = None
 
 from . import storage
 from .const import EV_MIN_CHARGE_KWH
@@ -32,35 +35,33 @@ STALE_AFTER_DAYS = 30
 
 # Fixed 24h draw-timing shape (sums to 1.0) — see Plan A "Assumptions" section.
 # Morning peak (06-08h) + evening peak (18-22h), flat baseline otherwise.
-_DEFAULT_DRAW_PROFILE = np.array(
-    [
-        0.01,
-        0.01,
-        0.01,
-        0.01,
-        0.01,
-        0.02,
-        0.08,
-        0.10,
-        0.06,
-        0.03,
-        0.02,
-        0.02,
-        0.03,
-        0.02,
-        0.02,
-        0.02,
-        0.03,
-        0.05,
-        0.09,
-        0.11,
-        0.10,
-        0.07,
-        0.04,
-        0.02,
-    ]
-)
-_DEFAULT_DRAW_PROFILE = _DEFAULT_DRAW_PROFILE / _DEFAULT_DRAW_PROFILE.sum()
+_DRAW_WEIGHTS = [
+    0.01,
+    0.01,
+    0.01,
+    0.01,
+    0.01,
+    0.02,
+    0.08,
+    0.10,
+    0.06,
+    0.03,
+    0.02,
+    0.02,
+    0.03,
+    0.02,
+    0.02,
+    0.02,
+    0.03,
+    0.05,
+    0.09,
+    0.11,
+    0.10,
+    0.07,
+    0.04,
+    0.02,
+]
+_DEFAULT_DRAW_PROFILE = None if np is None else np.array(_DRAW_WEIGHTS) / np.array(_DRAW_WEIGHTS).sum()
 
 
 def _default_calibration() -> dict[str, Any]:
