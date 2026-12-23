@@ -80,12 +80,6 @@ class EnergyHistoryBackfill(hass.Hass):
 
         entity_id = self.args["energy_sensor"]
         db_path = self.args.get("ha_db_path", DEFAULT_DB_PATH)
-        energy_unit: str = self.args.get("energy_unit", "kWh")
-        try:
-            unit_multiplier = units.energy_factor(energy_unit)
-        except units.UnsupportedUnit:
-            _LOGGER.warning("energy_unit %r not recognised — defaulting to kWh", energy_unit)
-            unit_multiplier = 1.0
         timezone: str = resolve_timezone(self.args.get("timezone") or None, self.get_timezone(), _LOGGER)
 
         if not Path(db_path).exists():
@@ -98,8 +92,6 @@ class EnergyHistoryBackfill(hass.Hass):
 
         _LOGGER.info("Reading statistics for %s from %s …", entity_id, db_path)
         _LOGGER.info("Using timezone: %s", timezone)
-        if unit_multiplier != 1.0:
-            _LOGGER.info("Applying unit conversion: %s → kWh (×%.4g)", energy_unit, unit_multiplier)
 
         cutoff_ts = (datetime.now(tz=UTC) - timedelta(days=365 * LOOKBACK_YEARS)).timestamp()
 
@@ -124,7 +116,8 @@ class EnergyHistoryBackfill(hass.Hass):
             query = f"""
                 SELECT
                     {ts_expr}  AS epoch,
-                    s.sum      AS cumsum
+                    s.sum      AS cumsum,
+                    sm.unit_of_measurement
                 FROM statistics s
                 JOIN statistics_meta sm ON s.metadata_id = sm.id
                 WHERE sm.statistic_id = ?
@@ -145,8 +138,14 @@ class EnergyHistoryBackfill(hass.Hass):
 
         _LOGGER.info("Retrieved %d raw statistic rows from DB.", len(rows))
 
+        # The statistics have a unit of their own; it can differ from that of the sensor.
+        unit = units.clean(rows[0][2]) or self.args.get("energy_unit")
+        factor = units.energy_factor(unit)  # raises for a unit that cannot be converted, before anything is written
+        if factor != 1.0:
+            _LOGGER.info("Applying unit conversion: %s → kWh (×%.4g)", unit, factor)
+
         # ── 2. Convert to hourly kWh ──────────────────────────────────────────
-        df = pd.DataFrame(rows, columns=["epoch", "cumsum"])
+        df = pd.DataFrame(rows, columns=["epoch", "cumsum", "unit"]).drop(columns="unit")
         df["epoch"] = pd.to_numeric(df["epoch"], errors="coerce")
         df["cumsum"] = pd.to_numeric(df["cumsum"], errors="coerce")
         df = df.dropna()
@@ -162,7 +161,7 @@ class EnergyHistoryBackfill(hass.Hass):
         # All three conditions are evaluated against the pre-dropna index together
         # to avoid a boolean-Series alignment mismatch after row removal.
         raw_diff = df["cumsum"].diff()
-        df["gross_kwh"] = raw_diff.clip(lower=0) * unit_multiplier
+        df["gross_kwh"] = raw_diff.clip(lower=0) * factor
         valid = raw_diff.notna() & (raw_diff >= 0) & (df["gross_kwh"] < MAX_HOURLY_KWH)
         df = df[valid]
 

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
+import pytest
+from energy_forecast.units import UnsupportedUnit
 
 
 class _BackfillStub:
@@ -61,7 +64,7 @@ def _run_backfill(
     pragma_rows = [(0, "start_ts", "REAL", 0, None, 0)]
     # Second execute() call: statistics query → rows with (epoch, cumsum)
     mock_cursor = MagicMock()
-    mock_cursor.fetchall.return_value = cumsum_rows
+    mock_cursor.fetchall.return_value = [(*row, None) for row in cumsum_rows]  # no unit: the setting counts
     mock_con.execute.side_effect = [pragma_rows, mock_cursor]
 
     with (
@@ -177,7 +180,7 @@ class TestBackfillAndRetrain:
 
         (tmp_path / "fake.db").touch()
         start = int(pd.Timestamp("2023-12-31 22:00", tz="UTC").timestamp())
-        rows = [(start + 3600 * i, float(i)) for i in range(49)]
+        rows = [(start + 3600 * i, float(i), "kWh") for i in range(49)]
         con = MagicMock()
         con.execute.side_effect = lambda sql, *a: (
             [(0, "start_ts")] if "PRAGMA" in sql else MagicMock(fetchall=lambda: rows)
@@ -239,3 +242,41 @@ class TestBackfillAndRetrain:
         self._backfill(path, tmp_path)
         assert "2022-05-01 10:00:00,0.5" in path.read_text()
         assert len(pd.read_csv(path)) == 49
+
+
+def _import_from_database(tmp_path, statistics_unit, **settings):
+    """Import three hourly sums (0, 2000, 5000) from a real SQLite file; the path of the history."""
+    from energy_forecast.energy_history_backfill import EnergyHistoryBackfill
+
+    database = tmp_path / "ha.db"
+    con = sqlite3.connect(database)
+    con.execute("CREATE TABLE statistics_meta (id INTEGER, statistic_id TEXT, unit_of_measurement TEXT)")
+    con.execute("CREATE TABLE statistics (metadata_id INTEGER, start_ts REAL, sum REAL)")
+    con.execute("INSERT INTO statistics_meta VALUES (1, 'sensor.grid_import', ?)", (statistics_unit,))
+    start = pd.Timestamp.now(tz="UTC").floor("1h") - pd.Timedelta(days=2)
+    for hour, total in enumerate([0, 2000, 5000]):
+        con.execute("INSERT INTO statistics VALUES (1, ?, ?)", ((start + pd.Timedelta(hours=hour)).timestamp(), total))
+    con.commit()
+    con.close()
+    path = tmp_path / "energy_history.csv"
+    stub = _BackfillStub({"energy_sensor": "sensor.grid_import", "ha_db_path": str(database), **settings})
+    with patch("energy_forecast.energy_history_backfill.CACHE_PATH", path):
+        EnergyHistoryBackfill._backfill(stub)
+    return path
+
+
+@pytest.mark.parametrize(
+    "statistics_unit, settings",
+    [("Wh", {}), ("Wh", {"energy_unit": "kWh"}), (None, {"energy_unit": "Wh"}), ("", {"energy_unit": "Wh"})],
+)
+def test_backfill_uses_statistics_unit(tmp_path, statistics_unit, settings):
+    """Statistics keep their own unit, which can differ from that of the sensor and from the setting."""
+    path = _import_from_database(tmp_path, statistics_unit, **settings)
+    assert pd.read_csv(path)["gross_kwh"].tolist() == pytest.approx([2.0, 3.0])
+
+
+@pytest.mark.parametrize("statistics_unit, settings", [("kW", {}), (None, {"energy_unit": "kW"})])
+def test_backfill_unknown_unit_writes_nothing(tmp_path, statistics_unit, settings):
+    with pytest.raises(UnsupportedUnit, match="kW"):
+        _import_from_database(tmp_path, statistics_unit, **settings)
+    assert not (tmp_path / "energy_history.csv").exists()
