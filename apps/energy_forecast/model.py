@@ -1417,7 +1417,7 @@ class EnergyForecastModel:
         heating_buffer_temp_recent: pd.DataFrame | None = None,  # cols: timestamp, heating_buffer_temp
         _prepared: tuple | None = None,
     ) -> pd.DataFrame:
-        """Return 48-hour DataFrame [timestamp (naive), predicted_kwh]."""
+        """Return 48-hour DataFrame [timestamp (naive), predicted_kwh]; 47 hours across the change to summer time."""
         import numpy as np
         import pandas as pd
 
@@ -1447,7 +1447,7 @@ class EnergyForecastModel:
             preds = np.expm1(preds)
 
         preds = np.maximum(0, preds)
-        return pd.DataFrame({"timestamp": future_hours, "predicted_kwh": preds})
+        return _without_missing_hour(pd.DataFrame({"timestamp": future_hours, "predicted_kwh": preds}), self._timezone)
 
     def predict_intervals(
         self,
@@ -1467,7 +1467,7 @@ class EnergyForecastModel:
         heating_buffer_temp_recent: pd.DataFrame | None = None,
         _prepared: tuple | None = None,
     ) -> pd.DataFrame | None:
-        """Return 48-hour DataFrame [timestamp, low_kwh, high_kwh], or None.
+        """Return DataFrame [timestamp, low_kwh, high_kwh] with the hours of predict(), or None.
 
         Returns None when quantile models are not yet trained.  low_kwh and
         high_kwh are guaranteed non-negative and ordered (low ≤ high).
@@ -1508,7 +1508,9 @@ class EnergyForecastModel:
         high = np.maximum(0, high)
         # Enforce ordering in case of quantile crossing
         low, high = np.minimum(low, high), np.maximum(low, high)
-        return pd.DataFrame({"timestamp": future_hours, "low_kwh": low, "high_kwh": high})
+        return _without_missing_hour(
+            pd.DataFrame({"timestamp": future_hours, "low_kwh": low, "high_kwh": high}), self._timezone
+        )
 
     def predict_scenario(
         self,
@@ -2864,6 +2866,14 @@ def _learn_appliance_signatures(
     return result
 
 
+def _without_missing_hour(frame: pd.DataFrame, timezone: str) -> pd.DataFrame:
+    """*frame* without the local hour that the change to summer time skips."""
+    import pandas as pd
+
+    hours = pd.DatetimeIndex(frame["timestamp"]).tz_localize(timezone, nonexistent="NaT", ambiguous=True)
+    return frame if hours.notna().all() else frame[hours.notna()].reset_index(drop=True)
+
+
 def _composite_forecast(
     baseline_df: pd.DataFrame,
     schedule: dict[str, str | dict | None],
@@ -2872,7 +2882,7 @@ def _composite_forecast(
     """Overlay appliance run profiles onto a baseline forecast.
 
     Args:
-        baseline_df: DataFrame with columns [timestamp, predicted_kwh] — 48 rows, naive tz.
+        baseline_df: DataFrame with columns [timestamp, predicted_kwh] — hourly rows, naive tz.
         schedule:    {prefix: "HH:MM" | {"start": "HH:MM", "program": "eco"} | "off" | None}.
                      String form: plain start time, e.g. ``"22:30"``.
                      Dict form: ``{"start": "HH:MM", "program": "<label>"}`` — selects a
@@ -2903,7 +2913,8 @@ def _composite_forecast(
     if not schedule or not signatures:
         return result
 
-    forecast_start = pd.Timestamp(result["timestamp"].iloc[0])
+    times = pd.to_datetime(result["timestamp"])
+    forecast_start = pd.Timestamp(times.iloc[0])
 
     for prefix, sched_value in schedule.items():
         if sched_value is None or sched_value == "off":
@@ -2939,9 +2950,10 @@ def _composite_forecast(
         else:
             target_ts = tomorrow_ts
 
-        offset_h = int((target_ts - forecast_start).total_seconds() / 3600)  # floor: "14:30" → offset 0, not 1
-
-        if offset_h >= 48 or offset_h < 0:
+        # The row whose hour contains the start: "14:30" → the row of 14:00. If there is none (a time that the
+        # change to summer time skips), the next row; the rows after it still follow each other.
+        offset_h = int((times <= target_ts - pd.Timedelta(hours=1)).sum())
+        if offset_h >= len(result):
             continue
 
         # Profile selection: prefer per-program profile; fall back to combined
@@ -2963,10 +2975,10 @@ def _composite_forecast(
             profile = sig["hourly_profile"]
             profile_hi = sig.get("hourly_profile_hi") or profile
         # Clip profile to available window
-        profile = profile[: 48 - offset_h]
+        profile = profile[: len(result) - offset_h]
         if not profile:
             continue
-        profile_hi = profile_hi[: 48 - offset_h]
+        profile_hi = profile_hi[: len(result) - offset_h]
 
         n = len(profile)
         result.loc[result.index[offset_h : offset_h + n], "delta_kwh"] += profile

@@ -268,24 +268,21 @@ def load_excluded_ranges(
                 continue
 
             for label, ts in (("start", start), ("end", end)):
-                try:
-                    ts.tz_localize(timezone, nonexistent="raise", ambiguous="raise")
-                except ValueError as exc:
-                    if "nonexistent" in str(exc):
-                        _warn_once(
-                            logger,
-                            warned,
-                            ("dst_gap", row_num, label, str(ts)),
-                            "excluded_ranges.csv row %d: %s value %s falls in a nonexistent "
-                            "local time (DST spring-forward gap in %s) — check for a "
-                            "transcription error. Row still applied as written.",
-                            row_num + 2,
-                            label,
-                            ts,
-                            timezone,
-                        )
-                    # Ambiguous (DST fall-back duplicate hour) is expected/documented
-                    # behavior (spec §2) — no warning needed.
+                # Ambiguous (DST fall-back duplicate hour) is expected/documented
+                # behavior (spec §2) — no warning needed.
+                if pd.isna(ts.tz_localize(timezone, nonexistent="NaT", ambiguous=True)):
+                    _warn_once(
+                        logger,
+                        warned,
+                        ("dst_gap", row_num, label, str(ts)),
+                        "excluded_ranges.csv row %d: %s value %s falls in a nonexistent "
+                        "local time (DST spring-forward gap in %s) — check for a "
+                        "transcription error. Row still applied as written.",
+                        row_num + 2,
+                        label,
+                        ts,
+                        timezone,
+                    )
 
             ranges.append((start, end, reason))
         except (ValueError, TypeError, AttributeError) as exc:

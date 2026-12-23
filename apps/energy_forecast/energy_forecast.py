@@ -4123,8 +4123,8 @@ class EnergyForecast(hass.Hass):
         today_total, blocks_today = _blend_today_totals(p_times, p_vals, blended_actuals, today_np, tomorrow_np, now_np)
 
         result = {
-            "next_1h": _sum(now_np, now_np + np.timedelta64(1, "h")),
-            "next_3h": _sum(now_np, now_np + np.timedelta64(3, "h")),
+            "next_1h": _sum(now_np, _end_of_hours(p_times, now_np, 1)),
+            "next_3h": _sum(now_np, _end_of_hours(p_times, now_np, 3)),
             "today": today_total,
             "tomorrow": _sum(tomorrow_np, tomorrow_np + np.timedelta64(1, "D")),
             "blocks_today": blocks_today,
@@ -4163,8 +4163,8 @@ class EnergyForecast(hass.Hass):
 
             result.update(
                 {
-                    "next_3h_low": _isum(iv_low, now_np, now_np + np.timedelta64(3, "h")),
-                    "next_3h_high": _isum(iv_high, now_np, now_np + np.timedelta64(3, "h")),
+                    "next_3h_low": _isum(iv_low, now_np, _end_of_hours(iv_times, now_np, 3)),
+                    "next_3h_high": _isum(iv_high, now_np, _end_of_hours(iv_times, now_np, 3)),
                     "today_low": today_low,
                     "today_high": today_high,
                     "tomorrow_low": _isum(iv_low, tomorrow_np, tomorrow_np + np.timedelta64(1, "D")),
@@ -4815,6 +4815,15 @@ def _is_newer_release(tag: str, current: str) -> bool:
     return tag_key > current_key
 
 
+def _end_of_hours(times: Any, now_np: Any, n: int) -> Any:
+    """End of the *n*-th predicted hour from *now_np* on: an hour later than usual if a clock change skips one."""
+    import numpy as np
+
+    hour = np.timedelta64(1, "h")
+    left = times[times >= now_np]
+    return left[n - 1] + hour if len(left) >= n else now_np + n * hour
+
+
 def _blend_today_totals(
     p_times: Any,  # np.ndarray of datetime64[ns] — prediction timestamps
     p_vals: Any,  # np.ndarray of float — predicted kWh per hour
@@ -4962,7 +4971,7 @@ def _calibrated_bands(
     t_lo, t_hi = rss_band(tomorrow_parts)
     elapsed = actual_sum(today_np, min(tomorrow_np, now_np)) if now_np > today_np else 0.0
     d_lo, d_hi = rss_band(today_parts)
-    n_lo, n_hi = calibrated_band(*_sums(now_np, now_np + 3 * hour), cal.q_up_pool, cal.q_dn_pool)
+    n_lo, n_hi = calibrated_band(*_sums(now_np, _end_of_hours(p_times, now_np, 3)), cal.q_up_pool, cal.q_dn_pool)
     out.update(
         {
             "next_3h_low": round(n_lo, 3),
