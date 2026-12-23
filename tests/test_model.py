@@ -7775,6 +7775,9 @@ class TestModelLoadHealth:
 
     @pytest.mark.parametrize("file, part", PARTS)
     def test_unloadable_part_is_recorded_and_logged(self, d, file, part, caplog):
+        import shutil
+
+        shutil.rmtree(d / "archive")  # with one, the archived model would be used
         break_part(d, file)
         m = EnergyForecastModel(d)  # must not raise
         assert m.load_failures[part].startswith("TypeError")
@@ -7785,6 +7788,9 @@ class TestModelLoadHealth:
         assert (m.model is None) == (part in ("model", "meta"))  # never served without its own feature list
 
     def test_failed_hash_check_is_a_load_failure(self, d):
+        import shutil
+
+        shutil.rmtree(d / "archive")  # with one, the archived model would be used
         (d / "energy_model.pkl").write_bytes(b"corrupt")  # the sidecar stays
         m = EnergyForecastModel(d)
         assert "integrity check failed" in m.load_failures["model"]

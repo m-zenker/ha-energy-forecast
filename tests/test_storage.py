@@ -130,8 +130,8 @@ def test_good_file_is_read_like_pandas(tmp_path):
     assert path.read_text() == GOOD
 
 
-@pytest.mark.parametrize("content", [None, ""])
-def test_missing_or_empty_file(tmp_path, content):
+@pytest.mark.parametrize("content", [None, "timestamp,kwh\n"])
+def test_missing_file_or_only_a_header(tmp_path, content):
     path = tmp_path / "history.csv"
     if content is not None:
         path.write_text(content)
@@ -152,6 +152,9 @@ _DAMAGE = {
     "empty time": b",1\n",
     "only a year": b"2026,1\n",
     "text as a number": b"2026-01-01 02:00:00,abc\n",
+    "cut in the time and joined": b"2026-01-01 2026-01-01 03:00:00,0.5\n",
+    "cut in the hour and joined": b"2026-01-01 02026-01-01 03:00:00,0.5\n",
+    "cut offset": b"2026-01-01 02:00:00 +01,0.5\n",
     "two lines joined": b"2026-01-01 02:00:00,12026-01-01 03:00:00,0.5\n",
     "zero bytes": b"2026-01-01 02:00:00,\x00\x00\n",
     "invalid utf-8": b"2026-01-01 02:00:00,\xff\xfe\n",
@@ -176,13 +179,59 @@ def test_damaged_line_in_the_middle_keeps_what_follows(tmp_path):
     assert _read(path)["kwh"].tolist() == [0.5, 1.25, 3.0]
 
 
-@pytest.mark.parametrize("content", [b"time,kwh\n2026-01-01 00:00:00,1\n", b"\x00\x00\x00\x00", b"\xff\xfe\n1,2\n"])
-def test_file_without_a_usable_header(tmp_path, content):
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"\x00\x00\x00\x00", b"\xff\xfe\n1,2\n", b"timestamp,kwh\n01.01.2026 10:00,1\n", b"timestamp\n2026-01-01\n"],
+    ids=["empty", "zero bytes", "garbage", "other time format", "no values"],
+)
+def test_nothing_readable_is_never_replaced(tmp_path, content):
+    """Otherwise the next retrain would swap a model of a year for one of the last 30 days."""
     path = _file(tmp_path, content)
-    df = _read(path)
-    assert df.empty
-    assert list(df.columns) == ["timestamp", "kwh"]
-    assert _copies(path)[0].read_bytes() == content
+    for _ in range(2):
+        with pytest.raises(storage.StorageUnreadable, match="restore .* or delete it"):
+            _read(path)
+    assert path.read_bytes() == content
+    assert [p.read_bytes() for p in _copies(path)] == ([content] if content else [])
+    (report,) = storage.take_damage_reports()
+    assert "history.csv" in report and "restore it" in report
+
+
+@pytest.mark.parametrize(
+    "header",
+    [b"timextamp,kwh", b"timestamp,kwx", b"\x00" * 40 + b"00:00,1", b"\xff,kwh"],
+    ids=["time", "value", "nul", "utf"],
+)
+def test_rows_below_a_damaged_header_are_kept(tmp_path, header):
+    damaged = header + b"\n" + GOOD.split("\n", 1)[1].encode()
+    path = _file(tmp_path, damaged)
+    assert _read(path)["kwh"].tolist() == [0.5, 1.25]
+    assert path.read_text() == GOOD
+    assert [p.read_bytes() for p in _copies(path)] == [damaged]
+
+
+@pytest.mark.parametrize("last, column", [("eco", "program"), (None, None)])
+def test_damaged_header_with_optional_columns(tmp_path, last, column):
+    end = "" if last is None else f",{last}"
+    path = _file(tmp_path, f"\0\0\n2026-01-01 00:00:00,1{end}\n2026-01-01 01:00:00,2{end}\n")
+    df = storage.read_history_csv(path, ["kwh"], ["program"])
+    assert df["kwh"].tolist() == [1, 2]
+    assert ("program" in df.columns) == (column is not None)
+
+
+def test_missing_optional_column_is_no_damage(tmp_path):
+    path = _file(tmp_path, GOOD)
+    assert len(storage.read_history_csv(path, ["kwh"], optional_cols=["power"])) == 2
+    assert _copies(path) == []
+
+
+def test_every_cut_and_joined_line_is_dropped(tmp_path):
+    """An older version could cut a line anywhere and append the next one to it."""
+    line, following = "2025-06-01 07:00:00+02:00,0.75", "2025-06-01 08:00:00,0.5"
+    for cut in range(1, len(line)):
+        path = _file(tmp_path, f"{GOOD}{line[:cut]}{following}\n{following}\n", f"cut{cut}.csv")
+        times = _read(path)["timestamp"].tolist()
+        assert times[:2] == list(pd.date_range("2026-01-01", periods=2, freq="1h")), cut
+        assert times[2:] == [pd.Timestamp("2025-06-01 08:00")], cut
 
 
 def test_unusual_but_valid_content(tmp_path, caplog):
@@ -194,7 +243,7 @@ def test_unusual_but_valid_content(tmp_path, caplog):
         "2026-01-01 02:00:00,1,cottons,8\n"
     )
     path = _file(tmp_path, content)
-    df = storage.read_history_csv(path, ["kwh", "not_there"], ["program"])
+    df = storage.read_history_csv(path, ["kwh"], ["program"], optional_cols=["not_there"])
     assert df["timestamp"].tolist() == list(pd.date_range("2026-01-01", periods=3, freq="1h"))
     assert df["kwh"].isna().tolist() == [False, True, False]
     assert df["program"].tolist()[1:] == ["eco, short", "cottons"]

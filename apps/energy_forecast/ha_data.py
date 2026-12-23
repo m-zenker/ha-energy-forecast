@@ -480,7 +480,7 @@ def _update_cache(
         """Return the cached rows and whether the file may be written."""
         readable = True
         try:
-            cached = storage.read_history_csv(cache_path, [*value_cols, *optional_cols], text_cols, timezone)
+            cached = storage.read_history_csv(cache_path, value_cols, text_cols, timezone, optional_cols)
             if not cached.empty:
                 return cached, True
         except storage.StorageUnreadable as exc:
@@ -1126,7 +1126,7 @@ def fetch_generic_sensor_history(
         combined = _merge_frames(df_winner=df_new, df_loser=df_cache, value_col=column_name)
         return combined, combined
 
-    return _update_cache(cache_path, [column_name], merge, timezone)
+    return _update_cache(cache_path, [column_name], merge, timezone, must_read=True)
 
 
 def fetch_recent_generic_sensor(
@@ -1256,7 +1256,9 @@ def fetch_climate_history(
         )
         return combined, combined
 
-    return _update_cache(cache_path, ["current_temp", "setpoint"], merge, timezone, ("heating_power_request",))
+    return _update_cache(
+        cache_path, ["current_temp", "setpoint"], merge, timezone, ("heating_power_request",), must_read=True
+    )
 
 
 def fetch_recent_climate(

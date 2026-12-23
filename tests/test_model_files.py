@@ -109,7 +109,7 @@ def test_stop_before_metadata_forces_retrain(d, runs, name, part):
     assert (older / name).read_bytes() != (runs[1] / name).read_bytes()
     served = EnergyForecastModel(older)
     assert "another training run" in served.load_failures[part]
-    assert (served.model is None) == (part == "model")
+    assert served.model is not None  # the main model comes from the snapshot
     assert served.retrain_reasons()
 
 
@@ -252,3 +252,112 @@ def test_rollback_snapshot_without_signatures_keeps_current(d):
     (_snapshots(d)[-1] / "appliance_signatures.json").unlink(missing_ok=True)
     assert m.rollback_model() is True
     assert m._appliance_signatures == before
+
+
+# ── A save that fails or stops ───────────────────────────────────────────────
+
+
+class Stop(BaseException):
+    """The app is killed: no error handling runs."""
+
+
+def _save_until(m, monkeypatch, step: int, error: BaseException) -> tuple[bool, bool]:
+    """Save, and fail at the given write; return whether that write was reached and whether the save failed."""
+    real, n = storage.atomic_write, 0
+
+    def write(path, content):
+        nonlocal n
+        n += 1
+        if n == step:
+            raise error
+        real(path, content)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(storage, "atomic_write", write)
+        try:
+            m._save({"washer": {}})
+        except type(error):
+            return True, True
+    return n >= step, False
+
+
+@pytest.mark.parametrize("error", [OSError("disk full"), Stop()], ids=["error", "stop"])
+def test_interrupted_save_still_has_a_model(d, runs, tmp_path, monkeypatch, error):
+    other = EnergyForecastModel(shutil.copytree(runs[0], tmp_path / "other")).model
+    before = _files(d)
+    monkeypatch.setattr(model_mod, "datetime", _clock(10))  # later than the snapshots of the fixture
+    step = 0
+    while True:
+        step += 1
+        folder = shutil.copytree(d, tmp_path / f"step{step}")
+        m = EnergyForecastModel(folder)
+        m.model, m.last_mae = other, 123.0
+        reached, failed = _save_until(m, monkeypatch, step, error)
+        if not reached:
+            break
+        served = EnergyForecastModel(folder)
+        assert served.model is not None, step
+        assert served.last_mae in (123.0, EnergyForecastModel(d).last_mae)
+        assert (served.last_mae == 123.0) == (pickle.dumps(served.model) == pickle.dumps(other)), step
+        if isinstance(error, OSError) and failed:
+            assert {k: v for k, v in _files(folder).items() if "archive" not in k} == before, step
+            assert len(_snapshots(folder)) == len(_snapshots(d)), step
+    assert step > 6
+
+
+def test_start_from_a_snapshot_still_asks_for_a_retrain(d):
+    (d / "energy_model.pkl").write_bytes(b"damaged")
+    served = EnergyForecastModel(d)
+    assert served.model is not None
+    assert any("snapshot" in reason for reason in served.retrain_reasons())
+    _train(served, 1.5)
+    assert served.retrain_reasons() == []
+
+
+def test_failed_saves_keep_the_snapshots(d, monkeypatch):
+    usable = [s.name for s in _snapshots(d)]
+    m = EnergyForecastModel(d)
+    for n in range(4):
+        monkeypatch.setattr(model_mod, "datetime", _clock(10 + n))
+        assert _save_until(m, monkeypatch, 5, OSError("disk full")) == (True, True)
+    assert [s.name for s in _snapshots(d)] == usable
+    assert m.rollback_model()
+
+
+def test_unusable_set_is_not_archived(d):
+    m = EnergyForecastModel(d)
+    (d / "energy_model.pkl").write_bytes(b"damaged")
+    before = _snapshots(d)
+    m._save()
+    assert _snapshots(d) == before
+
+
+def test_failed_archive_copy_leaves_no_folder(d, monkeypatch):
+    before = _snapshots(d)
+    m = EnergyForecastModel(d)
+    with monkeypatch.context() as mp:
+        mp.setattr(model_mod.shutil, "copy2", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+        m._save()
+    assert _snapshots(d) == before
+
+
+@pytest.mark.parametrize("error", [OSError("disk full"), Stop()], ids=["error", "stop"])
+def test_second_metadata_write_cannot_lose_the_model(d, monkeypatch, error):
+    """The band files are complete by then, and the main model was already saved."""
+    real = storage.atomic_write
+    for step in (1, 2):
+        m, n = EnergyForecastModel(d), 0
+        m._files = pickle.loads((d / "meta.pkl").read_bytes())["files"]  # as at the end of a training
+
+        def write(path, content, step=step):
+            nonlocal n
+            n += 1
+            if n == step:
+                raise error
+            real(path, content)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(storage, "atomic_write", write)
+            with pytest.raises(type(error)):
+                m._save_meta()
+        assert EnergyForecastModel(d).load_failures == {}, step

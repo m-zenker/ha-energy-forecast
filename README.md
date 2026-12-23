@@ -795,15 +795,18 @@ The app keeps its history, model, and schedule in files that Home Assistant cann
 
 - A file is written completely under a temporary name first and then replaces the old one, so a restart or a full disk cannot leave half a file.
 - If a file is damaged, the app keeps using what can still be read. It saves a copy of the damaged file next to it as `<name>.damaged-<date>-<time>` (at most three per file) and shows one Home Assistant notification with the names.
-- If a file cannot be read at all, for example because of a storage error, the app does not write to it and tries again later. A retrain that needs the file is skipped.
-- Model files that come from two different training runs are not used together. The app then starts a new training.
+- If a file cannot be read at all, for example because of a storage error, the app does not write to it and tries again later. A retrain that needs the file is skipped, and the current model stays in use.
+- The same applies if a history file has content but no usable row. The notification then says that training waits: restore the file from a backup, or delete it to start again with the last 30 days from Home Assistant.
+- Model files that come from two different training runs are not used together. The app goes on with the newest archived model that loads and starts a new training.
+
+Times in the history files must look like `2026-01-31 14:00:00`. If you edit a file with a spreadsheet program, check that it did not change them: rows with other formats are dropped.
 
 After such a notification, check the free space and the health of the disk. If you can repair a copy, stop AppDaemon, put it back under the original name, and start AppDaemon again. You can delete the copies at any time.
 
 ### Fallback chain
 
 - **Weather API failure**: if the Open-Meteo request fails, the previous forecast is reused until the next successful fetch.
-- **Corrupt model pickle**: if the SHA-256 sidecar check fails at startup, a warning is logged and a cold-start retrain is triggered automatically.
+- **Corrupt model pickle**: if the SHA-256 sidecar check fails at startup, a warning is logged, the newest archived model that loads is used, and a retrain is started automatically.
 
 ---
 

@@ -224,3 +224,19 @@ def test_train_says_whether_there_is_a_new_model(tmp_path, monkeypatch):
     m = EnergyForecastModel(tmp_path)
     assert m.train(energy.head(60), weather_df, None) is False
     assert m.train(energy, weather_df, None, weight_halflife_days=0) is True
+
+
+def test_clone_does_not_save_pending_commits(tmp_path, monkeypatch):
+    from energy_forecast import storage
+
+    ThermalPhysicsModel(tmp_path, {}).commit_dhw_schedule({"comfort_boost": ["2026-12-24", 11, 52.0]})
+    with monkeypatch.context() as mp:
+        mp.setattr(storage, "read_json", lambda *a, **k: (_ for _ in ()).throw(storage.StorageUnreadable("no")))
+        physics = ThermalPhysicsModel(tmp_path, {})
+        physics.commit_dhw_schedule(COMMIT)
+        copy = physics.clone_for_training()
+    before = _files(tmp_path)
+    assert "legionella" in copy.schedule["committed_override"]
+    assert _files(tmp_path) == before
+    assert "legionella" in physics.schedule["committed_override"]
+    assert _files(tmp_path) != before

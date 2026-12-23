@@ -13,7 +13,7 @@ from energy_forecast import ha_data, storage
 TZ = "Europe/Zurich"
 OLD = ["2024-05-01 10:00:00", "2024-05-01 11:00:00"]
 
-# reader, columns with one old row's values, meter history that a retrain cannot do without
+# reader, columns with one old row's values, history that a retrain cannot do without
 READERS = {
     "energy": (ha_data.fetch_energy_history, {"gross_kwh": 0.5}, True),
     "energy recent": (ha_data.fetch_recent_energy, {"gross_kwh": 0.5}, False),
@@ -21,9 +21,9 @@ READERS = {
     "energy 15m recent": (ha_data.fetch_recent_energy_15m, {"gross_kwh": 0.5}, False),
     "sub-meter": (ha_data.fetch_sub_sensor_history, {"kwh": 0.5}, True),
     "sub-meter recent": (ha_data.fetch_recent_sub_sensor, {"kwh": 0.5}, False),
-    "sensor": (ha_data.fetch_generic_sensor_history, {"value": 0.5}, False),
+    "sensor": (ha_data.fetch_generic_sensor_history, {"value": 0.5}, True),
     "sensor recent": (ha_data.fetch_recent_generic_sensor, {"value": 0.5}, False),
-    "climate": (ha_data.fetch_climate_history, {"current_temp": 20.5, "setpoint": 21.0}, False),
+    "climate": (ha_data.fetch_climate_history, {"current_temp": 20.5, "setpoint": 21.0}, True),
     "climate recent": (ha_data.fetch_recent_climate, {"current_temp": 20.5, "setpoint": 21.0}, False),
 }
 ALL = pytest.mark.parametrize("reader", READERS)
@@ -206,3 +206,15 @@ def test_unreadable_history_cancels_retrain(tmp_path):
     with pytest.raises(storage.StorageUnreadable):
         EnergyForecast._retrain(app)
     app._ml_model.train.assert_not_called()
+
+
+@ALL
+def test_nothing_readable_is_not_replaced_by_recent_data(tmp_path, reader):
+    path = tmp_path / "h.csv"
+    path.write_bytes(b"\0" * 5000)
+    if READERS[reader][2]:
+        with pytest.raises(storage.StorageUnreadable):
+            _run(reader, path)
+    else:
+        _run(reader, path)
+    assert path.read_bytes() == b"\0" * 5000

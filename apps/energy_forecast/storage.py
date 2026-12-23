@@ -2,7 +2,7 @@
 
 - A write replaces a file completely or not at all.
 - A damaged file is copied before it is changed; its good rows are kept.
-- A file that cannot be read is never written.
+- A file that cannot be read, or in which nothing can be read, is never written.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import re
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -35,12 +36,14 @@ _MAX_DAMAGED_COPIES = 3
 _LEFTOVER_AGE_S = 3600
 LOCK_TIMEOUT_S = 30.0
 _FSYNC_UNSUPPORTED = {errno.EINVAL, errno.ENOTSUP, errno.ENOSYS}
-_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T].+)?")
+# Strict: the start of a cut-off time followed by the next line can look like a time with an offset.
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?: ?(?:Z|[+-]\d{2}:?\d{2}))?)?")
 _OFFSET_RE = re.compile(r"\d{2}:\d{2}.*(?:Z|[+-]\d{2}:?\d{2})$")
 
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
 _reports: list[str] = []
+_reported_lost: set[str] = set()  # files of which nothing can be read; reported once per start
 _reports_guard = threading.Lock()
 
 
@@ -126,24 +129,31 @@ def read_history_csv(
     value_cols: Sequence[str],
     text_cols: Sequence[str] = (),
     timezone: str = "Europe/Zurich",
+    optional_cols: Sequence[str] = (),
 ) -> pd.DataFrame:
     """Read a history file with a ``timestamp`` column; times are returned as naive local time.
 
     Lines that cannot be right are dropped: the damaged file is copied and replaced by its
     good rows. A last line without a line end is always dropped, because a cut-off number
-    looks like a good one. Raises StorageUnreadable if the file cannot be read or secured.
+    looks like a good one. *optional_cols* are numbers that older files do not have.
+
+    Raises StorageUnreadable if the file cannot be read or secured, and also if it has content but no
+    usable row: replacing it would make the next training see only the last 30 days.
     """
     import pandas as pd
 
     raw = _read_bytes(path)
-    if not raw:
-        return pd.DataFrame(columns=["timestamp", *value_cols])
-    lines, damaged = _good_lines(raw)
+    df = pd.DataFrame(columns=["timestamp", *value_cols])
+    if not raw and not os.path.exists(path):
+        return df
+    required = ["timestamp", *value_cols]
+    lines, damaged = _good_lines(raw, required, [*required, *optional_cols, *text_cols])
     if lines:
-        df, bad_rows = _parse_rows(lines, value_cols, text_cols, timezone)
+        df, bad_rows = _parse_rows(lines, [*value_cols, *optional_cols], text_cols, timezone)
         damaged = damaged or bad_rows
-    else:
-        df, damaged = pd.DataFrame(columns=["timestamp", *value_cols]), True
+    if damaged and df.empty:
+        _report_lost(path, raw)
+        raise StorageUnreadable(f"nothing in {Path(path).name} can be read: restore it from a backup or delete it")
     if damaged:
         try:
             keep_damaged_copy(path)
@@ -153,15 +163,15 @@ def read_history_csv(
     return df
 
 
-def _good_lines(raw: bytes) -> tuple[list[str], bool]:
+def _good_lines(raw: bytes, required: Sequence[str], columns: Sequence[str]) -> tuple[list[str], bool]:
     """Return the lines with the right number of fields, header first, and whether others were dropped.
 
-    No lines at all means that the header is unusable.
+    A header without all *required* columns is damaged: the lines below it are read as *columns*, the
+    order in which the app writes them. No lines at all means that nothing can be read.
     """
     parts = raw.removeprefix(b"\xef\xbb\xbf").split(b"\n")
     damaged = parts.pop() != b""  # what follows the last line end was cut off
-    good: list[str] = []
-    width = 0
+    rows: list[tuple[str, list[str]]] = []  # a line that cannot be split has no fields
     for part in parts:
         part = part.rstrip(b"\r")
         if not part:
@@ -170,16 +180,21 @@ def _good_lines(raw: bytes) -> tuple[list[str], bool]:
             line = part.decode()
             fields = next(csv.reader([line], strict=True)) if '"' in line else line.split(",")
         except (UnicodeDecodeError, csv.Error):
-            line, fields = "\0", []
-        if not good:
-            if "timestamp" not in fields:
-                return [], True
-            width = len(fields)
-        elif "\0" in line or len(fields) != width:
-            damaged = True
-            continue
-        good.append(line)
-    return good, damaged
+            line, fields = "", []
+        rows.append((line, [] if "\0" in line else fields))
+    if not rows:
+        return [], True
+    if set(required) <= set(rows[0][1]):
+        width = len(rows[0][1])
+    else:
+        damaged = True
+        widths = Counter(len(fields) for _, fields in rows[1:] if fields)
+        width = widths.most_common(1)[0][0] if widths else 0
+        if not len(required) <= width <= len(columns):
+            return [], True
+        rows[0] = ",".join(columns[:width]), list(columns[:width])
+    good = [line for line, fields in rows if len(fields) == width]
+    return good, damaged or len(good) < len(rows)
 
 
 def _parse_rows(
@@ -237,7 +252,22 @@ def read_json(path: Path, default: Any) -> Any:
 # ── Damaged files ────────────────────────────────────────────────────────────
 
 
-def keep_damaged_copy(path: Path) -> Path:
+def _report_lost(path: Path, raw: bytes) -> None:
+    """Keep a copy of a file in which nothing can be read, and report it once per start."""
+    key = os.path.realpath(path)
+    if key in _reported_lost:
+        return
+    if raw:
+        try:
+            keep_damaged_copy(path, report=False)
+        except OSError as exc:  # the file itself stays as it is
+            _LOGGER.warning("No copy of %s could be kept: %s", Path(path).name, exc)
+    with _reports_guard:
+        _reported_lost.add(key)
+        _reports.append(f"{Path(path).name}: nothing in it can be read. Training waits: restore it or delete it")
+
+
+def keep_damaged_copy(path: Path, report: bool = True) -> Path:
     """Copy *path* to ``<name>.damaged-<time>`` and report it; reuse the newest copy if it is the same."""
     path = Path(path)
     with open(path, "rb") as fh:
@@ -255,8 +285,9 @@ def keep_damaged_copy(path: Path) -> Path:
         with contextlib.suppress(OSError):
             old.unlink()
     _LOGGER.warning("%s is damaged — what can be read is kept, a copy is in %s.", path.name, target.name)
-    with _reports_guard:
-        _reports.append(f"{path.name} (copy: {target.name})")
+    if report:
+        with _reports_guard:
+            _reports.append(f"{path.name} (copy: {target.name})")
     return target
 
 

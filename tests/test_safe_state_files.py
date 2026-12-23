@@ -376,3 +376,26 @@ def test_every_callback_reports_damage(callback, model):
     app._ml_model.model = model
     getattr(EnergyForecast, callback)(app)
     app._report_damaged_files.assert_called_once_with()
+
+
+def _app_restart(folder):
+    return ThermalPhysicsModel(folder, {}).schedule["committed_override"]
+
+
+@pytest.mark.parametrize("first_save_fails", [False, True])
+def test_pending_commit_is_saved_as_soon_as_the_file_is_readable(tmp_path, unreadable, monkeypatch, first_save_fails):
+    """Reading the schedule is enough: a restart may come before the next commit."""
+    ThermalPhysicsModel(tmp_path, {}).commit_dhw_schedule({"comfort_boost": ["2026-12-24", 11, 52.0]})
+    unreadable.add("physics_schedule.json")
+    physics = ThermalPhysicsModel(tmp_path, {})
+    physics.commit_dhw_schedule({"legionella": ["2026-12-24", 13]})
+    unreadable.clear()
+    if first_save_fails:
+        with monkeypatch.context() as mp:
+            mp.setattr(storage, "write_json", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+            assert set(physics.schedule["committed_override"]) == {"comfort_boost", "legionella"}
+        assert set(_app_restart(tmp_path)) == {"comfort_boost"}
+    for _ in range(2):
+        assert set(physics.schedule["committed_override"]) == {"comfort_boost", "legionella"}
+    assert set(_app_restart(tmp_path)) == {"comfort_boost", "legionella"}
+    assert len(physics.schedule["override_history"]) == 2
