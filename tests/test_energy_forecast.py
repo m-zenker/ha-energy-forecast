@@ -459,7 +459,7 @@ class TestHourlyRecords:
     def test_rounding_and_nan_inf(self):
         ts, _ = _arrays("2026-12-08 14:00", 3)
         recs = _hourly_records(ts, np.array([0.12345, np.nan, np.inf]), "Europe/Zurich")
-        assert [r["kwh"] for r in recs] == [0.123, 0.0, 0.0]
+        assert [r["kwh"] for r in recs] == [0.123]  # hours without a value are left out
 
     def test_spring_forward_drops_nonexistent_hour(self):
         ts, v = _arrays("2026-03-29 00:00", 48)
@@ -558,12 +558,12 @@ class TestAggregate:
         assert abs(result["tomorrow"] - 72.0) < 1e-3  # 24 × 3.0
 
     def test_ev_sensors_zero_when_no_actuals(self):
-        """ev_today and ev_yesterday must be 0.0 when full_actuals is None."""
+        """ev_today and ev_yesterday are unknown when full_actuals is None."""
         today = pd.Timestamp.now().normalize()
         preds = _pred_df(today, n=48, kwh=1.0)
         result = self._run(today, today, preds, actuals=None)
-        assert result["ev_today"] == 0.0
-        assert result["ev_yesterday"] == 0.0
+        assert result["ev_today"] is None
+        assert result["ev_yesterday"] is None
 
     def test_interval_keys_present_when_intervals_supplied(self):
         """When intervals DataFrame is provided, *_low/*_high keys appear in result."""
@@ -1823,11 +1823,11 @@ class TestMqttSetSensor:
         assert len(fake._publishes) == 1
         assert fake._publishes[0]["topic"] == "homeassistant/energy_forecast/sensor/energy_forecast_today/state"
 
-    def test_nan_value_publishes_zero(self):
-        """NaN must be normalised to 0.0 before publishing."""
+    def test_missing_value_is_unknown(self):
+        """Home Assistant shows the text None as unknown."""
         fake = _FakeMqttSelf()
         fake._mqtt_set_sensor("energy_forecast_today", float("nan"))
-        assert fake._publishes[0]["payload"] == "0.0"
+        assert fake._publishes[0]["payload"] == "None"
 
     def test_retain_is_true(self):
         """mqtt_publish must be called with retain=True for everything but forecasts."""
@@ -2699,11 +2699,11 @@ class TestRollingMaeSensors:
         assert d7["attributes"]["unit_of_measurement"] == "kWh"
 
         b30 = fake._states["sensor.energy_forecast_block_mae_30d"]
-        assert b30["state"] == "unavailable"
+        assert b30["state"] == "unknown"
         assert b30["attributes"]["naive_block_mae"] is None
         assert b30["attributes"]["n_blocks"] == 0
         d30 = fake._states["sensor.energy_forecast_daily_bias_30d"]
-        assert d30["state"] == "unavailable"
+        assert d30["state"] == "unknown"
         assert d30["attributes"]["bias_pct"] is None
         assert d30["attributes"]["n_days"] == 0
 
@@ -2726,17 +2726,12 @@ class TestRollingMaeSensors:
         assert "energy_forecast_block_mae_7d" in set_uids
         assert "energy_forecast_daily_bias_7d" in set_uids
         assert "energy_forecast_block_mae_7d" not in raw_calls
-        # NaN window -> raw "unavailable", never the NaN->0.0 path
-        for uid in ("energy_forecast_block_mae_30d", "energy_forecast_daily_bias_30d"):
-            assert raw_calls.get(uid) == "unavailable"
-            assert uid not in set_uids
-
         prefix = "homeassistant/energy_forecast/sensor"
         payloads = {p["topic"]: p["payload"] for p in fake._publishes}
         assert float(payloads[f"{prefix}/energy_forecast_block_mae_7d/state"]) == 0.6123
         assert float(payloads[f"{prefix}/energy_forecast_daily_bias_7d/state"]) in (-1.234, -1.235)
-        assert payloads[f"{prefix}/energy_forecast_block_mae_30d/state"] == "unavailable"
-        assert payloads[f"{prefix}/energy_forecast_daily_bias_30d/state"] == "unavailable"
+        assert payloads[f"{prefix}/energy_forecast_block_mae_30d/state"] == "None"
+        assert payloads[f"{prefix}/energy_forecast_daily_bias_30d/state"] == "None"
 
         import json
 
@@ -2785,11 +2780,11 @@ class TestRollingMaeSensors:
                     "energy_forecast_block_mae_30d",
                     "energy_forecast_daily_bias_30d",
                 ):
-                    assert payloads[f"homeassistant/energy_forecast/sensor/{uid}/state"] == "unavailable"
+                    assert payloads[f"homeassistant/energy_forecast/sensor/{uid}/state"] == "None"
             else:
                 for w in ("7d", "30d"):
-                    assert fake._states[f"sensor.energy_forecast_block_mae_{w}"]["state"] == "unavailable"
-                    assert fake._states[f"sensor.energy_forecast_daily_bias_{w}"]["state"] == "unavailable"
+                    assert fake._states[f"sensor.energy_forecast_block_mae_{w}"]["state"] == "unknown"
+                    assert fake._states[f"sensor.energy_forecast_daily_bias_{w}"]["state"] == "unknown"
 
 
 class TestPublishBlockIntervalSensors:

@@ -1351,15 +1351,13 @@ class EnergyForecast(hass.Hass):
                 _LOGGER.warning("MQTT retire publish failed for %s: %s", unique_id, exc)
 
     def _mqtt_set_sensor(self, unique_id: str, value: Any) -> None:
-        """Publish a numeric sensor state (NaN/Inf → 0.0) to the MQTT state topic.
+        """Publish a numeric sensor state to the MQTT state topic; a missing value as "None" (HA: unknown).
 
         Forecasts are not retained: Home Assistant would restart expire_after with every retained message
         it receives again after a restart, and show an old forecast as current.
         """
         try:
-            val = float(value)
-            if math.isnan(val) or math.isinf(val):
-                val = 0.0
+            val = _num_or_none(value)
             topic = f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state"
             self._mqtt_send(topic, str(val), retain=unique_id not in FORECAST_ENTITIES)
         except Exception as exc:  # noqa: BLE001
@@ -2029,9 +2027,8 @@ class EnergyForecast(hass.Hass):
             (00_03, 03_06, 06_09, 09_12, 12_15, 15_18, 18_21, 21_24)
 
         All sensors carry ``unit_of_measurement: kWh`` and ``attribution`` attributes.
-        Values are rounded to 3 decimal places; NaN/Inf are coerced to 0.
+        Values are rounded to 3 decimal places; a missing value is unknown.
         """
-        import math as _math
 
         import numpy as np
         import pandas as pd
@@ -2106,15 +2103,10 @@ class EnergyForecast(hass.Hass):
         else:
 
             def _safe(entity_id: str, value: Any, friendly_name: str) -> None:
-                try:
-                    val = float(value)
-                    if _math.isnan(val) or _math.isinf(val):
-                        val = 0.0
-                except (TypeError, ValueError):
-                    val = 0.0
+                val = _num_or_none(value)
                 self.set_state(
                     entity_id,
-                    state=str(round(val, 3)),
+                    state="unknown" if val is None else str(round(val, 3)),
                     attributes={
                         "unit_of_measurement": "kWh",
                         "friendly_name": friendly_name,
@@ -3684,12 +3676,7 @@ class EnergyForecast(hass.Hass):
         def safe_set(
             entity_id: str, value: Any, friendly_name: str, extra_attrs: dict | None = None, icon: str | None = None
         ) -> None:
-            try:
-                val = float(value)
-                if math.isnan(val) or math.isinf(val):
-                    val = 0.0
-            except (TypeError, ValueError):
-                val = 0.0
+            val = _num_or_none(value)
             if self._mqtt_discovery:
                 self._mqtt_set_sensor(entity_id.split(".", 1)[-1], val)
             else:
@@ -3704,7 +3691,7 @@ class EnergyForecast(hass.Hass):
                     attrs.update(extra_attrs)
                 self.set_state(
                     entity_id,
-                    state=str(round(val, 3)),
+                    state="unknown" if val is None else str(round(val, 3)),
                     attributes=attrs,
                     replace=True,
                 )
@@ -3732,7 +3719,7 @@ class EnergyForecast(hass.Hass):
                     extra = None
             safe_set(
                 f"sensor.energy_forecast_{key}",
-                data.get(key, 0),
+                data.get(key),
                 f"Energy Forecast {label}",
                 extra_attrs=extra,
                 icon="mdi:lightning-bolt",
@@ -3821,7 +3808,7 @@ class EnergyForecast(hass.Hass):
                 h_start, h_end = slot.split("_")
                 safe_set(
                     f"sensor.energy_forecast_{day}_{slot}",
-                    blocks.get(slot, 0),
+                    blocks.get(slot),
                     f"Energy Forecast {day.title()} {h_start}:00–{h_end}:00",
                     icon="mdi:calendar-clock",
                 )
@@ -3849,27 +3836,27 @@ class EnergyForecast(hass.Hass):
         }
         safe_set(
             "sensor.energy_forecast_ev_today",
-            data.get("ev_today", 0),
+            data.get("ev_today"),
             "EV Charging Detected Today",
             extra_attrs=ev_attrs,
             icon="mdi:car-electric",
         )
         safe_set(
             "sensor.energy_forecast_ev_yesterday",
-            data.get("ev_yesterday", 0),
+            data.get("ev_yesterday"),
             "EV Charging Detected Yesterday",
             extra_attrs=ev_attrs,
             icon="mdi:car-electric",
         )
 
         # ── Model MAE sensor ──────────────────────────────────────────────────
-        mae_val = model.last_mae if model.last_mae is not None else 0
+        mae_val = _num_or_none(model.last_mae)
         if self._mqtt_discovery:
             self._mqtt_set_sensor("energy_forecast_model_mae", mae_val)
         else:
             self.set_state(
                 "sensor.energy_forecast_model_mae",
-                state=str(round(float(mae_val), 4)),
+                state="unknown" if mae_val is None else str(round(mae_val, 4)),
                 attributes={
                     "unit_of_measurement": "kWh",
                     "friendly_name": "Energy Forecast Model MAE",
@@ -3885,13 +3872,13 @@ class EnergyForecast(hass.Hass):
 
         # ── Rolling MAE sensors (#41) ─────────────────────────────────────────
         for key, label in [("mae_7d", "7-day MAE"), ("mae_30d", "30-day MAE")]:
-            val = data.get(key, float("nan"))
+            val = _num_or_none(data.get(key))
             if self._mqtt_discovery:
                 self._mqtt_set_sensor(f"energy_forecast_{key}", val)
             else:
                 self.set_state(
                     f"sensor.energy_forecast_{key}",
-                    state=str(round(float(val), 4)) if not math.isnan(float(val)) else "0.0",
+                    state="unknown" if val is None else str(round(val, 4)),
                     attributes={
                         "unit_of_measurement": "kWh",
                         "friendly_name": f"Energy Forecast {label}",
@@ -3906,17 +3893,14 @@ class EnergyForecast(hass.Hass):
 
         # ── Relative MAE sensors (#54) ──────────────────────────────────────────
         for key, label in [("mae_7d_pct", "7-day Rel. MAE"), ("mae_30d_pct", "30-day Rel. MAE")]:
-            val = data.get(key, float("nan"))
+            val = _num_or_none(data.get(key))
             uid = key.removesuffix("_pct")  # convert "mae_7d_pct" → "mae_7d"
             if self._mqtt_discovery:
-                if math.isnan(float(val)):
-                    self._mqtt_set_sensor_raw(f"energy_forecast_relative_{uid}", "unavailable")
-                else:
-                    self._mqtt_set_sensor(f"energy_forecast_relative_{uid}", val)
+                self._mqtt_set_sensor(f"energy_forecast_relative_{uid}", val)
             else:
                 self.set_state(
                     f"sensor.energy_forecast_relative_{uid}",
-                    state=str(val) if not math.isnan(float(val)) else "unavailable",
+                    state="unknown" if val is None else str(val),
                     attributes={
                         "unit_of_measurement": "%",
                         "friendly_name": f"Energy Forecast {label}",
@@ -3929,15 +3913,9 @@ class EnergyForecast(hass.Hass):
                 )
 
         # ── Block / daily accuracy sensors (#114) ───────────────────────────────
-        def _acc_num(v: Any) -> float:
-            try:
-                return float(v)
-            except (TypeError, ValueError):
-                return float("nan")
-
         def _acc_attr(v: Any) -> Any:
-            f = _acc_num(v)
-            return round(f, 3) if math.isfinite(f) else None
+            f = _num_or_none(v)
+            return None if f is None else round(f, 3)
 
         for _w in ("7d", "30d"):
             acc = data.get(f"accuracy_{_w}") or {}
@@ -3960,7 +3938,7 @@ class EnergyForecast(hass.Hass):
                     f"energy_forecast_block_mae_{_w}",
                     f"Block MAE {_w}",
                     "mdi:chart-timeline-variant",
-                    _acc_num(acc.get("block_mae")),
+                    _num_or_none(acc.get("block_mae")),
                     4,
                     block_attrs,
                 ),
@@ -3968,22 +3946,18 @@ class EnergyForecast(hass.Hass):
                     f"energy_forecast_daily_bias_{_w}",
                     f"Daily Bias {_w}",
                     "mdi:scale-unbalanced",
-                    _acc_num(acc.get("daily_bias")),
+                    _num_or_none(acc.get("daily_bias")),
                     3,
                     bias_attrs,
                 ),
             ]:
-                invalid = math.isnan(val) or math.isinf(val)
                 if self._mqtt_discovery:
-                    if invalid:
-                        self._mqtt_set_sensor_raw(uid, "unavailable")
-                    else:
-                        self._mqtt_set_sensor(uid, round(val, decimals))
+                    self._mqtt_set_sensor(uid, None if val is None else round(val, decimals))
                     self._mqtt_publish_sensor_attributes(uid, attrs)
                 else:
                     self.set_state(
                         f"sensor.{uid}",
-                        state="unavailable" if invalid else f"{val:.{decimals}f}",
+                        state="unknown" if val is None else f"{val:.{decimals}f}",
                         attributes={
                             "unit_of_measurement": "kWh",
                             "friendly_name": f"Energy Forecast {label}",
@@ -4109,8 +4083,8 @@ class EnergyForecast(hass.Hass):
             "blocks_today": blocks_today,
             "blocks_tomorrow": _blocks(tomorrow_np),
             "live_temp": live_temp,
-            "ev_today": 0.0,
-            "ev_yesterday": 0.0,
+            "ev_today": None,  # not known without actuals
+            "ev_yesterday": None,
             "hourly_records": _hourly_records(p_times, p_vals, self._timezone),
             # replace(), not floor("s"): floor re-localizes and raises in the DST fall-back hour
             "forecast_generated_at": now_aware.replace(microsecond=0).isoformat(),
@@ -4205,6 +4179,7 @@ class EnergyForecast(hass.Hass):
 
         # ── EV kWh from actuals ───────────────────────────────────────────────
         if full_actuals is not None and not full_actuals.empty:
+            result["ev_today"] = result["ev_yesterday"] = 0.0
             if ev_actuals_df is not None and not ev_actuals_df.empty:
                 ev_rows = ev_actuals_df[ev_actuals_df["kwh"] > 0].copy()
                 # Hours outside the wallbox history come from threshold detection (charger power, not gross).
@@ -4715,11 +4690,21 @@ _HOURLY_SENSOR_ATTRS: dict[str, str] = {
 }
 
 
+def _num_or_none(value: Any) -> float | None:
+    """*value* as a number; None if it is missing, not a number, or not finite."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _hourly_records(p_times: Any, p_vals: Any, timezone: str) -> list[dict[str, Any]]:
     """Turn naive local prediction hours into ``{"start", "kwh"}`` records with UTC offsets.
 
     The spring-forward hour does not exist and is dropped; the single naive fall-back
-    02:00 maps to its first (DST) occurrence. Consumers must join by ``start``.
+    02:00 maps to its first (DST) occurrence. An hour without a value is left out.
+    Consumers must join by ``start``.
     """
     import numpy as np
     import pandas as pd
@@ -4727,10 +4712,9 @@ def _hourly_records(p_times: Any, p_vals: Any, timezone: str) -> list[dict[str, 
     starts = pd.DatetimeIndex(p_times).tz_localize(timezone, nonexistent="NaT", ambiguous=True)
     records: list[dict[str, Any]] = []
     for start, value in zip(starts, np.asarray(p_vals, dtype=float), strict=True):
-        if pd.isna(start):
+        if pd.isna(start) or not math.isfinite(value):
             continue
-        kwh = round(float(value), 3) if math.isfinite(value) else 0.0
-        records.append({"start": start.isoformat(), "kwh": kwh})
+        records.append({"start": start.isoformat(), "kwh": round(float(value), 3)})
     return records
 
 
