@@ -490,6 +490,8 @@ energy_forecast:
 
 ### Parameter reference
 
+A setting that takes a list also accepts a single value.
+
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|
 | `energy_sensor` | Yes | — | Entity ID of your cumulative grid-import kWh meter (`state_class: total_increasing`) |
@@ -499,7 +501,7 @@ energy_forecast:
 | `srg_client_secret` | No | — | SRG-SSR API client secret |
 | `outdoor_temp_sensor` | No | — | Entity ID of an outdoor temperature sensor. Blended with forecast for hours 0–6 |
 | `timezone` | No | HA's own configured timezone, else `Europe/Zurich` | IANA timezone name. If set and it differs from Home Assistant's own configured timezone, a WARNING is logged at startup — a mismatch shifts historical timestamps by the offset between the two zones (daytime consumption can appear to occur at night). Also honoured by the backfill tool (see [Backfilling history](#backfilling-history)). |
-| `weight_halflife_days` | No | `90` | Sample weight half-life in days. Must be `≥ 1`. Typical range: 60–180 (lower = recent data weighted more heavily). |
+| `weight_halflife_days` | No | `90` | Sample weight half-life in days. Typical range: 60–180 (lower = recent data weighted more heavily). `0` switches the weighting off, and with it the lower weight of hours with an open window. |
 | `ev_charging_threshold_kwh` | No | `7` | Hours above this value (kWh/h) are treated as EV charging (threshold-based detection) |
 | `ev_charger_kw` | No | `9.0` | Fixed charger power subtracted from EV hours (kW) |
 | `ev_charging_sensor` | No | — | Entity ID of a cumulative wallbox energy meter (`total_increasing`, e.g. `sensor.wallbox_total_energy`). When set, actual sensor readings replace threshold-based EV detection within the sensor's own history — required for variable-power solar-surplus charging where grid import never exceeds the threshold. Falls back to threshold detection if the sensor returns no data at all, and automatically for any date outside the sensor's recorded history window (both before it was first configured and after its most recent cached reading). |
@@ -516,7 +518,7 @@ energy_forecast:
 | `enable_regimes` | No | `false` | Enable [Daily Regime Clustering](#daily-regime-clustering-optional). Groups historical 24h profiles and predicts the regime for tomorrow. Requires `scikit-learn`. |
 | `regime_count` | No | `5` | Number of distinct daily patterns to identify (e.g. Workday, Weekend, High-Heating). Typical range: 3–7. Set to `0` to enable Auto-K (selects K ∈ [2, 8] via inertia elbow; experimental). |
 | `baseline_mode` | No | `false` | When `true`, subtracts all `sub_energy_sensors` from the training target so the model learns the household baseline without controllable-appliance noise. Mirrors the same subtraction at prediction time. See [Baseline / Passive mode](#baseline--passive-mode). |
-| `baseline_included_sensors` | No | `[]` | When `baseline_mode: true`, sensors listed here are **kept** in the training target (not subtracted). Use to include heating/DHW sub-sensors in the baseline model while still removing schedulable appliances (dishwasher, washer) for clean scenario deltas. Sensors absent from this list are subtracted as before. |
+| `baseline_included_sensors` | No | `[]` | When `baseline_mode: true`, sensors listed here are **kept** in the training target (not subtracted). Use to include heating/DHW sub-sensors in the baseline model while still removing schedulable appliances (dishwasher, washer) for clean scenario deltas. Sensors absent from this list are subtracted as before. A sensor that is not in `sub_energy_sensors` gives a warning in the log. |
 | `drop_feature_groups` | No | `[]` | **Experimental.** Feature groups the model is trained without: `thermal_pressure` (the six thermal-pressure / infiltration features) and `heating_buffer` (`heating_buffer_temp`). An unknown name stops startup with an error. Takes effect at the next retrain (also when you remove it); the saved model keeps its own feature list, so a restart in between changes nothing. `sensor.energy_forecast_thermal_pressure_net` keeps its value either way. Leave empty until the shadow check in `backtest/README.md` has passed (ROADMAP #120). |
 | `climate_entities` | No | `[]` | List of HA `climate` entity IDs. Used to derive `thermal_pressure` (area-weighted setpoint − current temp, in °C·h). See [Thermal & DHW modeling](#thermal--dhw-modeling). |
 | `climate_room_areas` | No | `{}` | Dict mapping `climate` entity IDs to floor areas in m² (e.g. `climate.living_room: 30`). Used to area-weight `thermal_pressure` so larger rooms have more influence. Rooms not listed default to 15 m². |
@@ -533,11 +535,11 @@ energy_forecast:
 | `mqtt_discovery` | No | `false` | Enable MQTT Discovery mode. Registers all sensors in the HA entity registry (area assignment, labels). Requires a running MQTT broker and the AppDaemon MQTT plugin. See [MQTT Discovery](#mqtt-discovery-optional) |
 | `mqtt_namespace` | No | `mqtt` | AppDaemon MQTT plugin namespace. Must match the `namespace:` key in the MQTT plugin block of `appdaemon.yaml` |
 | `mqtt_discovery_prefix` | No | `homeassistant` | HA MQTT discovery prefix. Change only if your HA instance uses a non-default discovery prefix |
-| `heating_temp_on` | No | learned (fallback `12.0`) | Daily-mean outdoor temperature (°C) below which heating is projected ON for a forecast day. Set **together with** `heating_temp_off` to override the thresholds hef learns at each retrain from the heating label (`physics.heating_sub_meter_sensor` if configured, else `heating_system_active_entity`). Setting only one is ignored with a warning. Learned values are shown in the `heating_season` attribute of `sensor.energy_forecast_today`. |
+| `heating_temp_on` | No | learned (fallback `12.0`) | Daily-mean outdoor temperature (°C) below which heating is projected ON for a forecast day. Set **together with** `heating_temp_off` to override the thresholds hef learns at each retrain from the heating label (`physics.heating_sub_meter_sensor` if configured, else `heating_system_active_entity`). Setting only one is ignored with a warning; a value above `heating_temp_off` stops the start with an error. Learned values are shown in the `heating_season` attribute of `sensor.energy_forecast_today`. |
 | `heating_temp_off` | No | learned (fallback `16.0`) | Daily-mean outdoor temperature (°C) above which heating is projected OFF. Between the two thresholds the previous day's state is held. |
 | `heating_setpoint_on` | No | `20.0` | Climate setpoint (°C) projected when heating is ON. Used to compute `thermal_pressure` for future hours. |
 | `heating_setpoint_off` | No | `12.0` | Climate setpoint (°C) projected when heating is OFF (e.g. night/summer setback). |
-| `physics` | No | — | Optional block configuring DHW tank and override modelling. Omitting the block leaves behaviour unchanged. Even `physics: {}` (empty) activates the feature. See [Physics model](#physics-model-dhw-and-override-modelling-optional). |
+| `physics` | No | — | Optional block configuring DHW tank and override modelling. Omitting the block leaves behaviour unchanged. Even `physics: {}` (empty) activates the feature; `physics: false` switches it off. See [Physics model](#physics-model-dhw-and-override-modelling-optional). |
 | `physics.dhw_tank_temp_sensor` | No | — | Entity ID of a DHW tank temperature sensor (°C). Also sourced as the `buffer_temp` column used for DHW calibration and schedule inference. |
 | `physics.heating_buffer_temp_sensor` | No | — | Entity ID of a heating buffer temperature sensor (°C). Sourced as the `heating_buffer_temp` feature. |
 | `physics.heating_sub_meter_sensor` | No | — | Entity ID of a cumulative kWh meter measuring **space heating only** (excluding DHW). Supplies the heating label for the learned `heating_temp_on`/`heating_temp_off` thresholds; without it, `heating_system_active_entity` is used. |

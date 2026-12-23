@@ -47,6 +47,7 @@ from . import (
     history_units,
     model,
     physics,
+    settings,
     storage,
     units,
     weather,
@@ -551,7 +552,7 @@ class EnergyForecast(hass.Hass):
         # appears under "energy_forecast" in HA logs, not the generic "AppDaemon" category.
         global _LOGGER
         _LOGGER = self.logger
-        for module in (capture, clustering, ha_data, heating_season, model, physics, storage, weather):
+        for module in (capture, clustering, ha_data, heating_season, model, physics, settings, storage, weather):
             module._LOGGER = self.logger
 
         _LOGGER.info("HA Energy Forecast initialising…")
@@ -569,7 +570,7 @@ class EnergyForecast(hass.Hass):
         self._ev_charging_sensor: str | None = self.args.get("ev_charging_sensor") or None
         self._baseline_mode: bool = bool(self.args.get("baseline_mode", False))
         # Feature groups left out of training (#120). An unknown group name raises, stopping startup.
-        self._drop_feature_groups: list[str] = list(self.args.get("drop_feature_groups") or [])
+        self._drop_feature_groups: list[str] = settings.as_list(self.args.get("drop_feature_groups"))
         self._drop_features: tuple[str, ...] = resolve_feature_groups(self._drop_feature_groups)
         self._cache_path: Path = Path(self.args.get("cache_path", str(CACHE_PATH)))
         self._cache_path_15m: Path = self._cache_path.parent / "energy_history_15m.csv"
@@ -587,7 +588,7 @@ class EnergyForecast(hass.Hass):
         # whose consumption is tracked as lag features to improve forecast accuracy.
         # Each item may be a plain entity_id string or a dict with "entity_id" and
         # optionally "program_sensor" for per-program energy profile learning.
-        _raw_sub = list(self.args.get("sub_energy_sensors") or [])
+        _raw_sub = settings.as_list(self.args.get("sub_energy_sensors"))
         self._sub_energy_sensors: list[str] = []
         self._program_sensors: dict[str, str] = {}  # energy_entity → program_entity
         for _item in _raw_sub:
@@ -600,7 +601,11 @@ class EnergyForecast(hass.Hass):
                     self._program_sensors[_eid] = str(_item["program_sensor"])
             else:
                 _LOGGER.warning("sub_energy_sensors: unrecognized item %r — skipping", _item)
-        self._baseline_included_sensors: list[str] = list(self.args.get("baseline_included_sensors") or [])
+        self._baseline_included_sensors: list[str] = settings.as_list(self.args.get("baseline_included_sensors"))
+        _sub_prefixes = {self._sub_sensor_prefix(e) for e in self._sub_energy_sensors}
+        for _eid in self._baseline_included_sensors:
+            if self._sub_sensor_prefix(str(_eid)) not in _sub_prefixes:
+                _LOGGER.warning("baseline_included_sensors: %s is not in sub_energy_sensors, so it has no effect", _eid)
         # Optional away / vacation mode entities:
         # away_mode_entity    — input_boolean whose "on" state marks a vacation period
         # away_return_entity  — input_datetime holding the expected return (for prediction only)
@@ -641,7 +646,7 @@ class EnergyForecast(hass.Hass):
         # dhw_buffer_sensor: entity ID for DHW temperature sensor
         # heating_system_active_entity: binary sensor to verify "heating off" periods for Tau
         # climate_room_areas: optional {entity_id: m²} map for area-weighted thermal pressure
-        self._climate_entities: list[str] = list(self.args.get("climate_entities") or [])
+        self._climate_entities: list[str] = settings.as_list(self.args.get("climate_entities"))
         self._dhw_buffer_sensor: str | None = self.args.get("dhw_buffer_sensor") or None
         self._heating_active_entity: str | None = self.args.get("heating_system_active_entity") or None
         self._climate_room_areas: dict[str, float] = self._parse_room_areas(self.args.get("climate_room_areas") or {})
@@ -658,6 +663,11 @@ class EnergyForecast(hass.Hass):
             _temp_on = _temp_off = None
         self._heating_temp_on_cfg: float | None = float(_temp_on) if _temp_on is not None else None
         self._heating_temp_off_cfg: float | None = float(_temp_off) if _temp_off is not None else None
+        if _temp_on is not None and self._heating_temp_on_cfg > self._heating_temp_off_cfg:
+            raise ValueError(
+                f"heating_temp_on ({self._heating_temp_on_cfg}) must not be above "
+                f"heating_temp_off ({self._heating_temp_off_cfg})"
+            )
         self._heating_thresholds_path = Path(__file__).parent / "models" / "heating_thresholds.json"
         _saved = heating_season.load_thresholds(self._heating_thresholds_path)
         if _saved is not None and _saved.source == "config":
@@ -672,9 +682,9 @@ class EnergyForecast(hass.Hass):
         self._heating_setpoint_off: float = float(self.args.get("heating_setpoint_off", 12.0))
 
         # ── Physics model config (physics-ml-hybrid) ──────────────────────────
-        physics_raw = self.args.get("physics") or {}
+        physics_enabled = settings.physics_enabled(self.args)
+        physics_raw = self.args.get("physics")
         if not isinstance(physics_raw, dict):
-            _LOGGER.warning("physics: config block must be a dict — ignoring")
             physics_raw = {}
 
         default_physics_config = {
@@ -698,7 +708,7 @@ class EnergyForecast(hass.Hass):
                 **{k: v for k, v in self._physics_config["cop_formula"].items() if v is not None},
             }
 
-        room_therm_raw = self._physics_config.get("room_thermostats") or []
+        room_therm_raw = settings.as_list(self._physics_config.get("room_thermostats"))
         self._room_thermostats: list[dict] = []
         for item in room_therm_raw:
             if not isinstance(item, dict) or "climate_entity" not in item or "temp_sensor" not in item:
@@ -715,7 +725,6 @@ class EnergyForecast(hass.Hass):
             )
         self._physics_config["room_thermostats"] = self._room_thermostats
 
-        physics_enabled = "physics" in self.args  # any physics: block present, even empty dict, enables the model
         self._physics_model: ThermalPhysicsModel | None = None
         if physics_enabled:
             physics_model_dir = Path(__file__).parent / "models"
@@ -862,8 +871,8 @@ class EnergyForecast(hass.Hass):
             raise ValueError("latitude must be between -90 and 90")
         if not (-180 <= self._lon <= 180):
             raise ValueError("longitude must be between -180 and 180")
-        if self._weight_halflife <= 0:
-            raise ValueError(f"weight_halflife_days must be positive, got {self._weight_halflife}")
+        if not self._weight_halflife >= 0:  # 0 turns the weighting off
+            raise ValueError(f"weight_halflife_days must be 0 or more, got {self._weight_halflife}")
         if self._ev_threshold <= 0:
             raise ValueError(f"ev_charging_threshold_kwh must be positive, got {self._ev_threshold}")
         if self._ev_charger_kw <= 0:
