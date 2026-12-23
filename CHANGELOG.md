@@ -12,6 +12,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Breaking:** the thermal pressure sensor now has the unit `°C`, which it always was, instead of `°C·m²`. Home Assistant may ask you once whether to convert its long-term statistics; choose to change the unit without converting the values. Until you do, it records no new long-term statistics for this sensor.
 
+- The thermal pressure sensor leaves out rooms whose thermostat is switched off. Before, such a room counted as too cold while it was below its old target. If all thermostats are off, the sensor shows 0.
+
 - `apps/energy_forecast/model.py` — the `lag_24h … NaN values` WARNING no longer fires on every prediction. Of the 48 horizon rows, 24 look up `lag_24h` in the future and are NaN by construction; the warning now counts only NaNs beyond those and fires when more than half of the remaining rows are missing (a real gap in `recent_actuals`). It is also logged once per distinct NaN count, so a burst of `get_scenario` calls (EM's legionella candidate walk scores up to 24 hours back-to-back) no longer repeats the identical line. Lags of 48 h and longer behave as before. Log-only, no change to predictions.
 
 ### Added
