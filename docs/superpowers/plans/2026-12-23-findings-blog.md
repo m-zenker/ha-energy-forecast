@@ -8,8 +8,8 @@
 table. The draft and chart use only that table and stay in the gitignored `data/blog/` until approval. The site is
 an orphan `gh-pages` branch, pushed only after the owner approves.
 
-**Tech Stack:** Python 3.13, pandas, existing `backtest.wf_score` / `em_score`; matplotlib from base conda (chart
-only); GitHub's built-in Jekyll with the `minima` theme.
+**Tech Stack:** Python 3.13, pandas, existing `backtest.wf_score` / `em_score`; Vega-Altair 6 with
+`vl-convert` from the test env (chart only); GitHub's built-in Jekyll with the `minima` theme.
 
 **Spec:** `docs/superpowers/specs/2026-12-23-findings-blog-design.md`
 
@@ -22,7 +22,7 @@ only); GitHub's built-in Jekyll with the `minima` theme.
 - One test suite at a time on this machine.
 - An interval that includes zero is "no clear difference". Below 10 week blocks nothing is "clear", only "suggestive".
 - Error metrics only, by window or lead. No load profiles by clock hour or weekday, no dated series, no list of
-  dropped days. Charts are static PNG.
+  dropped days. Interactive charts embed only figures from `claims.csv`; a PNG is the fallback.
 - Byline: "Written by Claude from Martin's experiments, reviewed and approved by Martin."
 - Saved results under `data/backtest/` are read-only.
 
@@ -126,13 +126,14 @@ def test_compare_sign_and_absolute_kwh():
 
 ### Task 3: Draft and chart
 
-**Files:** in `$HEF/data/blog/pretrained-ai/`: `post.md`, `chart.py`, `chart.png`.
+**Files:** in `$HEF/data/blog/pretrained-ai/`: `post.md`, `chart.py`, `chart.json`, `chart.png`.
 
 **Interfaces, consumes:** `claims.csv` and `em_verdicts.json` from Task 1; no other source of numbers.
 
-- [ ] **Step 1: Chart.** Load the `dataviz` skill first. One PNG: 3 h block error in kWh for naive, hef before,
-  hef after and Chronos, one panel per window. `chart.py` reads only `claims.csv`; run it with base conda `python`.
-  Then open the PNG and check it is legible at phone width.
+- [ ] **Step 1: Chart.** Load the `dataviz` skill first. Altair: 3 h block error in kWh for naive, hef before,
+  hef after and Chronos, one panel per window, tooltips with the kWh values. `chart.py` reads only `claims.csv`, runs
+  in the test env and writes the Vega-Lite spec `chart.json` and `chart.png`. Check that every number in
+  `chart.json`'s data is in `claims.csv`, then open the PNG and check it is legible at phone width.
 - [ ] **Step 2: Write `post.md`** with the spec's five sections, title "Can an AI that has never seen my house keep
   up with my own model?" and the byline at the top. The part before "For forecasters" is at most 700 words, defines
   any term it uses and leads with kWh. It must say:
@@ -164,12 +165,13 @@ def test_compare_sign_and_absolute_kwh():
 - [ ] **Step 1: Hand over** the post, chart, open objections and a draft Discussion text. Ask for explicit approval
   to publish. **Stop here until it is given.** On a veto, nothing is pushed.
 - [ ] **Step 2: Assemble.** Copy the post to `_posts/<publish date>-pretrained-ai-vs-my-model.md` with front matter
-  (`layout: post`, `title`, `date`) and the chart to `assets/pretrained-ai/chart.png`, referenced through
-  `{{ '/assets/pretrained-ai/chart.png' | relative_url }}` with alt text. Squash the branch to one commit and run
+  (`layout: post`, `title`, `date`) and `chart.json` and `chart.png` to `assets/pretrained-ai/`, both referenced through
+  `relative_url`. Load vega, vega-lite and vega-embed from jsDelivr at pinned exact versions; the PNG with alt text
+  shows until the chart has loaded, and stays if it cannot. Squash the branch to one commit and run
   the checker over `git ls-files`.
 - [ ] **Step 3: Push** `gh-pages` (plain push). If auto mode refuses, give the owner the exact `!` command.
 - [ ] **Step 4: Owner enables Pages** on GitHub: Settings → Pages → Deploy from a branch → `gh-pages`, `/ (root)`.
-- [ ] **Step 5: Verify live.** `https://m-zenker.github.io/ha-energy-forecast/`, the post and the image return 200,
+- [ ] **Step 5: Verify live.** `https://m-zenker.github.io/ha-energy-forecast/`, the post, `chart.json` and the image return 200,
   and `/scripts/check_public_hygiene.py` returns 404.
 - [ ] **Step 6: Owner posts the Discussion**; add its link to the post in a second approved push.
 
