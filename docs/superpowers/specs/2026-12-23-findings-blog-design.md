@@ -73,7 +73,7 @@ Byline (decided): written by Claude from Martin's experiments, reviewed and appr
 - Per post: one Discussion for comments, posted by the owner. A forum note is optional, in the owner's own words,
   after checking the forum's current AI rules.
 
-## Pilot: "An AI that had never seen my house matched my own model, until I fixed a bug"
+## Pilot: "Can an AI that has never seen my house keep up with my own model?"
 Working title. Source: `data/backtest/chronos/`, `data/backtest/origin_known_fills_{gate,noharm}/`,
 `backtest/experiments/chronos_baseline.py`. Chronos-2 against hef, day-ahead, positive = Chronos worse, 95 %
 week-block bootstrap. "Fix" = the serve-time fills shipped 2026-12-10.
