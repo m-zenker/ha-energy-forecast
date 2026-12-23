@@ -8,9 +8,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Changed
+## [0.12.2] - unreleased
 
-- `apps/energy_forecast/model.py` — the `lag_24h … NaN values` WARNING no longer fires on every prediction. Of the 48 horizon rows, 24 look up `lag_24h` in the future and are NaN by construction; the warning now counts only NaNs beyond those and fires when more than half of the remaining rows are missing (a real gap in `recent_actuals`). It is also logged once per distinct NaN count, so a burst of `get_scenario` calls (EM's legionella candidate walk scores up to 24 hours back-to-back) no longer repeats the identical line. Lags of 48 h and longer behave as before. Log-only, no change to predictions.
+Better forecasts on cold days and a new hourly forecast sensor. The model no longer uses placeholder averages for recent consumption that has not happened yet; in a 28-day backtest on one house in November and December, the mean daily error fell from 4.6 to 2.5 kWh. `sensor.energy_forecast_hourly` gives you the next 48 hours, hour by hour, for tariff planning and energy-management systems. The app also notices when part of the saved model cannot be loaded, for example after a package update, and trains again. Entries marked as backtest tooling do not touch the running app.
+
+### Upgrading from 0.12.1
+
+- Replace the whole `apps/energy_forecast/` folder and restart AppDaemon. There are no new settings, services or Python packages, and your model, caches and `pred_history.json` keep working.
+- **Your forecast will change right after the update**, mostly to lower values on cold days. Days with very high consumption (30 kWh and more in the test house) can come out too low, and the P10/P90 bands are slightly narrower.
+- The new hourly sensor has large attributes. If you do not need its history, exclude it from the recorder; the README section "Hourly forecast" shows how.
+- Known issue, as in 0.12.1: with pandas 2, reading time ranges or weather data around a clock change can fail, and so can reading appliance programmes when Home Assistant returns no history. pandas 3 is not affected. If you pinned pandas to version 2, remove the pin.
 
 ### Added
 
@@ -30,6 +37,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `apps/energy_forecast/model.py`, `apps/energy_forecast/const.py` — **Forecasts change with this update.** For hours ahead, the model needs recent consumption that has not happened yet. Until now it was given placeholders: averages for the same hour of the last week, and a 24 h variability that shrank to zero. On cold days this pushed the forecast about 19 % too high. Now the variability is held at its current value, and the recent-consumption inputs follow the forecast itself, hour by hour. In a 28-day backtest (November/December) the mean daily error fell from 4.6 to 2.5 kWh and the cold-day bias from +19 % to +4 %. Forecasts are usually lower on cold days and sometimes higher. The daytime window (09–18 h) gets slightly worse: its error rises by 0.1 to 0.2 kWh per day, and by about 0.3 kWh in the colder second half of the backtest. Very high-load days (30 kWh and more) can come out too low. The P10/P90 bands use the same inputs and are slightly narrower, so they contain the actual hour less often: 67 % of hours in the backtest, before 73 %. No retrain or configuration change is needed. To go back to the old behaviour, set `ORIGIN_KNOWN_FILLS = False` in `const.py`.
 
 - `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
+
+- `apps/energy_forecast/model.py` — the `lag_24h … NaN values` WARNING no longer fires on every prediction. Of the 48 horizon rows, 24 look up `lag_24h` in the future and are NaN by construction; the warning now counts only NaNs beyond those and fires when more than half of the remaining rows are missing (a real gap in `recent_actuals`). It is also logged once per distinct NaN count, so a burst of `get_scenario` calls (EM's legionella candidate walk scores up to 24 hours back-to-back) no longer repeats the identical line. Lags of 48 h and longer behave as before. Log-only, no change to predictions.
 
 ### Fixed
 

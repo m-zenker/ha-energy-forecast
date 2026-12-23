@@ -5,8 +5,8 @@
 
 *Know your electricity bill before the day begins.*
 
-![Version](https://img.shields.io/badge/version-v0.12.1-blue)
- ![License](https://img.shields.io/badge/license-MIT-green) ![Tests](https://img.shields.io/badge/tests-1927%20passing-brightgreen) ![AppDaemon](https://img.shields.io/badge/AppDaemon-4.x-orange)
+![Version](https://img.shields.io/badge/version-v0.12.2-blue)
+ ![License](https://img.shields.io/badge/license-MIT-green) ![Tests](https://img.shields.io/badge/tests-2106%20passing-brightgreen) ![AppDaemon](https://img.shields.io/badge/AppDaemon-4.x-orange)
 
 Plan EV charging, avoid bill surprises, and know your daily energy use before the day starts — using a two-stage machine-learning model trained on *your own* historical grid-import data and local weather. The system identifies your household's "daily regimes" (e.g. Workday vs. Home Office) to provide a stable baseline, then fine-tunes hourly predictions based on real-time weather and lags.
 
@@ -592,6 +592,11 @@ forecast:              # chronological; normally 48 records
     kwh: 0.412
   - start: "2026-12-08T15:00:00+01:00"
     kwh: 0.398
+history:               # chronological; the last 48 complete hours
+  - start: "2026-12-08T13:00:00+01:00"
+    forecast_day_ahead: 0.385            # first stored forecast for this hour, made at most 25 h ahead
+    actual: 0.402                        # measured consumption
+history_basis: target
 ```
 
 - **Join by `start`, never by list position.** On the spring-forward day the non-existent 02:00 has no record
@@ -600,9 +605,13 @@ forecast:              # chronological; normally 48 records
 - The first record is a full-hour value for the hour that has already started (the same hour as `next_1h`).
 - Values are the EV-free baseline (and exclude the sub-meters in `baseline_mode`), not total house load.
 - Values are median-like: summed hourly values undercount energy by about 5–7 %.
+- `history` compares the stored forecast with the measured consumption. A value that is missing is `null`, and an
+  hour without both values has no record. `actual` is on the same basis as the forecast (without EV charging and,
+  in `baseline_mode`, without the sub-meters). `history_basis: raw` means that the app still has to convert older
+  measurements to this basis; until then, every `actual` is `null`.
 - No hourly bands are published. Bands derived from the 3-hour block ratios understate the spread of a
   single hour.
-- Recorder: about 2.6 KB of attributes per update (~60 KB/day, ~0.6 MB at the default 10-day purge).
+- Recorder: about 7 KB of attributes per update (~160 KB/day, ~1.6 MB at the default 10-day purge).
   Consumers that read the live state (like `ha-energy-manager`) are unaffected if you exclude it:
 
 ```yaml
