@@ -111,7 +111,9 @@ def test_charging_is_only_zero_if_the_actuals_were_read(actuals, expected):
     from tests.test_energy_forecast import _FakeSelf
 
     now = pd.Timestamp.now().floor("1h")
-    frame = pd.DataFrame({"timestamp": pd.date_range(end=now, periods=5, freq="1h"), "gross_kwh": 0.5})
+    frame = pd.DataFrame(
+        {"timestamp": pd.date_range(end=now, periods=30, freq="1h"), "gross_kwh": 0.5}
+    )  # with yesterday
     actuals = {None: None, "empty": frame.head(0), "read": frame}[actuals]
     predictions = pd.DataFrame({"timestamp": pd.date_range(now, periods=48, freq="1h"), "predicted_kwh": 1.0})
     fake = _FakeSelf()
