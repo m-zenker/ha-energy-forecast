@@ -1119,6 +1119,7 @@ class _RetrainParts:
     _retrain_timer = _retrain_failed_since = _retrain_problem = None
     _retrain_problem_sent: list = []
     _retrain_success_seen = True  # no dismissal of an older notification
+    _rolled_back_at = None
     for _name in (
         "_retrain_cb",
         "_retry_retrain_cb",
@@ -1127,6 +1128,8 @@ class _RetrainParts:
         "_schedule_retry",
         "_report_retrain_problem",
         "_end_retrain_problem",
+        "_hold_after_rollback",
+        "_rollback_holds",
     ):
         locals()[_name] = EnergyForecast.__dict__[_name]
 
@@ -1153,6 +1156,7 @@ class _FakeSelf(_RetrainParts):
         self._retrain_problem_sent = []
         self.scheduled = []  # (callback, delay) of every run_in
         self._band_history = {}
+        self._pred_trained = {}
         self._lock = MagicMock()
         self._lock.acquire.return_value = False  # always "busy" → immediate return
         self._timezone = "Europe/Zurich"
@@ -3399,6 +3403,7 @@ class TestPredHistoryPersistence:
         app.log = MagicMock()
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # Prepare test data
@@ -3442,6 +3447,7 @@ class TestPredHistoryPersistence:
         app.log = MagicMock()
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # Create data with one old entry (35 days ago) and one recent (5 days ago)
@@ -3486,6 +3492,7 @@ class TestPredHistoryPersistence:
         # Pre-populate in-memory dict
         app._pred_history = {ts_key: 1.0}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # Write file with different value for the same key
@@ -3515,6 +3522,7 @@ class TestPredHistoryPersistence:
         app.log = MagicMock()
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # File doesn't exist
@@ -3541,6 +3549,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # Write invalid JSON
@@ -3569,6 +3578,7 @@ class TestPredHistoryPersistence:
         now = pd.Timestamp.now().normalize()
         app._pred_history = {now - pd.Timedelta(days=1): 1.5}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {now - pd.Timedelta(days=2): 2.0}
         app._actuals_on_target_basis = True
         app._pred_history_unread = False
@@ -3602,6 +3612,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
         app._actuals_on_target_basis = True
         app._pred_history_unread = False
@@ -3626,6 +3637,7 @@ class TestPredHistoryPersistence:
         app.log = MagicMock()
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
         return app, mock_path
 
@@ -3687,6 +3699,7 @@ class TestPredHistoryPersistence:
         now = pd.Timestamp.now().normalize()
         bands = {now - pd.Timedelta(days=1): (0.5, 1.5), now - pd.Timedelta(days=2): (0.0, 2.25)}
         app._band_history = dict(bands)
+        app._pred_trained = {}
         EnergyForecast._save_pred_history(app)
 
         app2 = MagicMock(spec=EnergyForecast)
@@ -3694,6 +3707,7 @@ class TestPredHistoryPersistence:
         app2._pred_history = {}
         app2._actuals_history = {}
         app2._band_history = {}
+        app2._pred_trained = {}
         EnergyForecast._load_pred_history(app2)
         assert app2._band_history == bands
         assert all(isinstance(v, tuple) for v in app2._band_history.values())
@@ -3713,6 +3727,7 @@ class TestPredHistoryPersistence:
         app._pred_history = {}
         app._actuals_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         with caplog.at_level(logging.WARNING):
             EnergyForecast._load_pred_history(app)
         assert app._band_history == {}
@@ -4318,6 +4333,8 @@ class TestAdaptiveRetrainLock:
         fake._ml_model.last_cv_mae = 0.5
         fake._adaptive_retrain_threshold = 2.0
         fake._pred_history = {}
+        fake._pred_trained = {}
+        fake._rollback_holds = lambda: False
         fake._last_adaptive_retrain = pd.Timestamp("2024-01-01")  # > 24 h ago
         fake._timezone = "Europe/Zurich"
         return fake
@@ -5438,6 +5455,7 @@ class _FakeUpdateSensors:
         self._mqtt_discovery = False
         self._pred_history = {}
         self._band_history = {}
+        self._pred_trained = {}
         self._actuals_history = {}
         self._actuals_on_target_basis = True
         self._pred_history_unread = False

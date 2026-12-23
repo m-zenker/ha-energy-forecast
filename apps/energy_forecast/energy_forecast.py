@@ -85,6 +85,7 @@ RETRAIN_RETRY_S = 6 * 3600  # after a failed retrain while the last model still 
 RETRAIN_RETRY_NO_MODEL_S = 3600
 RETRAIN_BUSY_RETRY_S = 600  # another retrain or a rollback was running at the time of the retry
 RETRAIN_PROBLEM_AFTER_S = 24 * 3600  # with a model, HA is told only after this long without a success
+ROLLBACK_HOLD_H = 24  # after a rollback, no early or startup retrain brings the rejected model back
 RETRAIN_PROBLEM_NOTIFICATION_ID = "hef_retrain_problem"
 MIN_WEATHER_SHARE = 0.9  # of the training hours that need a temperature; the archive was down otherwise
 MODEL_HEALTH_NOTIFICATION_ID = "hef_model_health"
@@ -686,6 +687,8 @@ class EnergyForecast(hass.Hass):
         # Prediction history for adaptive retrain: {target_timestamp: predicted_kwh}.
         # Keep-first semantics so we track h≈24+ ahead predictions, not h=1.
         self._pred_history: dict[Any, float] = {}
+        # Training time of the model behind each stored forecast: an early retrain judges only the current one.
+        self._pred_trained: dict[Any, str] = {}
         # Served P10/P90 per target hour, kept alongside _pred_history (keep-first, 30d): {ts: (low, high)}
         self._band_history: dict[Any, tuple[float, float]] = {}
         self._actuals_history: dict[Any, float] = {}  # key: pd.Timestamp (floored 1h), rolling 30d actuals
@@ -747,6 +750,7 @@ class EnergyForecast(hass.Hass):
         self._forecast_timer: Any = None  # ends the forecast FORECAST_MAX_AGE_H after the last successful update
         self._last_publish: datetime | None = None
         self._retrain_failed_since: datetime | None = None  # first failure since the last success
+        self._rolled_back_at: datetime | None = None
         # Before discovery and before the app goes online, so that no old forecast is shown in between.
         self._restore_forecast_state()
         if self._mqtt_discovery:
@@ -1424,6 +1428,7 @@ class EnergyForecast(hass.Hass):
             saved = {}
         self._last_publish = _saved_time(saved, "last_publish")
         self._retrain_failed_since = _saved_time(saved, "retrain_failed_since")
+        self._rolled_back_at = _saved_time(saved, "rolled_back_at")
         self._mqtt_intervals_discovered = saved.get("bands") is True
         if self._mqtt_discovery:
             self._mqtt_clear_retained_forecasts()
@@ -1597,6 +1602,8 @@ class EnergyForecast(hass.Hass):
             return
         try:
             success = self._ml_model.rollback_model()
+            if success:
+                self._hold_after_rollback()
             if success and self._ml_model.model is not None:
                 self._update_sensors()
         except Exception as exc:  # noqa: BLE001
@@ -1605,6 +1612,20 @@ class EnergyForecast(hass.Hass):
             self._lock.release()
         self._report_model_health()
         self._report_damaged_files()
+
+    def _hold_after_rollback(self) -> None:
+        """Keep the restored model: remember the time, and drop a retry planned for the rejected one."""
+        self._rolled_back_at = _utc_now()
+        self._update_forecast_state(rolled_back_at=self._rolled_back_at.isoformat())
+        if self._retrain_timer is not None:
+            self.cancel_timer(self._retrain_timer)
+            self._retrain_timer = None
+        self._end_retrain_problem()
+
+    def _rollback_holds(self) -> bool:
+        if self._rolled_back_at is None:
+            return False
+        return 0 <= (_utc_now() - self._rolled_back_at).total_seconds() < ROLLBACK_HOLD_H * 3600
 
     def _report_model_health(self) -> None:
         """Keep one HA notification in step with what the forecast is missing. Never raises."""
@@ -1719,6 +1740,9 @@ class EnergyForecast(hass.Hass):
             return
         if self._retrain_failed_since is not None:
             self._retry_retrain_cb()
+            return
+        if self._rollback_holds():
+            _LOGGER.info("Startup retrain skipped — the model was rolled back less than %d h ago.", ROLLBACK_HOLD_H)
             return
 
         last_local = self._last_trained_local()
@@ -2858,6 +2882,8 @@ class EnergyForecast(hass.Hass):
         if _weather_mode != "degraded":
             _old_pred_keys = set(self._pred_history)
             self._pred_history = _accumulate_pred_history(self._pred_history, predictions, now_ts)
+            self._pred_trained = {ts: mark for ts, mark in self._pred_trained.items() if ts in self._pred_history}
+            self._pred_trained |= dict.fromkeys(set(self._pred_history) - _old_pred_keys, str(model.last_trained))
             try:
                 self._band_history = _accumulate_band_history(
                     self._band_history, intervals, set(self._pred_history) - _old_pred_keys, now_ts
@@ -3271,7 +3297,11 @@ class EnergyForecast(hass.Hass):
         hours_since = (_now - self._last_adaptive_retrain).total_seconds() / 3600
         if hours_since < 24:
             return
-        live_mae, n_pairs = _compute_live_mae(self._pred_history, actuals_df)
+        if self._rollback_holds():
+            return
+        current = str(self._ml_model.last_trained)
+        own = {ts: kwh for ts, kwh in self._pred_history.items() if self._pred_trained.get(ts) == current}
+        live_mae, n_pairs = _compute_live_mae(own, actuals_df)
         if n_pairs < 24:
             return
         if live_mae > self._adaptive_retrain_threshold * cv_mae:
@@ -4062,9 +4092,16 @@ class EnergyForecast(hass.Hass):
                 except (ValueError, TypeError, IndexError, KeyError):
                     skipped += 1
 
+        in_memory = set(self._pred_history)
         merge("pred", self._pred_history, float)
         if same_basis:
             merge("actuals", self._actuals_history, float)
+        saved_marks: dict = {}
+        merge("trained", saved_marks, str)
+        # A mark belongs to its forecast: one made in the meantime keeps its own.
+        self._pred_trained |= {
+            ts: mark for ts, mark in saved_marks.items() if ts in self._pred_history and ts not in in_memory
+        }
         merge("bands", self._band_history, lambda band: (float(band[0]), float(band[1])))
         if skipped:
             _LOGGER.warning("Accuracy history: %d unusable entries skipped", skipped)
@@ -4085,6 +4122,7 @@ class EnergyForecast(hass.Hass):
         try:
             data = {
                 "pred": {ts.isoformat(): float(kwh) for ts, kwh in self._pred_history.items()},
+                "trained": {ts.isoformat(): m for ts, m in self._pred_trained.items() if ts in self._pred_history},
                 "actuals": {ts.isoformat(): float(kwh) for ts, kwh in self._actuals_history.items()},
                 "bands": {ts.isoformat(): [float(lo), float(hi)] for ts, (lo, hi) in self._band_history.items()},
                 "actuals_basis": "target" if self._actuals_on_target_basis else "gross",

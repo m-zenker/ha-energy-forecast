@@ -55,6 +55,7 @@ def history(tmp_path, monkeypatch):
     app = MagicMock(spec=EnergyForecast)
     app._timezone = "Europe/Zurich"
     app._pred_history, app._band_history, app._actuals_history = {}, {}, {}
+    app._pred_trained = {}
     app._actuals_on_target_basis = True
     app._pred_history_unread = False
     app._load_pred_history = lambda: EnergyForecast._load_pred_history(app)

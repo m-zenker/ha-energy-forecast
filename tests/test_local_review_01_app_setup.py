@@ -26,6 +26,7 @@ def test_adaptive_retrain_threshold_zero_disables(threshold, expected):
     app._lock = threading.Lock()
     calls: list[int] = []
     app._run_retrain = lambda: calls.append(1)
+    app._rollback_holds.return_value = False
     with patch.object(ef_module, "_compute_live_mae", return_value=(999.0, 100)):
         EnergyForecast._maybe_adaptive_retrain(app, pd.DataFrame(columns=["timestamp", "gross_kwh"]))
     assert calls == expected
