@@ -77,11 +77,14 @@ def test_mqtt_setup_status_lists_missing_packages():
 
     fake = _FakeMqttSelf()
     fake._mqtt_publish_sensor_attributes = lambda *a, **k: EnergyForecast._mqtt_publish_sensor_attributes(fake, *a, **k)
+    fake._unsupported_units = {}
+    fake._setup_status = lambda: EnergyForecast._setup_status(fake)
+    fake._publish_setup_status = lambda: EnergyForecast._publish_setup_status(fake)
     with patch.object(builtins, "__import__", side_effect=failing_import):
         EnergyForecast._check_setup(fake)
     topic = "homeassistant/energy_forecast/sensor/energy_forecast_setup_status/attributes"
     attrs = [json.loads(p["payload"]) for p in fake._publishes if p["topic"] == topic]
-    assert attrs == [{"missing_packages": ["holidays"]}]
+    assert attrs == [{"missing_packages": ["holidays"], "unsupported_units": {}}]
 
 
 def test_mqtt_setup_status_discovery_names_the_attributes_topic():

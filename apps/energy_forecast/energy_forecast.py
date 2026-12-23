@@ -473,6 +473,7 @@ class RetrainResult(Enum):
     OK = "done"
     NO_WEATHER = "past weather data is missing"
     NO_HISTORY = "there is not enough energy history yet"
+    UNSUPPORTED_UNIT = "a meter reports a unit that cannot be converted to kWh"
     FAILED = "the training failed"
 
 
@@ -740,6 +741,8 @@ class EnergyForecast(hass.Hass):
         self._mqtt_resent_at: datetime | None = None
         self._mqtt_resend_timer: Any = None
 
+        self._missing_packages: list[str] = []
+        self._unsupported_units: dict[str, str] = {}  # entity -> unit, as last shown in the setup status
         self._validate_config()
         self._validate_sensor_types()
 
@@ -789,6 +792,7 @@ class EnergyForecast(hass.Hass):
             self.register_service("energy_forecast/set_dhw_schedule", self._set_dhw_schedule_cb)
 
         self._check_setup()
+        self._check_units()
         if not self._forecast_available:
             self._publish_unavailable()
         self.run_in(self._maybe_startup_retrain, 10)
@@ -865,17 +869,8 @@ class EnergyForecast(hass.Hass):
             self._mqtt_discovery,
         )
 
-    def _validate_sensor_types(self) -> None:
-        """Warn at startup if configured sensors look like the wrong HA sensor type.
-
-        Compares each entity's live unit_of_measurement/state_class attributes
-        against what its role expects (e.g. energy_sensor must be a cumulative
-        kWh meter, not an instantaneous power sensor). Catches the "power sensor
-        configured where an energy sensor is required" mistake reported in
-        GitHub discussion #15, which silently corrupts training data via diff().
-        Warnings only — never blocks startup, since HA attributes may be
-        temporarily unavailable at boot.
-        """
+    def _sensor_roles(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """(entity, setting) of every energy meter and of every temperature sensor the app reads."""
         energy_roles: list[tuple[str, str]] = [(self._energy_sensor, "energy_sensor")]
         if self._ev_charging_sensor:
             energy_roles.append((self._ev_charging_sensor, "ev_charging_sensor"))
@@ -901,6 +896,63 @@ class EnergyForecast(hass.Hass):
             temperature_roles.append(
                 (self._physics_config["heating_buffer_temp_sensor"], "physics.heating_buffer_temp_sensor")
             )
+        return energy_roles, temperature_roles
+
+    def _check_units(self) -> bool:
+        """Look for units that cannot be converted, and show them in the setup status.
+
+        False if the energy meter, solar, grid export or battery is affected: consumption is calculated from
+        them, so there is no training and no forecast. Any other such sensor is left out by its reader.
+        """
+        energy_roles, temperature_roles = self._sensor_roles()
+        checks = [(entity_id, units.energy_factor) for entity_id, _ in energy_roles]
+        checks += [(entity_id, lambda unit: units.to_celsius(0.0, unit)) for entity_id, _ in temperature_roles]
+        found: dict[str, str] = {}
+        for entity_id, check in checks:
+            if entity_id == self._energy_sensor and self._energy_unit:
+                continue  # the setting is used instead
+            try:
+                unit = self.get_state(entity_id, attribute="unit_of_measurement")
+            except Exception as exc:  # noqa: BLE001 — not a statement about the unit
+                _LOGGER.debug("Unit of %s not checked: %s", entity_id, exc)
+                continue
+            try:
+                check(unit)
+            except units.UnsupportedUnit:
+                found[entity_id] = units.clean(unit)
+        if found != self._unsupported_units:
+            self._unsupported_units = found
+            if found:
+                _LOGGER.warning("Units that cannot be converted: %s", self._unsupported_text())
+            self._publish_setup_status()
+        main = {
+            self._energy_sensor,
+            self._solar_sensor,
+            self._grid_export_sensor,
+            self._battery_charge_sensor,
+            self._battery_discharge_sensor,
+        }
+        if not main & found.keys():
+            return True
+        if self._forecast_available is not False:
+            self._set_forecast_available(False)
+        return False
+
+    def _unsupported_text(self) -> str:
+        return ", ".join(f"{entity_id} ({unit})" for entity_id, unit in self._unsupported_units.items())
+
+    def _validate_sensor_types(self) -> None:
+        """Warn at startup if configured sensors look like the wrong HA sensor type.
+
+        Compares each entity's live unit_of_measurement/state_class attributes
+        against what its role expects (e.g. energy_sensor must be a cumulative
+        kWh meter, not an instantaneous power sensor). Catches the "power sensor
+        configured where an energy sensor is required" mistake reported in
+        GitHub discussion #15, which silently corrupts training data via diff().
+        Warnings only — never blocks startup, since HA attributes may be
+        temporarily unavailable at boot.
+        """
+        energy_roles, temperature_roles = self._sensor_roles()
         for rt in self._room_thermostats:
             temperature_roles.append((rt["temp_sensor"], "room_thermostats[].temp_sensor"))
 
@@ -932,10 +984,10 @@ class EnergyForecast(hass.Hass):
     def _check_setup(self) -> None:
         """Publish sensor.energy_forecast_setup_status with import diagnostics.
 
-        State is "ok" when all required packages are importable.  If a package
-        is missing the state is "missing_packages" and the attributes list which
-        ones failed, so users can diagnose install issues from HA dev tools
-        without reading AppDaemon logs.
+        State is "ok" when all required packages are importable and all units can be
+        converted.  If a package is missing the state is "missing_packages" and the
+        attributes list which ones failed, so users can diagnose install issues from
+        HA dev tools without reading AppDaemon logs.
         """
         _REQUIRED = [
             ("pandas", "pandas"),
@@ -953,18 +1005,26 @@ class EnergyForecast(hass.Hass):
                 missing.append(pip_name)
 
         if missing:
-            state = "missing_packages"
             _LOGGER.warning(
                 "Setup check: missing packages — %s. Install them via AppDaemon add-on configuration.",
                 missing,
             )
-        else:
-            state = "ok"
+        self._missing_packages = missing
+        self._publish_setup_status()
 
+    def _setup_status(self) -> tuple[str, dict[str, str]]:
+        """State of the setup sensor and the unsupported units; a missing package comes first."""
+        if self._missing_packages:
+            return "missing_packages", self._unsupported_units
+        return ("unsupported_unit" if self._unsupported_units else "ok"), self._unsupported_units
+
+    def _publish_setup_status(self) -> None:
+        state, unsupported = self._setup_status()
+        details = {"missing_packages": self._missing_packages, "unsupported_units": unsupported}
         try:
             if self._mqtt_discovery:
                 self._mqtt_set_sensor_raw("energy_forecast_setup_status", state)
-                self._mqtt_publish_sensor_attributes("energy_forecast_setup_status", {"missing_packages": missing})
+                self._mqtt_publish_sensor_attributes("energy_forecast_setup_status", details)
             else:
                 self.set_state(
                     "sensor.energy_forecast_setup_status",
@@ -972,7 +1032,7 @@ class EnergyForecast(hass.Hass):
                     attributes={
                         "friendly_name": "Energy Forecast Setup Status",
                         "unique_id": "energy_forecast_setup_status",
-                        "missing_packages": missing,
+                        **details,
                         "icon": "mdi:check-circle" if state == "ok" else "mdi:alert-circle",
                     },
                     replace=True,
@@ -1543,7 +1603,10 @@ class EnergyForecast(hass.Hass):
             self.cancel_timer(self._retrain_timer)
             self._retrain_timer = None
         try:
-            result, detail = self._retrain()
+            if self._check_units():
+                result, detail = self._retrain()
+            else:
+                result, detail = RetrainResult.UNSUPPORTED_UNIT, self._unsupported_text()
         except Exception as exc:  # noqa: BLE001
             import traceback
 
@@ -1981,7 +2044,8 @@ class EnergyForecast(hass.Hass):
                 )
 
     def _update_cb(self, event_name=None, data=None, kwargs=None) -> None:
-        if self._ml_model.model is None:
+        usable = self._check_units()
+        if self._ml_model.model is None or not usable:
             if self._forecast_available is not False:
                 self._set_forecast_available(False)
             self._report_model_health()
@@ -2673,6 +2737,8 @@ class EnergyForecast(hass.Hass):
                 recent_actuals, ev_detected = ha_data.split_ev_charging(
                     full_actuals, self._ev_threshold, charger_kw=self._ev_charger_kw
                 )
+        except units.UnsupportedUnit:
+            raise  # without the main meters there is no forecast
         except (OSError, ValueError, KeyError, AttributeError) as exc:
             _LOGGER.warning("Could not fetch recent actuals for lag features: %s", exc)
             recent_actuals = None
@@ -4424,6 +4490,8 @@ def _fetch_correction_dfs(
             try:
                 cdf = fetch_fn(app, sensor, cache, timezone=timezone)
                 correction_dfs[cache_name] = _strip_tz(cdf, timezone)
+            except units.UnsupportedUnit:
+                raise  # consumption cannot be calculated without this meter
             except (OSError, KeyError, ValueError) as exc:
                 _LOGGER.warning("Target correction fetch failed (%s): %s", cache_name, exc)
                 correction_dfs[cache_name] = None

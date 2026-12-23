@@ -1135,6 +1135,9 @@ class _RetrainParts:
     def _update_forecast_state(self, **changes):
         pass
 
+    def _check_units(self):
+        return True
+
 
 class _FakeSelf(_RetrainParts):
     """Minimal stand-in for EnergyForecast used in callback / aggregate tests.
@@ -1338,6 +1341,8 @@ class TestValidateConfig:
 
 class _FakeSensorTypeSelf:
     """Minimal stand-in for _validate_sensor_types with controllable get_state."""
+
+    _sensor_roles = EnergyForecast.__dict__["_sensor_roles"]
 
     def __init__(self):
         self._energy_sensor = "sensor.grid_import"
@@ -1554,6 +1559,10 @@ class _FakeCheckSetup:
         self._states: dict[str, dict] = {}
         self._warnings: list[str] = []
         self._mqtt_discovery: bool = False
+        self._unsupported_units: dict[str, str] = {}
+
+    _setup_status = EnergyForecast.__dict__["_setup_status"]
+    _publish_setup_status = EnergyForecast.__dict__["_publish_setup_status"]
 
     def set_state(self, entity_id: str, state: str, attributes: dict, replace: bool = False) -> None:
         self._states[entity_id] = {"state": state, "attributes": attributes}

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 from energy_forecast import ha_data
-from energy_forecast.energy_forecast import EnergyForecast
+from energy_forecast.energy_forecast import EnergyForecast, RetrainResult, _fetch_correction_dfs
 from energy_forecast.units import UnsupportedUnit, energy_factor, to_celsius
+
+from tests.test_energy_forecast import TestUpdateSensorsWeatherOutage as _Setup
+from tests.test_outage_state import App as OutageApp
 
 
 @pytest.mark.parametrize(
@@ -244,3 +248,147 @@ def test_invalid_setting_stops_the_start():
 
     with pytest.raises(UnsupportedUnit, match="energy_unit"):
         _make_app({"energy_unit": "kW"}).initialize()
+
+
+# ── Units that cannot be converted ───────────────────────────────────────────
+
+
+class UnitApp(OutageApp):
+    """The real callbacks with configurable units; updates and trainings are only counted."""
+
+    def _check_units(self):
+        return EnergyForecast._check_units(self)
+
+    def __init__(self, folder, mqtt=True, **unit_of):
+        super().__init__(folder, mqtt=mqtt)
+        self.unit_of = {"grid": "kWh", "solar": "kWh", "washer": "kWh", "tank": "°C", **unit_of}
+        self._energy_sensor, self._energy_unit = "sensor.grid", None
+        self._solar_sensor, self._sub_energy_sensors = "sensor.solar", ["sensor.washer"]
+        self._grid_export_sensor = self._battery_charge_sensor = self._battery_discharge_sensor = None
+        self._ev_charging_sensor = self._outdoor_sensor = None
+        self._dhw_buffer_sensor, self._physics_config, self._room_thermostats = "sensor.tank", {}, []
+        self._missing_packages, self._unsupported_units = [], {}
+        self._lock = threading.Lock()
+        self._retrain_timer = self._retrain_problem = self._rolled_back_at = self._retrain_failed_since = None
+        self._retrain_problem_sent, self._retrain_success_seen = [], True
+        self.updates = self.trainings = 0
+        self.status = None
+
+    def get_state(self, entity, attribute=None):
+        return self.unit_of[entity.removeprefix("sensor.")]
+
+    def _publish_setup_status(self):
+        self.status = self._setup_status()
+
+    def _update_sensors(self, **kwargs):
+        self.updates += 1
+        self._forecast_published()
+
+    def _retrain(self):
+        self.trainings += 1
+        return RetrainResult.OK, ""
+
+    def _report_model_health(self):
+        pass
+
+    _report_damaged_files = _report_model_health
+
+
+@pytest.mark.parametrize("mqtt", [True, False])
+@pytest.mark.parametrize("meter", ["grid", "solar"])
+def test_solar_in_kw_stops_training(tmp_path, mqtt, meter):
+    app = UnitApp(tmp_path, mqtt)
+    app._update_cb()
+    assert (app.updates, app._forecast_available, app.status) == (1, True, None)  # ok: already sent at the start
+
+    app.unit_of[meter] = "kW"
+    app._update_cb()
+    app._retrain_cb({})
+    assert (app.updates, app.trainings, app._forecast_available) == (1, 0, False)
+    assert app.status == ("unsupported_unit", {f"sensor.{meter}": "kW"})
+    assert (
+        app._retrain_problem[0] is RetrainResult.UNSUPPORTED_UNIT and f"sensor.{meter} (kW)" in app._retrain_problem[1]
+    )
+
+
+@pytest.mark.parametrize("entity, unit", [("washer", "kW"), ("tank", "%")])
+def test_appliance_in_kw_is_left_out(tmp_path, entity, unit):
+    app = UnitApp(tmp_path, **{entity: unit})
+    app._update_cb()
+    app._retrain_cb({})
+    assert (app.updates, app.trainings, app._forecast_available) == (2, 1, True)
+    assert app.status == ("unsupported_unit", {f"sensor.{entity}": unit})
+
+
+def test_failed_look_at_a_unit_stops_nothing(tmp_path):
+    app = UnitApp(tmp_path)
+
+    def get_state(*args, **kwargs):
+        raise RuntimeError("not connected")
+
+    app.get_state = get_state
+    app._update_cb()
+    assert (app.updates, app.status) == (1, None)
+
+
+def test_status_recovers(tmp_path):
+    app = UnitApp(tmp_path, solar="kW")
+    app._update_cb()
+    app.unit_of["solar"] = "Wh"
+    app._update_cb()
+    assert (app.updates, app._forecast_available, app.status) == (1, True, ("ok", {}))
+
+
+def test_units_are_checked_without_a_model(tmp_path):
+    app = UnitApp(tmp_path, solar="kW")
+    app._ml_model.model = None
+    app._update_cb()
+    assert app.status[0] == "unsupported_unit"
+
+
+def test_setting_makes_the_main_meter_usable(tmp_path):
+    app = UnitApp(tmp_path, grid="kW")
+    app._energy_unit = "kWh"
+    app._update_cb()
+    assert (app.updates, app.status) == (1, None)
+
+
+def test_missing_packages_have_priority(tmp_path):
+    app = UnitApp(tmp_path, solar="kW")
+    app._missing_packages = ["holidays"]
+    app._update_cb()
+    assert app.status == ("missing_packages", {"sensor.solar": "kW"})
+
+
+@pytest.mark.parametrize("mqtt", [True, False])
+def test_status_lists_the_units(tmp_path, mqtt):
+    app = UnitApp(tmp_path, mqtt)
+    app._unsupported_units = {"sensor.solar": "kW"}
+    sent = {}
+    app._mqtt_set_sensor_raw = lambda uid, state: sent.update(state=state)
+    app._mqtt_publish_sensor_attributes = lambda uid, attributes: sent.update(attributes)
+    app.set_state = lambda entity, state, attributes, replace: sent.update(attributes, state=state)
+    EnergyForecast._publish_setup_status(app)
+    assert (sent["state"], sent["missing_packages"]) == ("unsupported_unit", [])
+    assert sent["unsupported_units"] == {"sensor.solar": "kW"}
+
+
+def test_corrections_do_not_hide_an_unsupported_unit(tmp_path):
+    def fetch(*args, **kwargs):
+        raise UnsupportedUnit("'kW'")
+
+    with pytest.raises(UnsupportedUnit):
+        _fetch_correction_dfs(None, "sensor.solar", None, None, None, tmp_path, "Europe/Zurich", fetch)
+
+
+def test_update_does_not_go_on_without_the_main_meter(tmp_path, monkeypatch):
+    """The last safety net: a reading in kW, although the entity still showed kWh when it was checked."""
+    helper = _Setup()
+    stub = helper._setup(tmp_path, monkeypatch, helper._good_frame())
+
+    def fetch(*args, **kwargs):
+        raise UnsupportedUnit("'kW'")
+
+    monkeypatch.setattr(ha_data, "fetch_recent_energy", fetch)
+    with pytest.raises(UnsupportedUnit):
+        EnergyForecast._update_sensors(stub)

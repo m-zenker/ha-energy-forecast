@@ -69,6 +69,9 @@ class App:
     def cancel_timer(self, handle):
         self.timers.pop(handle, None)
 
+    def _check_units(self):
+        return True
+
     def last(self, topic):
         return [m["payload"] for m in self.sent if m["topic"] == topic][-1:]
 
