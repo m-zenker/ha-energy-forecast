@@ -118,6 +118,42 @@ FORECAST_ENTITIES = (
     *(f"energy_forecast_scenario_{key}" for key in ("today", "tomorrow", "delta_today")),
     *(f"energy_forecast_scenario_today_{slot}" for slot in BLOCK_SLOTS),
 )
+
+
+def _entity_ids() -> dict[str, str]:
+    """Entity id that a new entity gets with MQTT, by unique id. ha-energy-manager reads these ids."""
+    names = ["setup_status", "next_1h", "next_3h", "today", "tomorrow", "ev_today", "ev_yesterday", "model_mae"]
+    names += [f"{name}_{w}" for name in ("mae", "relative_mae", "block_mae", "daily_bias") for w in ("7d", "30d")]
+    names += ["scenario_today", "scenario_tomorrow", "scenario_delta_today"]
+    names += [f"scenario_today_{slot}" for slot in BLOCK_SLOTS]
+    suffixes = {name: name for name in names}
+    for key in ("next_3h", "today", "tomorrow"):
+        suffixes |= {f"{key}_low": f"{key}_low_10th_pct", f"{key}_high": f"{key}_high_90th_pct"}
+    for day in ("today", "tomorrow"):
+        for slot in BLOCK_SLOTS:
+            start, end = slot.split("_")
+            clock = f"{day}_{start}_00_{end}_00"
+            suffixes |= {f"{day}_{slot}": clock, f"{day}_{slot}_10th_pct": f"{clock}_p10"}
+            suffixes[f"{day}_{slot}_90th_pct"] = f"{clock}_p90"
+    ids = {f"energy_forecast_{n}": f"sensor.ha_energy_forecast_energy_forecast_{s}" for n, s in suffixes.items()}
+    for name in ("hourly", "thermal_pressure_net"):
+        ids[f"energy_forecast_{name}"] = f"sensor.ha_energy_forecast_{name}"
+    ids["energy_forecast_unusual_consumption"] = "binary_sensor.ha_energy_forecast_unusual_consumption"
+    return ids
+
+
+ENTITY_IDS = _entity_ids()
+
+
+def _default_id(unique_id: str) -> dict[str, str]:
+    """Discovery keys for the entity id of a new entity; one that is registered keeps its own.
+
+    Home Assistant reads default_entity_id from 2025.10 on, and only that from 2026.4 on; older versions object_id.
+    """
+    entity_id = ENTITY_IDS.get(unique_id)
+    return {} if entity_id is None else {"default_entity_id": entity_id, "object_id": entity_id.split(".")[1]}
+
+
 _FORECAST_MAX_AGE_S = FORECAST_MAX_AGE_H * 3600
 # For a killed AppDaemon. A little later than the timer of the app, which acts first while it runs.
 _FORECAST_EXPIRE_AFTER_S = _FORECAST_MAX_AGE_S + 300
@@ -283,13 +319,14 @@ def _shap_label(feat: str) -> str:
 
 
 def _build_shap_narrative(shap_features: dict[str, float]) -> str:
-    """Build a human-readable narrative from top SHAP features (#53)."""
+    """Build a human-readable narrative from the shares of the top features (#53)."""
     if not shap_features:
         return ""
     parts = []
     for feat, val in shap_features.items():
         label = _shap_label(feat)
-        parts.append(f"{label} ({val:+.2f} kWh)")
+        percent = max(1, round(100 * val)) if val >= 0.005 else "<1"
+        parts.append(f"{label} ({percent} %)")
     return "Mainly driven by: " + "; ".join(parts) + "."
 
 
@@ -1232,6 +1269,7 @@ class EnergyForecast(hass.Hass):
         payload: dict = {
             "name": friendly_name,
             "unique_id": unique_id,
+            **_default_id(unique_id),
             "state_topic": f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state",
             "availability_topic": f"{self._mqtt_discovery_prefix}/energy_forecast/availability",
             "unit_of_measurement": unit,
@@ -1272,6 +1310,7 @@ class EnergyForecast(hass.Hass):
         payload: dict = {
             "name": friendly_name,
             "unique_id": unique_id,
+            **_default_id(unique_id),
             "state_topic": f"{self._mqtt_discovery_prefix}/energy_forecast/binary_sensor/{unique_id}/state",
             "availability_topic": f"{self._mqtt_discovery_prefix}/energy_forecast/availability",
             "payload_on": "ON",
@@ -1422,8 +1461,7 @@ class EnergyForecast(hass.Hass):
                 "measurement",
                 json_attributes_topic=attrs_topic,
             )
-        # Hourly forecast: timestamp state, records in attributes. Name must stay "Hourly" so HA derives
-        # sensor.ha_energy_forecast_hourly, which ha-energy-manager reads via its block_pct_prefix.
+        # Hourly forecast: timestamp state, records in attributes.
         self._mqtt_publish_discovery(
             "energy_forecast_hourly",
             "Hourly",
@@ -1446,15 +1484,15 @@ class EnergyForecast(hass.Hass):
                     None,
                     "measurement",
                 )
-        # EV actuals — accumulate actual detected kWh through the day, reset at midnight
-        for day in ("today", "yesterday"):
+        # EV actuals — today's sum starts again at midnight; yesterday's is not a counter, so it has no state class
+        for day, state_class in (("today", "total_increasing"), ("yesterday", None)):
             self._mqtt_publish_discovery(
                 f"energy_forecast_ev_{day}",
                 f"EV Charging Detected {day.title()}",
                 "kWh",
                 "mdi:car-electric",
                 "energy",
-                "total",
+                state_class,
             )
         # Model MAE
         self._mqtt_publish_discovery(

@@ -4,10 +4,10 @@ content: |
 
   {%- set shap = state_attr('sensor.ha_energy_forecast_energy_forecast_today', 'shap_top_features') %}
   {%- if shap %}
-  | Feature | Contribution |
-  |---------|-------------|
+  | Feature | Share |
+  |---------|-------|
   {%- for feat, val in shap.items() %}
-  | `{{ feat }}` | {{ val | round(4) }} |
+  | `{{ feat }}` | {{ (val * 100) | round(1) }} % |
   {%- endfor %}
   {%- else %}
   *Not available — model warming up or shap_top_n = 0*

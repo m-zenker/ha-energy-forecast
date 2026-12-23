@@ -566,14 +566,23 @@ The `program_sensor` sub-key enables per-program appliance signatures (requires 
 
 After install you will see sensors in **Developer Tools → States** under the `sensor.energy_forecast_*` prefix. With [MQTT Discovery](#mqtt-discovery-optional) enabled they appear as a single **HA Energy Forecast** device in the entity registry.
 
+A value that is not known is shown as `unknown`, never as 0. An hour without a value is left out of the hourly forecast.
+
 All sensors have `unit_of_measurement: kWh` and carry `attribution`, `model_engine`, and `last_trained` attributes.
 
 > **Note — MQTT Discovery entity IDs:** When `mqtt_discovery: true` is set, Home Assistant
-> creates entities under the device "HA Energy Forecast". Entity IDs take the form
-> `sensor.ha_energy_forecast_<unique_id>` (e.g. `sensor.ha_energy_forecast_energy_forecast_today`).
-> Block forecast sensors use `HH_MM_HH_MM` format for time slots (e.g. `sensor.ha_energy_forecast_energy_forecast_today_06_00_09_00` for 06:00–09:00).
-> The `sensor.energy_forecast_*` IDs in the table below reflect the `set_state()` path; update
-> any automations accordingly when switching modes.
+> creates entities under the device "HA Energy Forecast". The tables below show the ids without MQTT
+> Discovery. With it, new entities get these ids; entities that already exist keep theirs:
+>
+> | Without MQTT Discovery | With MQTT Discovery |
+> |---|---|
+> | `sensor.energy_forecast_<name>` | `sensor.ha_energy_forecast_energy_forecast_<name>`, e.g. `sensor.ha_energy_forecast_energy_forecast_today` |
+> | `…_today_low`, `…_today_high` (also `next_3h`, `tomorrow`) | `…_today_low_10th_pct`, `…_today_high_90th_pct` |
+> | `…_today_06_09` (block) | `…_today_06_00_09_00` |
+> | `…_today_06_09_10th_pct`, `…_90th_pct` | `…_today_06_00_09_00_p10`, `…_p90` |
+> | `sensor.energy_forecast_hourly` | `sensor.ha_energy_forecast_hourly` |
+> | `sensor.energy_forecast_thermal_pressure_net` | `sensor.ha_energy_forecast_thermal_pressure_net` |
+> | `binary_sensor.energy_forecast_unusual_consumption` | `binary_sensor.ha_energy_forecast_unusual_consumption` |
 
 ### Forecast totals
 
@@ -581,7 +590,7 @@ All sensors have `unit_of_measurement: kWh` and carry `attribution`, `model_engi
 |-----------|-------------|
 | `sensor.energy_forecast_next_1h` | Predicted consumption for the next hour |
 | `sensor.energy_forecast_next_3h` | Predicted consumption for the next 3 hours |
-| `sensor.energy_forecast_today` | Total for today (midnight to midnight): actuals for elapsed hours + forecast for remaining hours. Attributes: `shap_top_features` (top driving features), `shap_narrative` (human-readable explanation, e.g. "Mainly driven by: current outdoor temperature; yesterday's same-hour consumption"; per-appliance sub-sensor features read like "last week's dishwasher consumption"). `shap_top_features` keeps the raw column names. |
+| `sensor.energy_forecast_today` | Total for today (midnight to midnight): actuals for elapsed hours + forecast for remaining hours. Attributes: `shap_top_features` (top driving features with their share of all influences, from 0 to 1), `shap_narrative` (human-readable explanation, e.g. "Mainly driven by: current outdoor temperature (34 %); yesterday's same-hour consumption (12 %)"; per-appliance sub-sensor features read like "last week's dishwasher consumption"). `shap_top_features` keeps the raw column names. |
 | `sensor.energy_forecast_tomorrow` | Predicted total for tomorrow |
 | `sensor.energy_forecast_hourly` | Hourly forecast for the next 48 hours (MQTT mode: `sensor.ha_energy_forecast_hourly`). State: the time the forecast was made. Attribute `forecast`: one record per hour. See [Hourly forecast](#hourly-forecast). |
 
@@ -650,7 +659,7 @@ Slots: `00_03`, `03_06`, `06_09`, `09_12`, `12_15`, `15_18`, `18_21`, `21_24` (8
 
 | Entity ID | Description |
 |-----------|-------------|
-| `sensor.energy_forecast_ev_today` | EV kWh detected in grid import today |
+| `sensor.energy_forecast_ev_today` | EV kWh detected in grid import today; `unknown` if consumption could not be read |
 | `sensor.energy_forecast_ev_yesterday` | EV kWh detected in grid import yesterday |
 
 These sensors carry `ev_threshold_kwh` and `ev_charger_kw` as attributes.
@@ -660,13 +669,13 @@ These sensors carry `ev_threshold_kwh` and `ev_charger_kw` as attributes.
 | Entity ID | Description |
 |-----------|-------------|
 | `sensor.energy_forecast_model_mae` | Model mean absolute error (kWh). Attributes include `cv_mae`, `model_engine`, `last_trained` |
-| `sensor.energy_forecast_mae_7d` | Rolling mean absolute error over the last 7 days. Attribute `n_pairs` shows how many prediction–actual pairs were used. State is `"0.0"` until enough history accumulates. With `baseline_mode`, actuals exclude the energy of the `baseline_mode` sub-meters (the same definition the model trains on). |
+| `sensor.energy_forecast_mae_7d` | Rolling mean absolute error over the last 7 days. Attribute `n_pairs` shows how many prediction–actual pairs were used. `unknown` until enough history accumulates. With `baseline_mode`, actuals exclude the energy of the `baseline_mode` sub-meters (the same definition the model trains on). |
 | `sensor.energy_forecast_mae_30d` | Rolling MAE over the last 30 days (`n_pairs` attribute). Reaches full depth after ~30 days. Same actuals definition as `mae_7d`. |
 | `sensor.energy_forecast_setup_status` | Setup health check. State is `ok` when all packages loaded correctly, `missing_packages` when one or more pip packages failed to import, or `unsupported_unit` when a sensor has a unit that cannot be converted (see [Units](#units)). The `missing_packages` attribute lists the affected package names — use it to diagnose install issues directly from **Developer Tools → States** without reading AppDaemon logs. |
 | `sensor.energy_forecast_relative_mae_7d` | Rolling relative MAE over the last 7 days (%). Normalized accuracy independent of consumption scale. Same actuals definition as `mae_7d`. |
 | `sensor.energy_forecast_relative_mae_30d` | Rolling relative MAE over the last 30 days (%). Same actuals definition as `mae_7d`. |
 | `sensor.energy_forecast_block_mae_7d` / `_30d` | Mean absolute error of the 3 h block totals (kWh per block; clock-aligned blocks, counted only when all 3 hours have actuals). With the daily bias below, this is the primary accuracy number; hourly MAE is secondary because it rewards under-forecasting. Attributes: `n_blocks`, `naive_block_mae` and `skill_vs_naive_pct` (against the naive same-hour mean of the 2–8 days before; above 0 means the forecast beats it), `hourly_mae`, `hourly_naive_mae`, `hourly_skill_vs_naive_pct`, `block_hours`. `hourly_mae` covers all scored hours while `hourly_naive_mae` covers only hours that have a naive value, so `1 − hourly_mae / hourly_naive_mae` need not equal `hourly_skill_vs_naive_pct`. In the 30-day window the naive baseline is thin for the first days, because actuals are kept for 30 days. `unavailable` until enough history accumulates. |
-| `sensor.energy_forecast_daily_bias_7d` / `_30d` | Mean daily bias, forecast minus actual (kWh/day; negative means under-forecast), over days with at least 22 hours of actuals. Attributes: `bias_pct` (% of actual consumption on those days), `daily_abs_error`, `n_days`. `unavailable` when no day qualifies. |
+| `sensor.energy_forecast_daily_bias_7d` / `_30d` | Mean daily bias, forecast minus actual (kWh/day; negative means under-forecast), over days with at least 22 hours of actuals. Attributes: `bias_pct` (% of actual consumption on those days), `daily_abs_error`, `n_days`. `unknown` when no day qualifies. |
 | `sensor.energy_forecast_thermal_pressure_net` | How far the rooms are below their target temperature right now, averaged by floor area, minus the gain from the sun (°C). It uses the thermostat states in Home Assistant; a room without a temperature or target is left out. Without any usable room it is `unknown` (`unavailable` without MQTT), and without `climate_entities` it is 0. Attributes: `gross` (without the sun), `solar_known` (`false`: no radiation data for this hour, so the sun is not subtracted), `rooms_used`, `rooms_total`, `tau_hours` (building thermal time constant in hours; `null` when uncalibrated). `ha-energy-manager` uses it only in its older on/off heating logic; there, an unknown value counts as 0. |
 
 ### Anomaly detection

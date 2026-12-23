@@ -1577,11 +1577,12 @@ class EnergyForecastModel:
 
         Uses LightGBM's native TreeSHAP (``pred_contrib=True``) when the engine
         is LightGBM; falls back to global ``feature_importances_`` for GBR.
-        Values are mean absolute SHAP contributions over today's hours (or all
-        48 hours if today's slice is empty).  When ``_log_transform=True`` the
-        contributions are in log-space — still valid for ranking.
+        Values are shares from 0 to 1: the mean absolute contribution over today's
+        hours (or all 48 hours if today's slice is empty), divided by the sum over
+        all features. They are not kWh, because the model may work in log-space.
 
-        Returns an empty dict when the model is not trained or ``n <= 0``.
+        Returns an empty dict when the model is not trained, ``n <= 0``, or no
+        feature contributes anything.
         """
         import numpy as np
         import pandas as pd
@@ -1622,13 +1623,16 @@ class EnergyForecastModel:
             _LOGGER.debug("shap_summary: GBR engine uses global feature_importances_ (not per-prediction SHAP)")
             mean_abs = self.model.feature_importances_.astype(float)
 
+        total = float(mean_abs.sum())
+        if not total > 0:
+            return {}
         # Pair with feature names and return top-N descending
         pairs = sorted(
             zip(self.feature_cols, mean_abs.tolist()),
             key=lambda x: x[1],
             reverse=True,
         )
-        return {name: round(float(val), 6) for name, val in pairs[:n]}
+        return {name: round(float(val) / total, 4) for name, val in pairs[:n]}
 
     def hours_since_trained(self) -> float:
         if self.last_trained == datetime.min:

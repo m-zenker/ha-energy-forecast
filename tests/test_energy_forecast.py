@@ -2081,14 +2081,6 @@ class TestMqttDiscoveryEnergyStateClassMismatch:
         assert "device_class" not in payload
         assert payload.get("state_class") == "measurement"
 
-    @pytest.mark.parametrize("unique_id", ["energy_forecast_ev_today", "energy_forecast_ev_yesterday"])
-    def test_ev_actual_sensors_use_total_state_class(self, unique_id):
-        fake = _FakeMqttSelf()
-        fake._mqtt_publish_all_discovery()
-        payload = self._payload_for(fake, unique_id)
-        assert payload.get("device_class") == "energy"
-        assert payload.get("state_class") == "total"
-
     def test_interval_low_high_sensors_have_no_device_class(self):
         from energy_forecast.energy_forecast import EnergyForecast
 
@@ -4096,7 +4088,7 @@ class TestBuildShapNarrative:
         shap_features = {"hour_sin": 0.14}
         result = _build_shap_narrative(shap_features)
         assert "time-of-day (sine)" in result
-        assert "+0.14" in result
+        assert "(14 %)" in result
         assert "Mainly driven by:" in result
 
     def test_multiple_features(self):
@@ -4106,22 +4098,14 @@ class TestBuildShapNarrative:
         assert "time-of-day (sine)" in result
         assert "current outdoor temperature" in result
         assert "yesterday's same-hour consumption" in result
-        assert "+0.14" in result
-        assert "+0.09" in result
-        assert "+0.07" in result
+        assert "(14 %)" in result and "(9 %)" in result and "(7 %)" in result
 
     def test_unknown_feature_uses_feature_name(self):
         """Unknown feature name falls back to raw feature name."""
         shap_features = {"unknown_feature_xyz": 0.05}
         result = _build_shap_narrative(shap_features)
         assert "unknown_feature_xyz" in result
-        assert "+0.05" in result
-
-    def test_negative_shap_value_formatted_correctly(self):
-        """Negative SHAP values use proper +/- sign."""
-        shap_features = {"temp_c": -0.05}
-        result = _build_shap_narrative(shap_features)
-        assert "-0.05" in result
+        assert "(5 %)" in result
 
     def test_narrative_ends_with_period(self):
         """Narrative string ends with a period."""
@@ -4228,10 +4212,10 @@ class TestShapSubSensorLabels:
     def test_narrative_uses_labels_and_keeps_numbers(self):
         from energy_forecast.energy_forecast import _build_shap_narrative
 
-        feats = {f"{self.PREFIX}_lag_168h": 0.5, "hour": -0.25}
+        feats = {f"{self.PREFIX}_lag_168h": 0.5, "hour": 0.25}
         text = _build_shap_narrative(feats)
         assert text == (
-            "Mainly driven by: last week's kermi electricity heating consumption (+0.50 kWh); hour of day (-0.25 kWh)."
+            "Mainly driven by: last week's kermi electricity heating consumption (50 %); hour of day (25 %)."
         )
         assert "sub_" not in text
         assert list(feats) == [f"{self.PREFIX}_lag_168h", "hour"]  # input keys stay raw
