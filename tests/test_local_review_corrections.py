@@ -519,6 +519,8 @@ def test_retrain_keeps_heavy_household_hour(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(ha_data, "split_ev_charging", split)
     monkeypatch.setattr(ha_data, "fetch_energy_history", lambda *a, **k: energy.copy())
     monkeypatch.setattr(ha_data, "fetch_sub_sensor_history", lambda *a, **k: wallbox.copy())
+    recent = energy[["timestamp"]].assign(temp_c=5.0)
+    monkeypatch.setattr("energy_forecast.weather.fetch_open_meteo", lambda *a, **k: recent)
     stub = _with_real_wallbox_rule(_FakeRetrain(tmp_path / "energy_history.csv"))
     caplog.set_level("INFO")
     EnergyForecast._retrain(stub)

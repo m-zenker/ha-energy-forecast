@@ -369,7 +369,7 @@ def test_failing_service_call_does_not_stop_the_update(tmp_path):
     assert app._damage_sends_left == 2
 
 
-@pytest.mark.parametrize("callback", ["_update_cb", "_retrain_cb", "_rollback_model_cb"])
+@pytest.mark.parametrize("callback", ["_update_cb", "_try_retrain", "_rollback_model_cb"])
 @pytest.mark.parametrize("model", [None, object()])
 def test_every_callback_reports_damage(callback, model):
     app = MagicMock()

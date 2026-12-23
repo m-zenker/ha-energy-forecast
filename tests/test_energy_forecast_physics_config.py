@@ -373,6 +373,7 @@ class TestRetrainCallsPhysicsFetch:
             }
         )
         empty_df = pd.DataFrame(columns=["timestamp"])
+        from tests.test_energy_forecast import _full_weather
 
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history", lambda *a, **kw: energy_df)
         monkeypatch.setattr(
@@ -380,7 +381,7 @@ class TestRetrainCallsPhysicsFetch:
             "split_ev_charging",
             lambda df, *a, **kw: (df, pd.DataFrame(columns=["timestamp", "gross_kwh"])),
         )
-        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: empty_df)
+        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _full_weather())
         monkeypatch.setattr(weather_mod, "fetch_open_meteo", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_boolean_entity_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)

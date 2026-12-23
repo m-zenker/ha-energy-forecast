@@ -21,6 +21,7 @@ import pandas as pd
 import pytest
 from energy_forecast.energy_forecast import (
     EnergyForecast,
+    RetrainResult,
     _append_regime_log,
     _apply_target_correction,
     _blend_today_totals,
@@ -1003,7 +1004,7 @@ class TestRetrainCoversPreWallboxEvHistory:
 
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history", lambda *a, **kw: energy_df)
         monkeypatch.setattr(ha_data_mod, "fetch_sub_sensor_history", lambda *a, **kw: ev_kwh_df)
-        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _empty_weather())
+        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _full_weather())
         monkeypatch.setattr(weather_mod, "fetch_open_meteo", lambda *a, **kw: _empty_weather())
         monkeypatch.setattr(ha_data_mod, "fetch_boolean_entity_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
@@ -1112,7 +1113,28 @@ class TestRetrainSkipsPaddingForSensorDetectedEv:
 # ── Callback signature compatibility ─────────────────────────────────────────
 
 
-class _FakeSelf:
+class _RetrainParts:
+    """The real methods around _retrain(), for stand-ins that are not an EnergyForecast."""
+
+    _retrain_timer = _retrain_failed_since = _retrain_problem = None
+    _retrain_problem_sent: list = []
+    _retrain_success_seen = True  # no dismissal of an older notification
+    for _name in (
+        "_retrain_cb",
+        "_retry_retrain_cb",
+        "_try_retrain",
+        "_run_retrain",
+        "_schedule_retry",
+        "_report_retrain_problem",
+        "_end_retrain_problem",
+    ):
+        locals()[_name] = EnergyForecast.__dict__[_name]
+
+    def _update_forecast_state(self, **changes):
+        pass
+
+
+class _FakeSelf(_RetrainParts):
     """Minimal stand-in for EnergyForecast used in callback / aggregate tests.
 
     EnergyForecast inherits from MagicMock (via the hassapi stub) so
@@ -1128,7 +1150,7 @@ class _FakeSelf:
         self._ml_model.health_problems.return_value = []
         self._reported_health = None
         self._unconfirmed_health = None
-        self._forced_retrain_attempts = 0
+        self._retrain_problem_sent = []
         self.scheduled = []  # (callback, delay) of every run_in
         self._band_history = {}
         self._lock = MagicMock()
@@ -1154,9 +1176,6 @@ class _FakeSelf:
 
     def _report_model_health(self):
         EnergyForecast._report_model_health(self)
-
-    def _forced_startup_retrain(self, kwargs=None):
-        EnergyForecast._forced_startup_retrain(self, kwargs)
 
     def _last_trained_local(self):
         # Fix C's _seed_adaptive_cooldown/_maybe_startup_retrain call self._last_trained_local()
@@ -4314,7 +4333,7 @@ class TestAdaptiveRetrainLock:
         fake._lock.acquire()  # simulate _retrain_cb holding the lock
 
         retrain_calls = []
-        fake._retrain = lambda: retrain_calls.append(1)
+        fake._retrain = lambda: retrain_calls.append(1) or (RetrainResult.OK, "")
 
         with patch("energy_forecast.energy_forecast._compute_live_mae", return_value=(999.0, 100)):
             EnergyForecast._maybe_adaptive_retrain(fake, pd.DataFrame(columns=["timestamp", "gross_kwh"]))
@@ -4331,7 +4350,7 @@ class TestAdaptiveRetrainLock:
 
         fake = self._make_fake()
         retrain_calls = []
-        fake._retrain = lambda: retrain_calls.append(1)
+        fake._retrain = lambda: retrain_calls.append(1) or (RetrainResult.OK, "")
 
         with patch("energy_forecast.energy_forecast._compute_live_mae", return_value=(999.0, 100)):
             EnergyForecast._maybe_adaptive_retrain(fake, pd.DataFrame(columns=["timestamp", "gross_kwh"]))
@@ -4346,7 +4365,7 @@ class TestAdaptiveRetrainLock:
         from energy_forecast.energy_forecast import EnergyForecast
 
         fake = self._make_fake()
-        fake._retrain = lambda: None  # no-op retrain
+        fake._retrain = lambda: (RetrainResult.OK, "")  # no-op retrain
 
         with patch("energy_forecast.energy_forecast._compute_live_mae", return_value=(999.0, 100)):
             EnergyForecast._maybe_adaptive_retrain(fake, pd.DataFrame(columns=["timestamp", "gross_kwh"]))
@@ -4392,7 +4411,7 @@ class TestAdaptiveRetrainLock:
         EnergyForecast._seed_adaptive_cooldown(fake)
 
         retrain_calls = []
-        fake._retrain = lambda: retrain_calls.append(1)
+        fake._retrain = lambda: retrain_calls.append(1) or (RetrainResult.OK, "")
 
         with patch("energy_forecast.energy_forecast._compute_live_mae", return_value=(999.0, 100)):
             EnergyForecast._maybe_adaptive_retrain(fake, pd.DataFrame(columns=["timestamp", "gross_kwh"]))
@@ -4546,7 +4565,7 @@ class TestMaybeStartupRetrain:
         fake._ml_model.last_trained = datetime.now() - pd.Timedelta(hours=2)
         fake._ml_model.retrain_reasons.return_value = [f"{part}: TypeError: x"]
         retrain_calls = []
-        fake._retrain_cb = lambda *a, **kw: retrain_calls.append(1)
+        fake._retry_retrain_cb = lambda *a, **kw: retrain_calls.append(1)
 
         EnergyForecast._maybe_startup_retrain(fake)
 
@@ -4555,7 +4574,7 @@ class TestMaybeStartupRetrain:
 
 
 class TestModelHealthReport:
-    """One HA notification follows the model's health; a failed forced retrain is retried, bounded."""
+    """One HA notification follows the model's health; a failed retrain is tried again (test_retrain_outage.py)."""
 
     @staticmethod
     def _fake(problems=(), result={"success": True}):  # noqa: B006 (never mutated)
@@ -4633,7 +4652,8 @@ class TestModelHealthReport:
     @pytest.mark.parametrize("callback", ["_retrain_cb", "_rollback_model_cb"])
     def test_model_callbacks_report_after_releasing_the_lock(self, callback):
         fake = self._fake(["a"])
-        fake._retrain = MagicMock()
+        fake._retrain = MagicMock(return_value=(RetrainResult.OK, ""))
+        fake._update_sensors = MagicMock()
         fake._ml_model.rollback_model.return_value = False
         fake.call_service.side_effect = lambda *a, **k: fake._lock.release.assert_called_once() or {"success": True}
         getattr(EnergyForecast, callback)(fake)
@@ -4647,33 +4667,16 @@ class TestModelHealthReport:
         getattr(EnergyForecast, callback)(fake)
         fake.call_service.assert_not_called()
 
-    def test_failed_forced_retrain_is_retried_three_times(self, caplog):
+    def test_forced_retrain_that_does_not_help_is_not_repeated(self, caplog):
+        """The training was fine, so another one would change nothing; a failed one is tried again."""
         fake = self._fake(["a"])
-        fake._ml_model.last_trained = datetime.now()
         fake._ml_model.retrain_reasons.return_value = ["a"]
-        fake._retrain = MagicMock(side_effect=RuntimeError("HA not ready"))
-        fake._retrain_cb = lambda *a, **kw: EnergyForecast._retrain_cb(fake, *a, **kw)
+        fake._retrain = MagicMock(return_value=(RetrainResult.OK, ""))
+        fake._update_sensors = MagicMock()
         EnergyForecast._maybe_startup_retrain(fake)
-        for callback, _delay in fake.scheduled:  # grows while the callbacks run
-            callback({})
-        assert fake._retrain.call_count == 3
-        assert [delay for _cb, delay in fake.scheduled] == [3600, 3600]
-        assert fake._reported_health == ("a",)
-        assert any(r.levelname == "ERROR" and "after 3 attempts" in r.getMessage() for r in caplog.records)
-
-    def test_no_retry_after_a_successful_forced_retrain(self):
-        fake = self._fake()
-        fake._ml_model.retrain_reasons.side_effect = [["x"], ["x"], []]  # startup check, before, after
-        fake._retrain_cb = MagicMock()
-        EnergyForecast._maybe_startup_retrain(fake)
-        fake._retrain_cb.assert_called_once()
+        fake._retrain.assert_called_once()
         assert fake.scheduled == []
-
-    def test_scheduled_retry_stops_if_healed_meanwhile(self):
-        fake = self._fake()
-        fake._retrain_cb = MagicMock()
-        fake._forced_startup_retrain({})
-        fake._retrain_cb.assert_not_called()
+        assert any(r.levelname == "ERROR" and "did not help: a" in r.getMessage() for r in caplog.records)
 
 
 class TestUpdateCheckScheduling:
@@ -5039,7 +5042,7 @@ def test_publish_thermal_pressure_tau_none_not_coerced_to_zero():
 # ── #85 — 15m cache wiring ────────────────────────────────────────────────────
 
 
-class _FakeRetrain:
+class _FakeRetrain(_RetrainParts):
     """Minimal stub for EnergyForecast._retrain() tests."""
 
     def __init__(self, cache_path):
@@ -5087,6 +5090,7 @@ class _FakeRetrain:
         self._heating_temp_off_cfg = None
         self._heating_thresholds_path = Path(cache_path).parent / "heating_thresholds.json"
         self._capture_inputs = False
+        self._retrain_problem_sent = []
         self._retrain_running = False
 
     def log(self, msg, level="INFO"):
@@ -5112,6 +5116,14 @@ def _make_energy_df(n=100):
     return pd.DataFrame({"timestamp": ts, "gross_kwh": [1.0] * n})
 
 
+def _full_weather():
+    """Weather for the hours of _make_energy_df(): without it, _retrain() keeps the old model."""
+    n = 24 * 90
+    values = {"temp_c": 5.0, "precipitation_mm": 0.0, "sunshine_min": 0.0, "wind_kmh": 5.0}
+    values |= {"cloud_cover_pct": 50.0, "direct_radiation_wm2": 0.0, "humidity": 70.0}
+    return pd.DataFrame({"timestamp": pd.date_range("2024-01-01", periods=n, freq="1h"), **values})
+
+
 def _empty_weather():
     return pd.DataFrame(columns=["timestamp"])
 
@@ -5128,7 +5140,7 @@ class TestFifteenMinCache:
 
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history", lambda *a, **kw: energy_df)
         monkeypatch.setattr(ha_data_mod, "split_ev_charging", lambda df, *a, **kw: (df, empty_df))
-        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _empty_weather())
+        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _full_weather())
         monkeypatch.setattr(weather_mod, "fetch_open_meteo", lambda *a, **kw: _empty_weather())
         monkeypatch.setattr(ha_data_mod, "fetch_boolean_entity_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
@@ -5175,7 +5187,7 @@ class TestRetrainExcludedRanges:
 
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history", lambda *a, **kw: energy_df)
         monkeypatch.setattr(ha_data_mod, "split_ev_charging", lambda df, *a, **kw: (df, empty_df))
-        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _empty_weather())
+        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _full_weather())
         monkeypatch.setattr(weather_mod, "fetch_open_meteo", lambda *a, **kw: _empty_weather())
         monkeypatch.setattr(ha_data_mod, "fetch_boolean_entity_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
@@ -5265,9 +5277,8 @@ _EXCLUDED_RANGES_TEST_LOGGER = _logging_for_excluded_ranges_tests.getLogger("ene
 
 class TestRetrainWeatherFetchRetryExhaustion:
     """#97 — after fetch_historical_weather() exhausts its retries and re-raises,
-    _retrain()'s existing except (OSError, KeyError, ValueError) fallback must
-    still catch it and let the retrain proceed on median-imputed weather
-    features, exactly as it does today for any other archive-fetch failure.
+    _retrain() must still catch it, and must keep the current model: one trained
+    without weather would be worse (02.2).
     Spec §7 finding Test-3: this was previously asserted only as prose about
     requests.RequestException subclassing OSError, never actually tested."""
 
@@ -5288,7 +5299,7 @@ class TestRetrainWeatherFetchRetryExhaustion:
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history_15m", lambda *a, **kw: None)
 
-    def test_http_error_after_retry_exhaustion_falls_back_to_median_imputation(self, tmp_path, monkeypatch, caplog):
+    def test_http_error_after_retry_exhaustion_keeps_the_model(self, tmp_path, monkeypatch, caplog):
         import logging
 
         import requests
@@ -5300,14 +5311,13 @@ class TestRetrainWeatherFetchRetryExhaustion:
 
         stub = _FakeRetrain(tmp_path / "energy_history.csv")
         with caplog.at_level(logging.WARNING, logger="energy_forecast"):
-            EnergyForecast._retrain(stub)  # must not raise
+            result, _ = EnergyForecast._retrain(stub)  # must not raise
 
         assert any("historical weather fetch failed" in r.message.lower() for r in caplog.records)
-        stub._ml_model.train.assert_called_once()
+        assert result is RetrainResult.NO_WEATHER
+        stub._ml_model.train.assert_not_called()
 
-    def test_connection_error_after_retry_exhaustion_falls_back_to_median_imputation(
-        self, tmp_path, monkeypatch, caplog
-    ):
+    def test_connection_error_after_retry_exhaustion_keeps_the_model(self, tmp_path, monkeypatch, caplog):
         """Same as above but for the other retried-then-exhausted exception type
         (ConnectionError/Timeout branch, not the HTTPError branch)."""
         import logging
@@ -5321,10 +5331,11 @@ class TestRetrainWeatherFetchRetryExhaustion:
 
         stub = _FakeRetrain(tmp_path / "energy_history.csv")
         with caplog.at_level(logging.WARNING, logger="energy_forecast"):
-            EnergyForecast._retrain(stub)  # must not raise
+            result, _ = EnergyForecast._retrain(stub)  # must not raise
 
         assert any("historical weather fetch failed" in r.message.lower() for r in caplog.records)
-        stub._ml_model.train.assert_called_once()
+        assert result is RetrainResult.NO_WEATHER
+        stub._ml_model.train.assert_not_called()
 
 
 class _FakeMLModelForUpdateSensors:

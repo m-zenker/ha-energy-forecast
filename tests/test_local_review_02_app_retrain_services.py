@@ -10,7 +10,7 @@ from energy_forecast import ha_data, weather
 from energy_forecast.energy_forecast import EnergyForecast
 from energy_forecast.physics import ThermalPhysicsModel
 
-from tests.test_energy_forecast import _empty_weather, _FakeRetrain, _make_energy_df
+from tests.test_energy_forecast import _empty_weather, _FakeRetrain, _full_weather, _make_energy_df
 from tests.test_physics import DEFAULT_CONFIG
 
 
@@ -38,7 +38,7 @@ def _run_retrain(tmp_path, monkeypatch, train):
     empty = pd.DataFrame()
     monkeypatch.setattr(ha_data, "fetch_energy_history", lambda *a, **k: _make_energy_df(100))
     monkeypatch.setattr(ha_data, "split_ev_charging", lambda df, *a, **k: (df, empty))
-    monkeypatch.setattr(weather, "fetch_historical_weather", lambda *a, **k: _empty_weather())
+    monkeypatch.setattr(weather, "fetch_historical_weather", lambda *a, **k: _full_weather())
     monkeypatch.setattr(weather, "fetch_open_meteo", lambda *a, **k: _empty_weather())
     monkeypatch.setattr(ha_data, "fetch_boolean_entity_history", lambda *a, **k: empty)
     monkeypatch.setattr(ha_data, "fetch_presence_history", lambda *a, **k: empty)

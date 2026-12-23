@@ -26,6 +26,7 @@ import math
 import re
 import threading
 from datetime import UTC, date, datetime, time, timedelta
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -80,8 +81,12 @@ _LOGGER = logging.getLogger("energy_forecast")
 RETRAIN_INTERVAL_S = 168 * 3600  # weekly
 STARTUP_RETRAIN_MIN_GAP_HOURS = 6  # skip the unconditional startup retrain if one already
 # happened this recently (e.g. a crash-loop restart)
-FORCED_RETRAIN_MAX_ATTEMPTS = 3  # per start, when a model part is missing or library versions changed;
-FORCED_RETRAIN_RETRY_S = 3600  # bounded, because every retrain also moves τ
+RETRAIN_RETRY_S = 6 * 3600  # after a failed retrain while the last model still serves
+RETRAIN_RETRY_NO_MODEL_S = 3600
+RETRAIN_BUSY_RETRY_S = 600  # another retrain or a rollback was running at the time of the retry
+RETRAIN_PROBLEM_AFTER_S = 24 * 3600  # with a model, HA is told only after this long without a success
+RETRAIN_PROBLEM_NOTIFICATION_ID = "hef_retrain_problem"
+MIN_WEATHER_SHARE = 0.9  # of the training hours that need a temperature; the archive was down otherwise
 MODEL_HEALTH_NOTIFICATION_ID = "hef_model_health"
 DAMAGED_FILES_NOTIFICATION_ID = "hef_damaged_files"
 MIN_HISTORY_HOURS = 48
@@ -449,8 +454,24 @@ def _room_area_m2(item: dict, default: float = 20.0) -> float:
     return default
 
 
+class RetrainResult(Enum):
+    """How a retrain ended; the text is shown in Home Assistant."""
+
+    OK = "done"
+    NO_WEATHER = "past weather data is missing"
+    NO_HISTORY = "there is not enough energy history yet"
+    FAILED = "the training failed"
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _saved_time(saved: dict, key: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(saved[key]).astimezone(UTC)
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _notification_outcome(result: Any) -> str:
@@ -725,6 +746,7 @@ class EnergyForecast(hass.Hass):
         self._forecast_available: bool | None = None  # what HA was last told
         self._forecast_timer: Any = None  # ends the forecast FORECAST_MAX_AGE_H after the last successful update
         self._last_publish: datetime | None = None
+        self._retrain_failed_since: datetime | None = None  # first failure since the last success
         # Before discovery and before the app goes online, so that no old forecast is shown in between.
         self._restore_forecast_state()
         if self._mqtt_discovery:
@@ -739,7 +761,10 @@ class EnergyForecast(hass.Hass):
         self._reported_health: tuple[str, ...] | None = None  # problems HA was last told about; None = never
         self._damaged_files: list[str] = []  # since the start of the app
         self._damage_sends_left: int = 0
-        self._forced_retrain_attempts = 0
+        self._retrain_timer: Any = None  # the next try after a failed retrain
+        self._retrain_problem: tuple[RetrainResult, str] | None = None
+        self._retrain_problem_sent: list[RetrainResult] = []  # HA was told; at most one update
+        self._retrain_success_seen = False  # since the start of the app
 
         if self._mqtt_discovery:
             self.listen_event(
@@ -1397,10 +1422,8 @@ class EnergyForecast(hass.Hass):
         except storage.StorageUnreadable as exc:
             _LOGGER.warning("Forecast state not loaded: %s", exc)
             saved = {}
-        try:
-            self._last_publish = datetime.fromisoformat(saved["last_publish"]).astimezone(UTC)
-        except (KeyError, TypeError, ValueError):
-            self._last_publish = None
+        self._last_publish = _saved_time(saved, "last_publish")
+        self._retrain_failed_since = _saved_time(saved, "retrain_failed_since")
         self._mqtt_intervals_discovered = saved.get("bands") is True
         if self._mqtt_discovery:
             self._mqtt_clear_retained_forecasts()
@@ -1431,7 +1454,7 @@ class EnergyForecast(hass.Hass):
 
     def _start_forecast_timer(self, delay_s: float) -> None:
         if self._forecast_timer is not None:
-            self.cancel_timer(self._forecast_timer, silent=True)
+            self.cancel_timer(self._forecast_timer)
         self._forecast_timer = self.run_in(self._forecast_expired_cb, delay_s)
 
     def _forecast_expired_cb(self, kwargs: dict) -> None:
@@ -1466,21 +1489,106 @@ class EnergyForecast(hass.Hass):
     def _retrain_cb(self, event_name=None, data=None, kwargs=None) -> None:
         # Accepts both timer callbacks (single positional arg) and
         # listen_event callbacks (event_name, data, kwargs).
-        if not self._lock.acquire(blocking=False):
+        if not self._try_retrain():
             _LOGGER.debug("Retrain skipped — another operation is running.")
-            return
+
+    def _retry_retrain_cb(self, kwargs=None) -> None:
+        """Retrain now; if another operation is running, try again a little later."""
+        self._retrain_timer = None
+        if not self._try_retrain():
+            self._retrain_timer = self.run_in(self._retry_retrain_cb, RETRAIN_BUSY_RETRY_S)
+
+    def _try_retrain(self) -> bool:
+        """Retrain and refresh the forecast; False if another operation is running."""
+        if not self._lock.acquire(blocking=False):
+            return False
         try:
-            self._retrain()
-            if self._ml_model.model is not None:
+            if self._run_retrain():
                 self._update_sensors(after_retrain=True)
         except Exception as exc:  # noqa: BLE001
             import traceback
 
-            _LOGGER.error("Retraining failed: %s\n%s", exc, traceback.format_exc())
+            _LOGGER.error("Update after the retrain failed: %s\n%s", exc, traceback.format_exc())
         finally:
             self._lock.release()
         self._report_model_health()
         self._report_damaged_files()
+        return True
+
+    def _run_retrain(self) -> bool:
+        """Retrain while the caller holds the lock, and plan another try if it failed. Returns the success."""
+        if self._retrain_timer is not None:
+            self.cancel_timer(self._retrain_timer)
+            self._retrain_timer = None
+        try:
+            result, detail = self._retrain()
+        except Exception as exc:  # noqa: BLE001
+            import traceback
+
+            _LOGGER.error("Retraining failed: %s\n%s", weather.describe_error(exc), traceback.format_exc())
+            result, detail = RetrainResult.FAILED, weather.describe_error(exc)
+        if result is RetrainResult.OK:
+            self._end_retrain_problem()
+        else:
+            self._schedule_retry(result, detail)
+        return result is RetrainResult.OK
+
+    def _schedule_retry(self, result: RetrainResult, detail: str = "") -> None:
+        """After a failed retrain: try again later, and tell HA if that matters by now."""
+        no_model = self._ml_model.model is None
+        delay = RETRAIN_RETRY_NO_MODEL_S if no_model else RETRAIN_RETRY_S
+        self._retrain_timer = self.run_in(self._retry_retrain_cb, delay)
+        reason = f"{result.value}: {detail}" if detail else result.value
+        _LOGGER.warning("No new model, %s. Trying again in %d h.", reason, delay // 3600)
+        if self._retrain_problem is None or self._retrain_problem[0] is not result:
+            self._retrain_problem = (result, reason)
+        now = _utc_now()
+        if self._retrain_failed_since is None:
+            self._retrain_failed_since = now
+            self._update_forecast_state(retrain_failed_since=now.isoformat())
+        if no_model or (now - self._retrain_failed_since).total_seconds() >= RETRAIN_PROBLEM_AFTER_S:
+            self._report_retrain_problem(result, reason)
+
+    def _report_retrain_problem(self, result: RetrainResult, reason: str) -> None:
+        """Show one HA notification, and update it once if the reason changes. Never raises."""
+        try:
+            if result in self._retrain_problem_sent or len(self._retrain_problem_sent) >= 2:
+                return
+            if self._ml_model.model is None:
+                if self._ml_model.health_problems():
+                    return  # part of the notification of _report_model_health()
+                lead = "There is no forecast, because no model could be trained yet"
+            else:
+                lead = "The model could not be trained again for more than 24 hours. The last model is still used"
+            outcome = _notification_outcome(
+                self.call_service(
+                    "persistent_notification/create",
+                    title="HA Energy Forecast: no new model",
+                    message=f"{lead}. Reason: {reason}. The app keeps trying and removes this message afterwards.",
+                    notification_id=RETRAIN_PROBLEM_NOTIFICATION_ID,
+                )
+            )
+            if outcome != "failed":
+                self._retrain_problem_sent.append(result)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Retrain problem report failed: %s", exc)
+
+    def _end_retrain_problem(self) -> None:
+        """After a successful retrain; the first one after a start also ends a report from before it."""
+        self._retrain_problem = None
+        if self._retrain_failed_since is not None:
+            self._retrain_failed_since = None
+            self._update_forecast_state(retrain_failed_since=None)
+        if self._retrain_success_seen and not self._retrain_problem_sent:
+            return
+        try:
+            result = self.call_service(
+                "persistent_notification/dismiss", notification_id=RETRAIN_PROBLEM_NOTIFICATION_ID
+            )
+            self._retrain_success_seen = _notification_outcome(result) != "failed"
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Retrain problem report failed: %s", exc)
+        self._retrain_problem_sent = []
 
     def _rollback_model_cb(self, event_name=None, data=None, kwargs=None) -> None:
         """Restore the previous model snapshot and refresh sensors."""
@@ -1502,6 +1610,8 @@ class EnergyForecast(hass.Hass):
         """Keep one HA notification in step with what the forecast is missing. Never raises."""
         try:
             problems = tuple(self._ml_model.health_problems())
+            if problems and self._ml_model.model is None and self._retrain_problem is not None:
+                problems += (f"last training: {self._retrain_problem[1]}",)
             if problems == self._reported_health and self._unconfirmed_health is None:
                 return  # an unconfirmed send may have changed what HA shows, so the old state is sent again
             if problems:
@@ -1594,14 +1704,21 @@ class EnergyForecast(hass.Hass):
         scheduled/adaptive retrain — an acceptable trade-off given the model changes slowly
         week to week, and RELOAD_ENERGY_MODEL remains available for an explicit forced reload.
 
-        The gap does not apply when a model part could not be loaded or the library versions changed.
+        The gap does not apply when a model part could not be loaded, the library versions changed, or the
+        last retrain failed.
         """
         import pandas as pd
 
         reasons = self._ml_model.retrain_reasons()
         if reasons:
             _LOGGER.warning("Startup retrain forced: %s", "; ".join(reasons))
-            self._forced_startup_retrain()
+            self._retry_retrain_cb()
+            left = "; ".join(self._ml_model.retrain_reasons())
+            if left and self._retrain_problem is None:
+                _LOGGER.error("The retrain did not help: %s", left)
+            return
+        if self._retrain_failed_since is not None:
+            self._retry_retrain_cb()
             return
 
         last_local = self._last_trained_local()
@@ -1616,26 +1733,6 @@ class EnergyForecast(hass.Hass):
                 )
                 return
         self._retrain_cb(event_name, data, kwargs)
-
-    def _forced_startup_retrain(self, kwargs=None) -> None:
-        """Retrain until nothing calls for it any more, at most FORCED_RETRAIN_MAX_ATTEMPTS times per start.
-
-        An attempt can fail, be skipped for missing history (HA not ready after a host reboot) or find the lock busy.
-        """
-        if not self._ml_model.retrain_reasons():
-            return
-        self._forced_retrain_attempts += 1
-        self._retrain_cb()
-        left = "; ".join(self._ml_model.retrain_reasons())
-        if not left:
-            return
-        if self._forced_retrain_attempts < FORCED_RETRAIN_MAX_ATTEMPTS:
-            _LOGGER.warning(
-                "Forced retrain did not help yet (%s) — trying again in %d s.", left, FORCED_RETRAIN_RETRY_S
-            )
-            self.run_in(self._forced_startup_retrain, FORCED_RETRAIN_RETRY_S)
-        else:
-            _LOGGER.error("Forced retrain gave up after %d attempts: %s", self._forced_retrain_attempts, left)
 
     def _get_scenario_cb(self, namespace: str, domain: str, service: str, kwargs: dict) -> None:
         """AppDaemon service callback: energy_forecast/get_scenario.
@@ -2002,7 +2099,8 @@ class EnergyForecast(hass.Hass):
     # ── Core logic ────────────────────────────────────────────────────────────
 
     @_tracks_retrain
-    def _retrain(self) -> None:
+    def _retrain(self) -> tuple[RetrainResult, str]:
+        """Fetch the history, train a copy of the model, and switch to it. Returns the result and a detail."""
         import pandas as pd
 
         _LOGGER.info("Starting model retraining…")
@@ -2016,7 +2114,7 @@ class EnergyForecast(hass.Hass):
 
         if len(energy_df) < MIN_HISTORY_HOURS:
             _LOGGER.warning("Insufficient history (%d h). Skipping.", len(energy_df))
-            return
+            return RetrainResult.NO_HISTORY, f"{MIN_HISTORY_HOURS - len(energy_df)} more hours are needed"
 
         energy_df = _strip_tz(energy_df, self._timezone)
 
@@ -2041,7 +2139,8 @@ class EnergyForecast(hass.Hass):
                 len(energy_df),
                 MIN_HISTORY_HOURS,
             )
-            return
+            missing = MIN_HISTORY_HOURS - len(energy_df)
+            return RetrainResult.NO_HISTORY, f"{missing} more hours are needed outside excluded_ranges.csv"
 
         now_ts = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
         gap_hours = (now_ts - energy_df["timestamp"].max()).total_seconds() / 3600
@@ -2196,19 +2295,18 @@ class EnergyForecast(hass.Hass):
         start_date = baseline_df["timestamp"].min().date()
         end_date = min(baseline_df["timestamp"].max().date(), date.today() - timedelta(days=5))
 
-        try:
-            weather_df = weather.fetch_historical_weather(
-                self._lat, self._lon, start_date, end_date, timezone=self._timezone
-            )
-            weather_df = _strip_tz(weather_df, self._timezone)
-        except (OSError, KeyError, ValueError) as exc:
-            _LOGGER.warning(
-                "Historical weather fetch failed: %s — "
-                "temp_c, heating_degree, cooling_degree and temp_rolling_3d will be "
-                "imputed from training-set medians; forecast quality will be reduced.",
-                weather.describe_error(exc),
-            )
-            weather_df = _empty_weather_df()
+        weather_df = _empty_weather_df()
+        archive_error = ""
+        if start_date <= end_date:  # not with a few days of history: the archive lags behind
+            try:
+                weather_df = weather.fetch_historical_weather(
+                    self._lat, self._lon, start_date, end_date, timezone=self._timezone
+                )
+                weather_df = _strip_tz(weather_df, self._timezone)
+            except (OSError, KeyError, ValueError) as exc:
+                archive_error = f", {weather.describe_error(exc)}"
+                _LOGGER.warning("Historical weather fetch failed: %s", weather.describe_error(exc))
+                weather_df = _empty_weather_df()
 
         # Cover the 5-day archive lag: Open-Meteo forecast API with past_days=7
         # includes measured (not forecast) data for recent hours.
@@ -2216,6 +2314,12 @@ class EnergyForecast(hass.Hass):
         recent_weather = _strip_tz(recent_weather, self._timezone)
         now_local = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
         weather_df = _stitch_recent_weather(weather_df, recent_weather, now_local)
+
+        # Checked before anything of the app changes. A model trained without weather would replace a good one.
+        hours = pd.to_datetime(baseline_df["timestamp"]).dt.floor("1h")
+        with_temp = int(hours.isin(weather_df.loc[weather_df["temp_c"].notna(), "timestamp"]).sum())
+        if with_temp < MIN_WEATHER_SHARE * len(hours):
+            return RetrainResult.NO_WEATHER, f"{with_temp} of {len(hours)} hours have a temperature{archive_error}"
 
         away_df = ha_data.fetch_boolean_entity_history(self, self._away_mode_entity, days=30, timezone=self._timezone)
         if not away_df.empty:
@@ -2384,12 +2488,13 @@ class EnergyForecast(hass.Hass):
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("15m cache update failed (non-fatal): %s", exc)
+        if not trained:
+            return RetrainResult.FAILED, "too few complete hours"
+        return RetrainResult.OK, ""
 
     def _update_sensors(self, *, after_retrain: bool = False) -> None:
         import numpy as np
         import pandas as pd
-
-        model = self._ml_model  # one model for the whole update; a retrain may replace it meanwhile
 
         # ── Fetch weather forecast ────────────────────────────────────────────
         forecast_df = weather.fetch_forecast(
@@ -2625,6 +2730,16 @@ class EnergyForecast(hass.Hass):
                 recent_actuals, excluded_ranges, _LOGGER, warned=self._excluded_range_warned
             )
 
+        # An early retrain comes before the prediction, so that the update uses one model.
+        if _weather_mode == "fresh":  # with a weather outage the retrain would fail as well
+            _actuals_for_retrain = (
+                recent_actuals[~pd.to_datetime(recent_actuals["timestamp"]).dt.floor("1h").isin(ev_mae_excluded)]
+                if (recent_actuals is not None and not recent_actuals.empty and ev_mae_excluded)
+                else recent_actuals
+            )
+            self._maybe_adaptive_retrain(_actuals_for_retrain)
+        model = self._ml_model  # one model for the whole update; a retrain may replace it meanwhile
+
         # Cache inputs for scenario/what-if API (Stage 4)
         self._cached_forecast_df = forecast_df
         self._cached_live_temp = live_temp
@@ -2810,13 +2925,6 @@ class EnergyForecast(hass.Hass):
         }
 
         self._save_pred_history()
-
-        _actuals_for_retrain = (
-            recent_actuals[~pd.to_datetime(recent_actuals["timestamp"]).dt.floor("1h").isin(ev_mae_excluded)]
-            if (recent_actuals is not None and not recent_actuals.empty and ev_mae_excluded)
-            else recent_actuals
-        )
-        self._maybe_adaptive_retrain(_actuals_for_retrain)
 
         # ── Compute rolling MAE sensors (#41) ────────────────────────────────
         actuals_hist_df = None
@@ -3179,11 +3287,7 @@ class EnergyForecast(hass.Hass):
                     n_pairs,
                 )
                 self._last_adaptive_retrain = pd.Timestamp.now(self._timezone).tz_localize(None)
-                self._retrain()
-            except Exception as exc:  # noqa: BLE001
-                import traceback
-
-                _LOGGER.error("Adaptive retraining failed: %s\n%s", exc, traceback.format_exc())
+                self._run_retrain()
             finally:
                 self._lock.release()
 

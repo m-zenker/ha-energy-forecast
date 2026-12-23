@@ -64,7 +64,7 @@ class App:
         self.timers[len(self.timers) + 1] = (callback, delay)
         return len(self.timers)
 
-    def cancel_timer(self, handle, silent=False):
+    def cancel_timer(self, handle):
         self.timers.pop(handle, None)
 
     def last(self, topic):
