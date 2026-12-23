@@ -1593,6 +1593,7 @@ class _FakeMqttSelf:
         self._mqtt_discovery = mqtt_discovery
         self._mqtt_namespace = mqtt_namespace
         self._mqtt_discovery_prefix = mqtt_discovery_prefix
+        self._mqtt_last: dict = {}
         self._mqtt_intervals_discovered = False
         self._physics_model = None
         self._heating_active_entity = None
@@ -1630,6 +1631,11 @@ class _FakeMqttSelf:
 
     def remove_entity(self, entity_id: str) -> None:
         self._removed_entities.append(entity_id)
+
+    def _mqtt_send(self, *args, **kwargs) -> None:
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        EnergyForecast._mqtt_send(self, *args, **kwargs)
 
     def _mqtt_publish_band_discovery(self) -> None:
         from energy_forecast.energy_forecast import EnergyForecast

@@ -252,6 +252,7 @@ def test_retired_physics_sensors_cleared_at_startup():
 
     app = TestPhysicsMqttDiscoveryRegistration()._make_mqtt_app({})
     app._retire_physics_sensors = EnergyForecast._retire_physics_sensors.__get__(app, type(app))
+    app._mqtt_send = EnergyForecast._mqtt_send.__get__(app, type(app))
     app.call_service = MagicMock()
     app.initialize()
     pubs = [c.kwargs for c in app.call_service.call_args_list if c.args and c.args[0] == "mqtt/publish"]
@@ -273,9 +274,9 @@ def test_retire_physics_sensors_failure_only_warns():
     app = MagicMock()
     app._mqtt_discovery_prefix = "homeassistant"
     app._mqtt_namespace = "mqtt"
-    app.call_service.side_effect = RuntimeError("broker down")
+    app._mqtt_send.side_effect = RuntimeError("broker down")
     EnergyForecast._retire_physics_sensors(app)  # must not raise
-    assert app.call_service.call_count == 2
+    assert app._mqtt_send.call_count == 2
 
 
 def test_today_attributes_have_no_model_phase(tmp_path, monkeypatch):

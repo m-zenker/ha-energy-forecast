@@ -711,6 +711,9 @@ class EnergyForecast(hass.Hass):
         self._mqtt_discovery_prefix: str = str(self.args.get("mqtt_discovery_prefix", "homeassistant"))
         self._mqtt_intervals_discovered: bool = False
         self._scenario_mqtt_discovered: bool = False
+        self._mqtt_last: dict[str, tuple[str, bool]] = {}  # topic -> last payload and retain flag
+        self._mqtt_resent_at: datetime | None = None
+        self._mqtt_resend_timer: Any = None
 
         self._validate_config()
         self._validate_sensor_types()
@@ -738,6 +741,16 @@ class EnergyForecast(hass.Hass):
         self._damage_sends_left: int = 0
         self._forced_retrain_attempts = 0
 
+        if self._mqtt_discovery:
+            self.listen_event(
+                self._mqtt_event_cb,
+                "MQTT_MESSAGE",
+                topic=f"{self._mqtt_discovery_prefix}/status",
+                namespace=self._mqtt_namespace,
+            )
+            # The plugin reports its connection as the same event, with the topic None.
+            self.listen_event(self._mqtt_event_cb, "MQTT_MESSAGE", topic=None, namespace=self._mqtt_namespace)
+            self._mqtt_subscribe_status()
         self.listen_event(self._retrain_cb, "RELOAD_ENERGY_MODEL")
         self.listen_event(self._rollback_model_cb, "energy_forecast_rollback_model")
         self.register_service("energy_forecast/get_scenario", self._get_scenario_cb)
@@ -977,6 +990,48 @@ class EnergyForecast(hass.Hass):
 
     # ── MQTT Discovery ────────────────────────────────────────────────────────
 
+    def _mqtt_send(self, topic: str, payload: str, retain: bool = True) -> None:
+        """Publish one message and remember the last one of each topic for _mqtt_resend()."""
+        if payload:
+            self._mqtt_last[topic] = (payload, retain)
+        self.call_service("mqtt/publish", topic=topic, payload=payload, retain=retain, namespace=self._mqtt_namespace)
+
+    def _mqtt_subscribe_status(self) -> None:
+        try:
+            self.call_service(
+                "mqtt/subscribe", topic=f"{self._mqtt_discovery_prefix}/status", namespace=self._mqtt_namespace
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("MQTT subscription to the Home Assistant status failed: %s", exc)
+
+    def _mqtt_event_cb(self, event_name: Any = None, data: Any = None, *args: Any, **kwargs: Any) -> None:
+        """Home Assistant came online, or AppDaemon reconnected to the broker: both may have lost our messages."""
+        data = data or {}
+        if data.get("state") == "Connected":
+            self._mqtt_subscribe_status()  # not kept by the plugin if the broker was down at that time
+        elif data.get("topic") != f"{self._mqtt_discovery_prefix}/status" or data.get("payload") != "online":
+            return
+        if self._mqtt_resend_timer is not None:
+            return
+        now = _utc_now()
+        wait = 0.0 if self._mqtt_resent_at is None else 60 - (now - self._mqtt_resent_at).total_seconds()
+        if 0 < wait <= 60:
+            self._mqtt_resend_timer = self.run_in(self._mqtt_resend, wait)
+        else:
+            self._mqtt_resend()
+
+    def _mqtt_resend(self, kwargs: dict | None = None) -> None:
+        """Send discovery, availability, and the last values again; an expired forecast stays away."""
+        self._mqtt_resend_timer = None
+        self._mqtt_resent_at = _utc_now()
+        for topic, (payload, retain) in list(self._mqtt_last.items()):
+            if not retain and not self._forecast_available:
+                continue  # only forecast values are not retained
+            try:
+                self._mqtt_send(topic, payload, retain)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("MQTT publish failed for %s: %s", topic, exc)
+
     def _build_sensor_discovery_payload(
         self,
         unique_id: str,
@@ -1067,13 +1122,7 @@ class EnergyForecast(hass.Hass):
                 json_attributes_topic=json_attributes_topic,
             )
             topic = f"{self._mqtt_discovery_prefix}/binary_sensor/{unique_id}/config"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=json.dumps(payload),
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, json.dumps(payload))
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT binary sensor discovery publish failed for %s: %s", unique_id, exc)
 
@@ -1099,13 +1148,7 @@ class EnergyForecast(hass.Hass):
                 json_attributes_topic=json_attributes_topic,
             )
             topic = f"{self._mqtt_discovery_prefix}/sensor/{unique_id}/config"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=json.dumps(payload),
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, json.dumps(payload))
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT discovery publish failed for %s: %s", unique_id, exc)
 
@@ -1117,13 +1160,7 @@ class EnergyForecast(hass.Hass):
         """
         for unique_id in ("energy_forecast_physics_base_today", "energy_forecast_ml_adjustment_today"):
             try:
-                self.call_service(
-                    "mqtt/publish",
-                    topic=f"{self._mqtt_discovery_prefix}/sensor/{unique_id}/config",
-                    payload="",
-                    retain=True,
-                    namespace=self._mqtt_namespace,
-                )
+                self._mqtt_send(f"{self._mqtt_discovery_prefix}/sensor/{unique_id}/config", "")
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("MQTT retire publish failed for %s: %s", unique_id, exc)
 
@@ -1138,13 +1175,7 @@ class EnergyForecast(hass.Hass):
             if math.isnan(val) or math.isinf(val):
                 val = 0.0
             topic = f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=str(val),
-                retain=unique_id not in FORECAST_ENTITIES,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, str(val), retain=unique_id not in FORECAST_ENTITIES)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT state publish failed for %s: %s", unique_id, exc)
 
@@ -1152,13 +1183,7 @@ class EnergyForecast(hass.Hass):
         """Publish a verbatim string payload to the MQTT state topic."""
         try:
             topic = f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=value_str,
-                retain=unique_id not in FORECAST_ENTITIES,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, value_str, retain=unique_id not in FORECAST_ENTITIES)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT raw state publish failed for %s: %s", unique_id, exc)
 
@@ -1166,13 +1191,7 @@ class EnergyForecast(hass.Hass):
         """Publish a JSON attributes dict to the sensor's json_attributes_topic (retained)."""
         try:
             topic = f"{self._mqtt_discovery_prefix}/energy_forecast/{category}/{unique_id}/attributes"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=json.dumps(attrs),
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, json.dumps(attrs))
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT attributes publish failed for %s: %s", unique_id, exc)
 
@@ -1180,13 +1199,7 @@ class EnergyForecast(hass.Hass):
         """Publish 'online' or 'offline' for the app, or with scope "forecast/" for the forecast entities."""
         try:
             topic = f"{self._mqtt_discovery_prefix}/energy_forecast/{scope}availability"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=payload,
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, payload)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT availability publish failed: %s", exc)
 
@@ -1401,13 +1414,7 @@ class EnergyForecast(hass.Hass):
         """Remove the states that older versions retained: the broker would send them as if they were new."""
         for unique_id in FORECAST_ENTITIES:
             try:
-                self.call_service(
-                    "mqtt/publish",
-                    topic=f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state",
-                    payload="",
-                    retain=True,
-                    namespace=self._mqtt_namespace,
-                )
+                self._mqtt_send(f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state", "")
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("MQTT clear publish failed for %s: %s", unique_id, exc)
 
@@ -3625,24 +3632,12 @@ class EnergyForecast(hass.Hass):
             _anomaly_uid = "energy_forecast_unusual_consumption"
             _state_topic = f"{self._mqtt_discovery_prefix}/energy_forecast/binary_sensor/{_anomaly_uid}/state"
             try:
-                self.call_service(
-                    "mqtt/publish",
-                    topic=_state_topic,
-                    payload="ON" if is_anomaly else "OFF",
-                    retain=True,
-                    namespace=self._mqtt_namespace,
-                )
+                self._mqtt_send(_state_topic, "ON" if is_anomaly else "OFF")
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("MQTT anomaly state publish failed: %s", exc)
             _attr_topic = f"{self._mqtt_discovery_prefix}/energy_forecast/binary_sensor/{_anomaly_uid}/attributes"
             try:
-                self.call_service(
-                    "mqtt/publish",
-                    topic=_attr_topic,
-                    payload=json.dumps(anomaly_attrs),
-                    retain=True,
-                    namespace=self._mqtt_namespace,
-                )
+                self._mqtt_send(_attr_topic, json.dumps(anomaly_attrs))
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("MQTT anomaly attributes publish failed: %s", exc)
         else:

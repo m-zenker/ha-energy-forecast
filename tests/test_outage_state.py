@@ -36,6 +36,9 @@ class App:
         self.states: dict[str, str] = {}
         self.timers: dict[int, tuple] = {}
         self.existing: set[str] = set()
+        self._mqtt_last: dict = {}
+        self._mqtt_resent_at = self._mqtt_resend_timer = None
+        self.subscribed: list[str] = []
 
     def __getattr__(self, name):
         try:
@@ -44,6 +47,9 @@ class App:
             raise AttributeError(name) from None
 
     def call_service(self, service, **kwargs):
+        if service == "mqtt/subscribe":
+            self.subscribed.append(kwargs["topic"])
+            return
         assert service == "mqtt/publish"
         self.sent.append(kwargs)
 
@@ -308,3 +314,121 @@ def test_bands_never_seen_are_not_discovered(tmp_path, clock):
     app._restore_forecast_state()
     app._mqtt_publish_all_discovery()
     assert not set(BAND_ENTITIES) & set(_discovery(app))
+
+
+# ── Home Assistant or the broker restarts ────────────────────────────────────
+
+STATUS_ONLINE = {"topic": "homeassistant/status", "payload": "online", "wildcard": None}
+RECONNECTED = {"state": "Connected", "topic": None, "wildcard": None}
+TODAY_TOPIC = "homeassistant/energy_forecast/sensor/energy_forecast_today/state"
+
+
+@pytest.fixture
+def running(tmp_path, clock):
+    """An MQTT app after its start and one update; the messages so far are forgotten."""
+    app = App(tmp_path)
+    app._restore_forecast_state()
+    app._mqtt_publish_all_discovery()
+    app._mqtt_publish_availability("online")
+    app._publish(_data(bands=True))
+    app._forecast_published()
+    app.sent.clear()
+    return app
+
+
+def _resend_timers(app) -> list:
+    return [t for t in app.timers.values() if t[1] <= 60]
+
+
+@pytest.mark.parametrize("event", [STATUS_ONLINE, RECONNECTED], ids=["status", "reconnect"])
+def test_restart_sends_everything_again(running, event):
+    """test_status_online_sends_discovery and test_broker_reconnect_sends_discovery of the plan."""
+    running._mqtt_event_cb("MQTT_MESSAGE", event, {})
+    assert set(FORECAST_ENTITIES) - {u for u in FORECAST_ENTITIES if "scenario" in u} <= set(_discovery(running))
+    assert "energy_forecast_mae_7d" in _discovery(running)
+    assert running.last(APP_TOPIC) == ["online"]
+    assert running.last(FORECAST_TOPIC) == ["online"]
+    assert running.last(TODAY_TOPIC) == ["5.0"]
+    assert running.last("homeassistant/energy_forecast/sensor/energy_forecast_mae_7d/state")
+    assert running.last("homeassistant/energy_forecast/binary_sensor/energy_forecast_unusual_consumption/state")
+    retained = {m["topic"]: m["retain"] for m in running.sent}
+    assert retained[TODAY_TOPIC] is False and retained[APP_TOPIC] is True
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {**STATUS_ONLINE, "payload": "offline"},
+        {**STATUS_ONLINE, "topic": "homeassistant/other"},
+        {**RECONNECTED, "state": "Disconnected"},
+        {},
+        None,
+    ],
+)
+def test_other_events_send_nothing(running, event):
+    running._mqtt_event_cb("MQTT_MESSAGE", event, {})
+    assert running.sent == []
+
+
+def test_second_event_is_delayed_not_dropped(running, clock):
+    running._mqtt_event_cb("MQTT_MESSAGE", RECONNECTED, {})
+    running.sent.clear()
+    for _ in range(3):
+        clock.now += timedelta(seconds=10)
+        running._mqtt_event_cb("MQTT_MESSAGE", STATUS_ONLINE, {})
+    assert running.sent == []
+    ((callback, delay),) = _resend_timers(running)
+    assert delay == 50
+    clock.now += timedelta(seconds=40)
+    callback({})
+    assert running.last(TODAY_TOPIC) == ["5.0"]
+    running.sent.clear()
+    clock.now += timedelta(seconds=61)
+    running._mqtt_event_cb("MQTT_MESSAGE", STATUS_ONLINE, {})
+    assert running.sent
+
+
+def test_expired_forecast_is_not_resent(running):
+    running._set_forecast_available(False)
+    running.sent.clear()
+    running._mqtt_event_cb("MQTT_MESSAGE", RECONNECTED, {})
+    assert running.last(FORECAST_TOPIC) == ["offline"]
+    assert running.last(TODAY_TOPIC) == []
+    assert running.last("homeassistant/energy_forecast/sensor/energy_forecast_mae_7d/state")
+
+
+def test_cleared_topics_are_not_resent(running):
+    """The empty messages of the start would remove the values that are sent now."""
+    running._mqtt_event_cb("MQTT_MESSAGE", RECONNECTED, {})
+    assert all(m["payload"] != "" for m in running.sent)
+
+
+def test_reconnect_subscribes_again(running):
+    """The plugin forgets a subscription that was made while the broker was down."""
+    running._mqtt_event_cb("MQTT_MESSAGE", RECONNECTED, {})
+    assert running.subscribed == ["homeassistant/status"]
+
+
+def test_failed_message_is_sent_with_the_next_repeat(running):
+    real, failing = running.call_service, True
+
+    def call_service(service, **kwargs):
+        if failing and kwargs.get("topic") == TODAY_TOPIC:
+            raise RuntimeError("not connected")
+        real(service, **kwargs)
+
+    running.call_service = call_service
+    running._mqtt_set_sensor("energy_forecast_today", 7.0)
+    failing = False
+    running._mqtt_event_cb("MQTT_MESSAGE", RECONNECTED, {})
+    assert running.last(TODAY_TOPIC) == ["7.0"]
+
+
+def test_initialize_listens_for_restarts():
+    from tests.test_energy_forecast_physics_config import _make_app
+
+    app = _make_app({"mqtt_discovery": True, "mqtt_discovery_prefix": "ha"})
+    app.initialize()
+    calls = [c.kwargs for c in app.listen_event.call_args_list if c.args == (app._mqtt_event_cb, "MQTT_MESSAGE")]
+    assert calls == [{"topic": "ha/status", "namespace": "mqtt"}, {"topic": None, "namespace": "mqtt"}]
+    app._mqtt_subscribe_status.assert_called_once_with()
