@@ -670,11 +670,6 @@ These sensors carry `ev_threshold_kwh` and `ev_charger_kw` as attributes.
 |-----------|-------------|
 | `binary_sensor.energy_forecast_unusual_consumption` | `on` when the latest actual consumption deviates more than `anomaly_sigma_threshold` std-deviations from the stored day-ahead prediction. `off` during cold-start (< 10 matched hours). Same actuals definition as `mae_7d`. Attributes: `residual_kwh`, `residual_std_kwh`, `sigma_threshold`, `n_pairs`. |
 
-### Physics diagnostics (when `physics:` is configured)
-
-| Entity ID | Description |
-|-----------|-------------|
-
 ---
 
 ## How it works
@@ -915,7 +910,7 @@ For each sensor the model gains four features:
 - Hours when the appliance is off appear as 0 kWh (not excluded), so the model correctly learns that a zero-lag means the appliance was idle.
 - Each sub-sensor gets its own CSV cache file (`sub_<name>.csv`) in the same directory as the main energy cache.
 
-**How many sensors?** 3–5 is a practical limit — each sensor adds 2 feature columns and a separate HA history fetch on every retrain and hourly update.
+**How many sensors?** 3–5 is a practical limit — each sensor adds 4 feature columns and a separate HA history fetch on every retrain and hourly update.
 
 **Backward compatibility:** Omitting `sub_energy_sensors` (or leaving it commented out) produces no behaviour change. Old model files without sub-sensor features load cleanly and continue to work.
 
@@ -1270,12 +1265,12 @@ All sensors are registered at startup. The 6 prediction-interval sensors (`*_low
 | Hourly forecast (`hourly`) | 1 |
 | 3-hour blocks (today + tomorrow) | 16 |
 | EV actuals (`ev_today`, `ev_yesterday`) | 2 |
-| Model diagnostics (`mae`, `mae_7d`, `mae_30d`, `relative_mae_7d`, `relative_mae_30d`) | 5 |
+| Model diagnostics (`model_mae`, `mae_7d/30d`, `relative_mae_7d/30d`, `block_mae_7d/30d`, `daily_bias_7d/30d`) | 9 |
 | Setup status | 1 |
 | Anomaly detection (`unusual_consumption`) | 1 |
 | Thermal pressure (`thermal_pressure_net`) | 1 |
 | Prediction intervals (`*_low`/`*_high`) | 6 (lazy) |
-| **Total** | **37** |
+| **Total** | **41** |
 
 ### Availability
 
@@ -1299,7 +1294,7 @@ Dashboard YAML files are in the `dashboard/` directory. To import them into Home
 - [`custom:mushroom-entity-card`](https://github.com/piitaya/lovelace-mushroom) — compact entity tiles
 - [`custom:mini-graph-card`](https://github.com/kalkih/mini-graph-card) — sparkline graphs for MAE and forecast history
 
-> **Note:** `dashboard/dashboard.yaml` contains example personal entity IDs (EV battery, heat pump sensors). Replace these with your own entity IDs before importing.
+> **Note:** `dashboard/dashboard.yaml` contains placeholder entity IDs (EV battery, heat pump sensors) marked `# ← EDIT`. Replace them with your own before importing.
 
 ---
 
