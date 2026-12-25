@@ -248,8 +248,10 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   nothing shows that `base` was trained differently (settings, feature ranges and the whole first tree of each model, the
   saved training values, all to 1e-9, and the regime, cluster and physics files) and `base` differs by at most
   1.0 kWh/h. The size is only a sanity cap: noise in the last digits moved forecasts by up to 0.65 kWh/h, and so did a
-  planted input error. It logs the reason. If only the number of trees differs, it alerts with "possibly rounding":
-  rounding can change where early stopping ends, but a small input error can too. More than 10 failures in one run always alert. The script still exits 2, and the
+  planted input error. The guard logs the reason. If only the number of trees differs, and in all three models alike, it
+  alerts with "possibly rounding": rounding can change where early stopping ends, but a small input error can too. In 8 of
+  8 planted errors that number was the sign, so an error that changes neither it nor the first tree goes unnoticed up to
+  1.0 kWh/h. Rounding could also flip `num_leaves` (not seen so far), which alerts as "settings". More than 10 failures in one run always alert. The script still exits 2, and the
   origins keep parity FAIL and stay out of the scoring.
 
   To prove rounding by hand, retrain the capture (`capture_replay.replay_train`) with noise of up to 2 units in the last

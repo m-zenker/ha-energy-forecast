@@ -110,16 +110,20 @@ def _training_difference(base: Path, ref: Path) -> str | None:
     for key in sorted((mine.keys() | live.keys()) - set(META_IGNORED)):
         if key not in mine or key not in live or not _same(mine[key], live[key]):
             return f"meta.pkl: {key}"
-    trees = None
+    trees = {}
     for name in MODEL_FILES:
         mine, live = _fingerprint(base / name), _fingerprint(ref / name)
         n_mine, n_live = mine.pop("trees"), live.pop("trees")
         for key in mine:
             if not _same(mine[key], live[key]):
                 return f"{name}: {key}"
-        if trees is None and n_mine != n_live:
-            trees = f"{name}: {n_mine} trees, live has {n_live}; possibly rounding, possibly another input"
-    return trees
+        trees[name] = n_mine, n_live
+    for name, (n_mine, n_live) in trees.items():
+        if n_mine != n_live:
+            # one number is chosen for all three models, so rounding changes all of them alike
+            hint = "; possibly rounding, possibly another input" if len(set(trees.values())) == 1 else ""
+            return f"{name}: {n_mine} trees, live has {n_live}{hint}"
+    return None
 
 
 def rounding_only(captures_dir: Path, out: Path, predict_id: str) -> tuple[bool, str]:

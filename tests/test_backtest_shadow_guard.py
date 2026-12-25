@@ -311,14 +311,21 @@ def test_one_other_target_value_is_found(failed_run):
 TREES = {"params": {"n_estimators": 7}}
 
 
-@pytest.mark.parametrize("name", shadow_guard.MODEL_FILES)
-def test_only_another_number_of_trees_is_possibly_rounding(failed_run, name):
+@pytest.mark.parametrize(
+    "changed, reason",
+    [
+        (shadow_guard.MODEL_FILES, "7 trees, live has 5; possibly rounding, possibly another input"),
+        *(((name,), "7 trees, live has 5") for name in shadow_guard.MODEL_FILES),
+    ],
+)
+def test_another_number_of_trees_is_possibly_rounding_only_in_all_models(failed_run, changed, reason):
+    """Live trains all three models with the same number, so rounding cannot change just one of them."""
     root, out, _ = failed_run
     (ref,) = (root / "retrain").glob("*.ref")
-    _refit(ref / name, params={"n_estimators": 5})
-    _refit(_base_dir(out) / name, **TREES)
-    reason = f"{name}: 7 trees, live has 5; possibly rounding, possibly another input"
-    assert shadow_guard._training_difference(_base_dir(out), ref) == reason
+    for name in shadow_guard.MODEL_FILES:
+        _refit(ref / name, params={"n_estimators": 5})
+        _refit(_base_dir(out) / name, params={"n_estimators": 7 if name in changed else 5})
+    assert shadow_guard._training_difference(_base_dir(out), ref) == f"{changed[0]}: {reason}"
 
 
 def test_possibly_rounding_reaches_the_alert(sent, log, failed_run, monkeypatch):

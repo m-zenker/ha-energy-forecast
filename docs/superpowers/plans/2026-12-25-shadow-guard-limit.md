@@ -31,6 +31,8 @@ Parity failures of the live model 20261224T194451627362Z, measured 2026-12-25:
 
 The tree count keeps alerting because it is the only sign the planted errors left.
 
+**Changed after the final review (2026-12-25):** live trains all three models with the same number of trees, so the text "possibly rounding" is used only when all three differ alike. If just one or two differ, the alert names the file and the counts without that hint. This replaces the third Review Focus line and the per-file test in Task 1.
+
 Not in scope: `clusterer.pkl` is compared byte for byte and is equal only with the same thread count on both machines (4 today). It can only cause a false alert, so it is documented, not changed. Retraining with noise to prove rounding automatically: about 12 s per run and 1 hit in 4, too slow for the 120 s limit of the guard.
 
 ## Global Constraints
