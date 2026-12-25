@@ -44,7 +44,7 @@ def test_success_pulls_checks_runs_then_reports(tmp_path):
         "pulled",
         f"guard check {data}/captures",
         f"ran run {data}/captures --out {data}/backtest/shadow --pull-exit 0",
-        f"guard report 0 {log}",
+        f"guard report 0 {log} --captures {data}/captures --out {data}/backtest/shadow",
     ]
 
 
