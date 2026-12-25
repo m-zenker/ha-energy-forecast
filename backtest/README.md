@@ -243,12 +243,21 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   | 2 (base did not reproduce live) | creates `hef_shadow_parity`, which only you dismiss; none for a rounding difference |
 
   Rounding difference: live trains on ARM (Raspberry Pi 5), the runner on x86, so features differ around the 15th digit.
-  Rarely (1 of 19 retrains in December 2026) that moves a row across a tree split, and every origin of that model fails
+  Rarely (1 of 20 retrains from 9 to 24 December 2026) that moves a row across a tree split, and every origin of that model fails
   parity until the next retrain. The guard sends no parity alert if live's own model still reproduces the forecast here,
   nothing shows that `base` was trained differently (settings, feature ranges and the whole first tree of each model, the
   saved training values, all to 1e-9, and the regime, cluster and physics files) and `base` differs by at most
-  0.5 kWh/h. It logs the reason. More than 10 failures in one run always alert. The script still exits 2, and the
+  1.0 kWh/h. The size is only a sanity cap: noise in the last digits moved forecasts by up to 0.65 kWh/h, and so did a
+  planted input error. The guard logs the reason. If only the number of trees differs, and in all three models alike, it
+  alerts with "possibly rounding": rounding can change where early stopping ends, but a small input error can too. In 8 of
+  8 planted errors that number was the sign, so an error that changes neither it nor the first tree goes unnoticed up to
+  1.0 kWh/h. Rounding could also flip `num_leaves` (not seen so far), which alerts as "settings". More than 10 failures in one run always alert. The script still exits 2, and the
   origins keep parity FAIL and stay out of the scoring.
+
+  To prove rounding by hand, retrain the capture (`capture_replay.replay_train`) with noise of up to 2 units in the last
+  digit on `rolling_std_24h` and `temp_ewma_*` until a run gives the same trees as live's `.ref` model. On 2026-12-25 that
+  took about 12 s per run and 4 of 16 runs matched. The guard compares `clusterer.pkl` byte for byte, which needs the
+  same thread count on both machines (4 today); another count causes a false alert.
 
 ## Library versions
 

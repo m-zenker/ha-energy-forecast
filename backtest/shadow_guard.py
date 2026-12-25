@@ -42,7 +42,9 @@ STATE_FILES = (
     "physics_schedule.json",
 )
 META_IGNORED = ("last_trained", "library_versions", "last_mae", "last_cv_mae")  # the scores follow the later trees
-ROUNDING_MAX_KWH = 0.5  # per hour; last-digit noise on the training input moved forecasts by up to 0.43 (2026-12-25)
+# per hour, a sanity cap only: on 2026-12-25 last-digit noise moved forecasts by up to 0.65 and so did a planted input
+# error, so the training comparison decides, not the size
+ROUNDING_MAX_KWH = 1.0
 MESSAGES = {
     1: "a capture failed or the pull failed.",
     2: "base did not reproduce what live computed. Dismiss this yourself once it is explained.",
@@ -76,16 +78,19 @@ def _same(a, b) -> bool:
 
 
 def _fingerprint(model_file: Path) -> dict:
-    """What a saved LightGBM model tells about its training: settings, feature ranges and the whole first tree.
+    """What a saved LightGBM model tells about its training: settings, feature ranges, first tree, tree count.
 
     The first tree holds the split, row count, summed weight and weighted target mean of every node, so another target,
     weight or feature value shows up here. Rounding can only change it by moving a row across a split this early, and
-    that is rare: the trees split on ever smaller differences.
+    that is rare: the trees split on ever smaller differences. Early stopping sets the number of trees, and rounding can
+    change it, so it is kept apart from the other settings.
     """
     model = pickle.loads(model_file.read_bytes())
     dump = model.booster_.dump_model(num_iteration=1)
+    settings = model.get_params()
     return {
-        "settings": model.get_params(),
+        "trees": settings.pop("n_estimators"),
+        "settings": settings,
         "features": dump["feature_names"],
         "feature ranges": dump["feature_infos"],
         "first tree": dump["tree_info"][0],
@@ -93,7 +98,10 @@ def _fingerprint(model_file: Path) -> dict:
 
 
 def _training_difference(base: Path, ref: Path) -> str | None:
-    """The first thing that shows *base* was not trained on what live's model *ref* was trained on."""
+    """The first thing that shows *base* was not trained on what live's model *ref* was trained on.
+
+    The number of trees comes last: rounding alone can change it, but so can an input error that shows nowhere else.
+    """
     for name in STATE_FILES:
         mine, live = ((d / name).read_bytes() if (d / name).exists() else None for d in (base, ref))
         if mine != live:
@@ -102,11 +110,19 @@ def _training_difference(base: Path, ref: Path) -> str | None:
     for key in sorted((mine.keys() | live.keys()) - set(META_IGNORED)):
         if key not in mine or key not in live or not _same(mine[key], live[key]):
             return f"meta.pkl: {key}"
+    trees = {}
     for name in MODEL_FILES:
         mine, live = _fingerprint(base / name), _fingerprint(ref / name)
+        n_mine, n_live = mine.pop("trees"), live.pop("trees")
         for key in mine:
             if not _same(mine[key], live[key]):
                 return f"{name}: {key}"
+        trees[name] = n_mine, n_live
+    for name, (n_mine, n_live) in trees.items():
+        if n_mine != n_live:
+            # one number is chosen for all three models, so rounding changes all of them alike
+            hint = "; possibly rounding, possibly another input" if len(set(trees.values())) == 1 else ""
+            return f"{name}: {n_mine} trees, live has {n_live}{hint}"
     return None
 
 
