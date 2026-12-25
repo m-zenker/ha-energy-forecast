@@ -40,12 +40,15 @@ def test_success_pulls_checks_runs_then_reports(tmp_path):
     res, calls, data = _call(tmp_path)
     (log,) = (data / "backtest/shadow/log").glob("*.log")
     assert res.returncode == 0
-    assert calls == [
+    *before, report = calls
+    assert before == [
         "pulled",
         f"guard check {data}/captures",
         f"ran run {data}/captures --out {data}/backtest/shadow --pull-exit 0",
-        f"guard report 0 {log}",
     ]
+    args, started = report.split(" --started ")
+    assert args == f"guard report 0 {log} --captures {data}/captures --out {data}/backtest/shadow"
+    assert 0 <= log.stat().st_mtime - int(started) < 60
 
 
 def test_version_mismatch_skips_run(tmp_path):
@@ -64,6 +67,13 @@ def test_guard_crash_does_not_block_run(tmp_path):
 def test_exit_code_is_reported(tmp_path, pull, run, code):
     res, calls, _ = _call(tmp_path, pull=pull, run=run)
     assert any(c.startswith(f"guard report {code} ") for c in calls) and res.returncode == code
+
+
+def test_alert_without_explanation_when_explaining_fails(tmp_path):
+    """A crash or timeout while explaining a parity failure must not swallow the alert."""
+    res, calls, data = _call(tmp_path, run="exit 2", guard='[[ "$*" == *--captures* ]] && exit 124; exit 0')
+    (log,) = (data / "backtest/shadow/log").glob("*.log")
+    assert calls[-1] == f"guard report 2 {log}" and res.returncode == 2
 
 
 def test_report_output_is_logged(tmp_path):
