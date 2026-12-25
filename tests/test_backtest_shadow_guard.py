@@ -261,3 +261,32 @@ def test_rounding_difference_does_not_hide_another_problem(sent, log, failed_run
     _report(log, root, out)
     ((service, body),) = sent
     assert service == "create" and body["notification_id"] == "hef_shadow"
+
+
+@pytest.mark.parametrize("name", shadow_guard.MODEL_FILES)
+@pytest.mark.parametrize("setting, value", [("learning_rate", 0.06), ("random_state", 1)])
+def test_other_model_settings_still_alert(sent, log, failed_run, name, setting, value):
+    root, out, _ = failed_run
+    path = _base_dir(out) / name
+    model = pickle.loads(path.read_bytes())
+    model.set_params(**{setting: value})
+    path.write_bytes(pickle.dumps(model))
+    _report(log, root, out)
+    assert sent[0][1]["notification_id"] == "hef_shadow_parity" and f"({setting})" in sent[0][1]["message"]
+
+
+def test_other_number_of_training_rows_still_alerts(sent, log, failed_run, monkeypatch):
+    root, out, _ = failed_run
+    real, base = shadow_guard._training, _base_dir(out)
+    extra = lambda p: {"training rows": 7} if p.parent == base else {}  # noqa: E731
+    monkeypatch.setattr(shadow_guard, "_training", lambda p: real(p) | extra(p))
+    _report(log, root, out)
+    assert "(training rows)" in sent[0][1]["message"]
+
+
+def test_many_failures_alert_without_checking_each(sent, log, failed_run, monkeypatch):
+    root, out, _ = failed_run
+    monkeypatch.setattr(shadow_guard, "rounding_only", MagicMock(side_effect=AssertionError("must not run")))
+    _status(out, parity={str(i): "FAIL" for i in range(shadow_guard.MAX_EXPLAINED + 1)})
+    _report(log, root, out)
+    assert "11 parity failures, too many to check" in sent[0][1]["message"]

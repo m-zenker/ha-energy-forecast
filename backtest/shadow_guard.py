@@ -33,6 +33,8 @@ FAILED_ID = "hef_shadow"
 PARITY_ID = "hef_shadow_parity"  # never dismissed here: the next good run would hide the failure
 LOG_LINES = 5
 MEDIAN_RTOL = 1e-9  # rounding between live (ARM) and this machine (x86) is about 1e-15, a real input change far larger
+MAX_EXPLAINED = 10  # a check takes seconds and shadow_nightly.sh allows 120 s; more failures than this always alert
+MODEL_FILES = ("energy_model.pkl", "energy_model_q10.pkl", "energy_model_q90.pkl")
 ROUNDING_MAX_KWH = 0.5  # per hour; last-digit noise on the training input moved forecasts by up to 0.43 (2026-12-25)
 MESSAGES = {
     1: "a capture failed or the pull failed.",
@@ -64,12 +66,23 @@ def _medians(model_dir: Path) -> pd.Series:
     return pd.Series(flat, dtype=float)
 
 
+def _training(model_file: Path) -> dict:
+    """Settings of a saved model and, for LightGBM, the number of rows it was trained on."""
+    model = pickle.loads(model_file.read_bytes())
+    settings = {"class": type(model).__name__, **model.get_params()}
+    if hasattr(model, "booster_"):
+        root = model.booster_.dump_model(num_iteration=1)["tree_info"][0]["tree_structure"]
+        settings["training rows"] = root.get("internal_count", root.get("leaf_count"))
+    return settings
+
+
 def rounding_only(captures_dir: Path, out: Path, predict_id: str) -> tuple[bool, str]:
     """Whether the parity failure of *predict_id* is only a rounding difference between two CPU types, and why.
 
     Live trains on ARM and the runner on x86, so features differ in the last digits. Rarely that moves a row across a
     tree split and the retrained ``base`` differs visibly. It is harmless when live's own model still reproduces the
-    forecast here, ``base`` was trained on the same features, and the difference is as small as such noise makes it.
+    forecast here, ``base`` was trained with the same settings on as many rows with the same feature medians, and the
+    difference is as small as such noise makes it.
     """
     payload, sidecar = loaded = capture.load_capture(captures_dir, "predict", predict_id)
     ref = cr.reference_dir_for(captures_dir, sidecar)
@@ -86,6 +99,10 @@ def rounding_only(captures_dir: Path, out: Path, predict_id: str) -> tuple[bool,
     same = np.isclose(ours, theirs.reindex(ours.index), rtol=MEDIAN_RTOL, atol=1e-12, equal_nan=True)
     if not same.all():
         return False, f"base was trained on other feature values than live ({ours.index[~same][0][1]})"
+    for name in MODEL_FILES:
+        mine, live_one = _training(base / name), _training(ref / name)
+        if changed := sorted(k for k in mine.keys() | live_one.keys() if mine.get(k) != live_one.get(k)):
+            return False, f"{name} was trained with other settings than live ({', '.join(changed)})"
     diff = cr._max_abs_diff(cr.replay_predict(captures_dir, predict_id, base, loaded=loaded), live)
     if not diff <= ROUNDING_MAX_KWH:
         return False, f"base differs by up to {diff:.3g} kWh/h, more than rounding explains"
@@ -103,6 +120,8 @@ def explain_parity(captures_dir: Path, out: Path) -> tuple[int, list[str]]:
         failed = [cid for cid, parity in status["parity"].items() if parity == "FAIL"]
     except (OSError, ValueError, KeyError, AttributeError) as exc:
         return 2, [f"parity not checked: {type(exc).__name__}: {exc}"]
+    if len(failed) > MAX_EXPLAINED:
+        return 2, [f"{len(failed)} parity failures, too many to check here"]
     harmless, lines = bool(failed), []
     for cid in failed:
         try:

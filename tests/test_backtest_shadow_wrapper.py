@@ -66,6 +66,13 @@ def test_exit_code_is_reported(tmp_path, pull, run, code):
     assert any(c.startswith(f"guard report {code} ") for c in calls) and res.returncode == code
 
 
+def test_alert_without_explanation_when_explaining_fails(tmp_path):
+    """A crash or timeout while explaining a parity failure must not swallow the alert."""
+    res, calls, data = _call(tmp_path, run="exit 2", guard='[[ "$*" == *--captures* ]] && exit 124; exit 0')
+    (log,) = (data / "backtest/shadow/log").glob("*.log")
+    assert calls[-1] == f"guard report 2 {log}" and res.returncode == 2
+
+
 def test_report_output_is_logged(tmp_path):
     _, _, data = _call(tmp_path, guard="echo guard-output-$1")
     text = next((data / "backtest/shadow/log").glob("*.log")).read_text()

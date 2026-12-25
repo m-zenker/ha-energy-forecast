@@ -245,8 +245,9 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   Rounding difference: live trains on ARM (Raspberry Pi 5), the runner on x86, so features differ around the 15th digit.
   Rarely (1 of 19 retrains in December 2026) that moves a row across a tree split, and every origin of that model fails
   parity until the next retrain. The guard sends no parity alert if live's own model still reproduces the forecast here,
-  the training feature medians agree to 1e-9 and `base` differs by at most 0.5 kWh in any hour. It logs the reason. The
-  origins keep parity FAIL and stay out of the scoring.
+  both trainings used the same settings, row count and feature medians (to 1e-9), and `base` differs by at most 0.5 kWh in
+  any hour. It logs the reason. More than 10 failures in one run always alert. The origins keep parity FAIL and stay out
+  of the scoring.
 
 ## Library versions
 
