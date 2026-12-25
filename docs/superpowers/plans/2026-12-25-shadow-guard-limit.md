@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+OWNER-APPROVED docs/superpowers/plans/2026-12-25-shadow-guard-limit.md 2026-12-25
+
 **Goal:** No parity alert for a rounding difference up to 1.0 kWh/h, and an alert that says "possibly rounding" when only the number of trees differs.
 
 **Architecture:** The training comparison in `backtest/shadow_guard.py` stays the real test. The size limit becomes a sanity cap. The number of trees moves out of the "settings" comparison and is checked last, so any other difference is named first.

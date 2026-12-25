@@ -208,13 +208,13 @@ def _alert(sent) -> str:
 
 def test_rounding_difference_sends_no_parity_alert(sent, log, failed_run, monkeypatch, capsys):
     root, out, cid = failed_run
-    _change_base(monkeypatch, out, 0.127)
+    _change_base(monkeypatch, out, 0.65)
     noisy = lambda meds: {k: v * (1 + 1e-15) for k, v in meds.items()}  # noqa: E731
     _edit_meta(out, lambda m: m.update(feature_medians=noisy(m["feature_medians"]), last_mae=9.9))
     assert _report(log, root, out) == 0
     assert sent == [("dismiss", {"notification_id": "hef_shadow"})]
     printed = capsys.readouterr().out
-    assert f"parity FAIL {cid}: rounding difference, max 0.127 kWh/h" in printed and "no parity alert" in printed
+    assert f"parity FAIL {cid}: rounding difference, max 0.65 kWh/h" in printed and "no parity alert" in printed
     assert _status(out)["parity"] == {cid: "FAIL"}  # the origin stays out of the scoring
 
 
@@ -308,7 +308,39 @@ def test_one_other_target_value_is_found(failed_run):
     assert shadow_guard._training_difference(_base_dir(out), ref) == "energy_model.pkl: first tree"
 
 
-@pytest.mark.parametrize("value", [0.6, -0.6, float("nan")])
+TREES = {"params": {"n_estimators": 7}}
+
+
+@pytest.mark.parametrize("name", shadow_guard.MODEL_FILES)
+def test_only_another_number_of_trees_is_possibly_rounding(failed_run, name):
+    root, out, _ = failed_run
+    (ref,) = (root / "retrain").glob("*.ref")
+    _refit(ref / name, params={"n_estimators": 5})
+    _refit(_base_dir(out) / name, **TREES)
+    reason = f"{name}: 7 trees, live has 5; possibly rounding, possibly another input"
+    assert shadow_guard._training_difference(_base_dir(out), ref) == reason
+
+
+def test_possibly_rounding_reaches_the_alert(sent, log, failed_run, monkeypatch):
+    root, out, _ = failed_run
+    reason = "energy_model.pkl: 7 trees, live has 5; possibly rounding, possibly another input"
+    monkeypatch.setattr(shadow_guard, "_training_difference", lambda base, ref: reason)
+    _report(log, root, out)
+    assert reason in _alert(sent)
+
+
+@pytest.mark.parametrize("changed", ["energy_model.pkl", "energy_model_q90.pkl"])
+def test_a_real_change_is_named_before_the_number_of_trees(failed_run, changed):
+    root, out, _ = failed_run
+    (ref,) = (root / "retrain").glob("*.ref")
+    for name in {"energy_model.pkl", changed}:
+        _refit(ref / name, params={"n_estimators": 5})
+        rows = {"rows": _one_weight} if name == changed else {}
+        _refit(_base_dir(out) / name, **TREES, **rows)
+    assert shadow_guard._training_difference(_base_dir(out), ref) == f"{changed}: first tree"
+
+
+@pytest.mark.parametrize("value", [1.1, -1.1, float("nan")])
 def test_too_large_a_difference_still_alerts(sent, log, failed_run, monkeypatch, value):
     root, out, _ = failed_run
     _change_base(monkeypatch, out, value)
