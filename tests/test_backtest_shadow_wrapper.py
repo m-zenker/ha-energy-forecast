@@ -40,12 +40,15 @@ def test_success_pulls_checks_runs_then_reports(tmp_path):
     res, calls, data = _call(tmp_path)
     (log,) = (data / "backtest/shadow/log").glob("*.log")
     assert res.returncode == 0
-    assert calls == [
+    *before, report = calls
+    assert before == [
         "pulled",
         f"guard check {data}/captures",
         f"ran run {data}/captures --out {data}/backtest/shadow --pull-exit 0",
-        f"guard report 0 {log} --captures {data}/captures --out {data}/backtest/shadow",
     ]
+    args, started = report.split(" --started ")
+    assert args == f"guard report 0 {log} --captures {data}/captures --out {data}/backtest/shadow"
+    assert 0 <= log.stat().st_mtime - int(started) < 60
 
 
 def test_version_mismatch_skips_run(tmp_path):
