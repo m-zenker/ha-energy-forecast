@@ -8,6 +8,53 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-26
+
+Better forecasts on cold days and a new hourly forecast sensor. The model no longer uses placeholder averages for recent consumption that has not happened yet; in a 28-day backtest on one house in November and December, the mean daily error fell from 4.6 to 2.5 kWh. `sensor.energy_forecast_hourly` gives you the next 48 hours, hour by hour, for tariff planning and energy-management systems. The app also notices when part of the saved model cannot be loaded, for example after a package update, and trains again. Entries marked as backtest tooling do not touch the running app.
+
+### Upgrading from 0.12.1
+
+- Replace the whole `apps/energy_forecast/` folder and restart AppDaemon. There are no new settings, services or Python packages, and your model, caches and `pred_history.json` keep working.
+- **Your forecast will change right after the update**, mostly to lower values on cold days. Days with very high consumption (30 kWh and more in the test house) can come out too low, and the P10/P90 bands are slightly narrower.
+- The new hourly sensor has large attributes. If you do not need its history, exclude it from the recorder; the README section "Hourly forecast" shows how.
+- Known issue, as in 0.12.1: with pandas 2, reading time ranges or weather data around a clock change can fail, and so can reading appliance programmes when Home Assistant returns no history. pandas 3 is not affected. If you pinned pandas to version 2, remove the pin.
+
+### Added
+
+- `apps/energy_forecast/energy_forecast.py` — the hourly forecast sensor (`sensor.ha_energy_forecast_hourly`) now also publishes `history`: the last 48 complete hours as `{start, forecast_day_ahead, actual}` plus `history_basis`. `forecast_day_ahead` is the first stored forecast for that hour (at most 25 h ahead, the value the 7/30-day MAE scores); `actual` is the baseline consumption on the training-target basis (EV and appliance sub-meters subtracted, EV-excluded hours `null`), `null` throughout while the actuals are still on the legacy basis (`history_basis: raw`). Missing hours stay `null` (never zero-filled), the spring-forward hour is dropped, and a failure building the history only logs a warning and never blocks the forecast publish. Additive attribute: the `forecast` attribute and the model are unchanged. Read by the EM dashboard consumption chart (past hours).
+- `backtest/experiments/chronos_baseline.py` — offline benchmark that compares the LightGBM forecast with pretrained forecasting models used without any training on this house (Chronos-2 with weather and calendar inputs, Chronos-Bolt on consumption history only). It reuses the forecast times of two earlier backtest windows and scores all arms with the existing backtest scorers. The models run in a separate Python env with PyTorch, so neither project env gains a dependency. The steps are documented in `backtest/README.md`. Backtest tooling, nothing to deploy.
+
+- `backtest/shadow_guard.py`, `backtest/shadow_nightly.sh` — the shadow runner now compares its scikit-learn and LightGBM versions with those of the newest live capture and skips the run if they differ, because its results would not match live. It also reports failed runs as a Home Assistant notification when `EM_HA_TOKEN` is set. Backtest tooling, nothing to deploy.
+
+- `backtest/experiments/origin_known_fills.py` — backtest tool for the new handling of not-yet-known consumption (see Changed). It runs the walk-forward with the change on and off, scores the two against each other, and can show which of the two reproduces a captured live forecast. It does not touch the running app.
+
+- `backtest/hourly_shape.py` — read-only backtest that decides whether ha-energy-manager should split each 3 h load block across its hours by the hourly forecast shape instead of evenly. It replays live predict captures at a 24 h lead against actuals and passes only if the shaped split's hourly error is at least 3 % lower over at least 14 days. First run (31 days): 2.1 % lower, so the gate fails and em keeps the even split.
+
+- `apps/energy_forecast/energy_forecast.py` — New sensor `sensor.energy_forecast_hourly` (MQTT mode: `sensor.ha_energy_forecast_hourly`) with the model's hourly forecast for the next 48 hours, for energy-management systems and hourly tariff planning. Its state is the time the forecast was made (`device_class: timestamp`, no unit); the `forecast` attribute holds one `{start, kwh}` record per hour, with `start` carrying its UTC offset. On the spring-forward day the non-existent 02:00 has no record; on the fall-back day the single 02:00 value is the first 02:00. The values come from the existing forecast, so no extra model work runs, and existing sensors are unchanged. In MQTT mode, discovery payloads now leave out `unit_of_measurement` for sensors without a unit. The README has a new "Hourly forecast" section, including how to exclude the sensor from the recorder.
+
+### Changed
+
+- `apps/energy_forecast/model.py`, `apps/energy_forecast/const.py` — **Forecasts change with this update.** For hours ahead, the model needs recent consumption that has not happened yet. Until now it was given placeholders: averages for the same hour of the last week, and a 24 h variability that shrank to zero. On cold days this pushed the forecast about 19 % too high. Now the variability is held at its current value, and the recent-consumption inputs follow the forecast itself, hour by hour. In a 28-day backtest (November/December) the mean daily error fell from 4.6 to 2.5 kWh and the cold-day bias from +19 % to +4 %. Forecasts are usually lower on cold days and sometimes higher. The daytime window (09–18 h) gets slightly worse: its error rises by 0.1 to 0.2 kWh per day, and by about 0.3 kWh in the colder second half of the backtest. Very high-load days (30 kWh and more) can come out too low. The P10/P90 bands use the same inputs and are slightly narrower, so they contain the actual hour less often: 67 % of hours in the backtest, before 73 %. No retrain or configuration change is needed. To go back to the old behaviour, set `ORIGIN_KNOWN_FILLS = False` in `const.py`.
+
+- `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
+
+- `apps/energy_forecast/model.py` — the `lag_24h … NaN values` WARNING no longer fires on every prediction. Of the 48 horizon rows, 24 look up `lag_24h` in the future and are NaN by construction; the warning now counts only NaNs beyond those and fires when more than half of the remaining rows are missing (a real gap in `recent_actuals`). It is also logged once per distinct NaN count, so a burst of `get_scenario` calls (EM's legionella candidate walk scores up to 24 hours back-to-back) no longer repeats the identical line. Lags of 48 h and longer behave as before. Log-only, no change to predictions.
+
+### Fixed
+
+- `backtest/em_score.py` — the EM-rule shadow scorer no longer refuses a window only because older shadow rows outside it were made by an earlier version of the arm code. It now applies `--since` first and checks that the rows left share one arm code. Before, every reading since 2026-12-03 stopped with `rows come from different arm code`. New option `--origin-since` (local time, inclusive) also leaves out forecast runs issued before a given time. Use it after a ship: runs from before the ship look 48 h ahead and would otherwise be scored as if they came from the new code. Backtest tooling, nothing to deploy.
+
+- `apps/energy_forecast/model.py`, `apps/energy_forecast/clustering.py`, `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/capture.py` — **a part of the saved model that cannot be loaded is no longer ignored.** Packages that are not pinned can change on any restart, and a new scikit-learn version may not read the old model files. Until now the daily-pattern part could go missing this way without a log line, and the forecast ran without it until the next retrain. For the main model the same error would have stopped the app from starting.
+  - Every part that fails to load is logged as a warning.
+  - The app retrains at startup when a part is missing, or when scikit-learn or LightGBM changed since the last training (major or minor version), even if the last retrain was less than 6 hours ago. If that does not help, it tries again after an hour, at most three times per start.
+  - While something is missing, or the daily-pattern part loads but cannot predict, Home Assistant shows the notification "HA Energy Forecast: model incomplete". It disappears once the model is complete again.
+  - A rollback (`energy_forecast_rollback_model`) first checks that the archived model can be loaded and otherwise keeps the current one.
+  - No configuration change is needed. The first start after this update does not retrain because of the version check, as older models do not store their versions.
+
+- `backtest/capture_frame.py`, `backtest/audit_features.py` — replays of captured models now stop, or skip the capture and say so, when part of the model cannot be loaded in the current environment. Before, they reported values that live never served.
+
+- `scripts/deploy.py` — the deploy now waits for AppDaemon to come back after the restart instead of exiting right away with "ready in ~2 minutes". It reads the add-on log every 10 s until AppDaemon logs `App initialization complete` after the restart (at most 180 s), then lists ERROR/CRITICAL lines from after the restart (the add-on is shared, so lines may come from ha-energy-manager apps). Prints `AppDaemon started` or `NOT READY after 180s` (exit 0 either way; a slow start is inconclusive), exits 1 on a CRITICAL line. `--no-wait` keeps the old behaviour (restart and exit).
+
 ## [0.12.1] - 2026-12-07
 
 Patch release on top of 0.12.0. Three changes reach the live forecast: the DHW override correction now applies only at the override hour (#122), P10/P90 bands move with a pending override, and a weather-provider outage reuses the last good weather forecast instead of training medians. The app also makes fewer HA history calls (#130). Calibrated bands (#121) and `KEEP_NAN_LAG_ROWS` (#123) ship switched **off**. Most entries below are offline backtest and operator tooling that does not touch the running app.

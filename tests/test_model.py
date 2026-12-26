@@ -138,7 +138,8 @@ class TestRollingFeaturesVaryByHour:
         vals = result["rolling_mean_7d"].dropna()
         assert vals.nunique() > 1, "rolling_mean_7d is flat — scalar-broadcast bug still present"
 
-    def test_rolling_std_24h_is_not_flat(self):
+    def test_rolling_std_24h_is_not_flat(self, monkeypatch):
+        monkeypatch.setattr("energy_forecast.model.ORIGIN_KNOWN_FILLS", False)  # on: held flat by design
         actuals = _make_actuals(200, noise=1.0)
         result = _add_lag_and_rolling_prediction(_make_future_df(), actuals)
         vals = result["rolling_std_24h"].dropna()
@@ -6421,6 +6422,7 @@ class TestRegimeGolden:
         return m, forecast_df, X
 
     def test_golden_regime_kwh_and_predictions(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("energy_forecast.model.ORIGIN_KNOWN_FILLS", False)  # golden recorded with the old fills
         m, forecast_df, X = self._train_and_prepare(tmp_path, monkeypatch)
         pred = m.predict(forecast_df, live_temp=10.0)["predicted_kwh"].to_numpy()
         pred_prepared = m.predict(
@@ -6715,7 +6717,12 @@ def _make_hod_actuals(n_hours: int = 168) -> pd.DataFrame:
 
 class TestHodLagFill:
     """NaN positions in short lag features (lag < 48h) should be filled with the
-    7-day per-hour-of-day mean from recent_actuals, not the flat training median."""
+    7-day per-hour-of-day mean from recent_actuals, not the flat training median.
+    With ORIGIN_KNOWN_FILLS on this is only the fallback, so the class runs with it off."""
+
+    @pytest.fixture(autouse=True)
+    def _old_fills(self, monkeypatch):
+        monkeypatch.setattr("energy_forecast.model.ORIGIN_KNOWN_FILLS", False)
 
     def test_hod_fill_uses_recent_mean_not_global_median(self, tmp_path):
         """lag_1h[h=1] must be filled with the HOD mean from recent_actuals, not the
@@ -7604,6 +7611,8 @@ class TestKeepNanLagRows:
     def test_flag_off_matches_golden(self, tmp_path, monkeypatch, caplog):
         import json
 
+        monkeypatch.setattr("energy_forecast.model.ORIGIN_KNOWN_FILLS", False)  # golden recorded with the old fills
+
         m, forecast, recent, rows = self._train(tmp_path, monkeypatch, caplog)
         p50 = m.predict(forecast, live_temp=10.0, recent_actuals=recent)["predicted_kwh"].to_numpy()
         if os.environ.get("REGEN_KEEPLAG_GOLDEN") == "1":
@@ -7665,3 +7674,367 @@ class TestKeepNanLagRows:
         m, *_, rows = self._train(tmp_path, monkeypatch, caplog)
         assert m.engine == "sklearn GBR"
         assert rows == json.loads(self.GOLDEN_PATH.read_text())["rows"]
+
+
+# ── Load health: a model part that cannot be loaded is recorded, never swallowed ──
+
+
+class _Unloadable:
+    """Pickles fine, raises TypeError on load, like a scikit-learn 1.9 forest under 1.10."""
+
+    def __reduce__(self):
+        return (int, (1, 2, 3))
+
+
+def break_part(model_dir: Path, name: str) -> None:
+    """Make ``<model_dir>/<name>`` unloadable, with a valid SHA-256 sidecar if it has one."""
+    import pickle
+
+    from energy_forecast.model import _write_hash
+
+    path = model_dir / name
+    assert path.exists(), f"{name} is not a file of this model"
+    path.write_bytes(pickle.dumps(_Unloadable()))
+    if path.with_suffix(path.suffix + ".sha256").exists():
+        _write_hash(path)
+
+
+def test_version_changes_compares_major_minor_of_model_packages():
+    from energy_forecast.capture import version_changes
+
+    saved = {"sklearn": "1.9.1", "lightgbm": "4.7.0", "numpy": "2.5.4"}
+    current = {"sklearn": "1.10.0", "lightgbm": "4.7.3", "numpy": "3.0.0"}
+    assert version_changes(saved, current) == ["sklearn 1.9.1 -> 1.10.0"]
+    assert version_changes({}, {"sklearn": "1.10.0"}) == []
+    assert version_changes({"lightgbm": "4.7.0"}, {"lightgbm": "missing"}) == ["lightgbm 4.7.0 -> missing"]
+
+
+class TestModelLoadHealth:
+    """load_failures, trained_versions, regime_serve_error and the two lists built from them."""
+
+    PARTS = [
+        ("energy_model.pkl", "model"),
+        ("meta.pkl", "meta"),
+        ("clusterer.pkl", "clusterer"),
+        ("regime_model.pkl", "regime_model"),
+        ("energy_model_q10.pkl", "q10"),
+        ("energy_model_q90.pkl", "q90"),
+    ]
+
+    @staticmethod
+    def _train(m: EnergyForecastModel) -> None:
+        energy, weather = TestAutoKRegimeSelection()._make_regime_train_data(n=24 * 60, n_regimes=3)
+        m.train(energy, weather, outdoor_df=None, weight_halflife_days=0, enable_regimes=True, regime_count=3)
+
+    @pytest.fixture(scope="class")
+    def trained_twice(self, tmp_path_factory):
+        """A model dir with one archive snapshot (a single train() leaves none)."""
+        pytest.importorskip("sklearn")
+        d = tmp_path_factory.mktemp("load_health") / "m"
+        m = EnergyForecastModel(d)
+        self._train(m)
+        self._train(m)
+        return d
+
+    @pytest.fixture
+    def d(self, trained_twice, tmp_path):
+        import shutil
+
+        return Path(shutil.copytree(trained_twice, tmp_path / "m"))
+
+    @staticmethod
+    def _edit_meta(d: Path, **changes) -> None:
+        """Set keys in meta.pkl (None removes the key) and refresh its hash."""
+        import pickle
+
+        from energy_forecast.model import _write_hash
+
+        meta = pickle.loads((d / "meta.pkl").read_bytes())
+        for key, value in changes.items():
+            meta.pop(key, None)
+            if value is not None:
+                meta[key] = value
+        (d / "meta.pkl").write_bytes(pickle.dumps(meta))
+        _write_hash(d / "meta.pkl")
+
+    @staticmethod
+    def _forecast_df() -> pd.DataFrame:
+        ts = pd.date_range(pd.Timestamp.now().floor("1h"), periods=48, freq="1h")
+        cols = {"temp_c": 10.0, "precipitation_mm": 0.0, "sunshine_min": 30.0, "wind_kmh": 10.0}
+        return pd.DataFrame({"timestamp": ts, **cols, "cloud_cover_pct": 50.0, "direct_radiation_wm2": 100.0})
+
+    @pytest.mark.parametrize("file, part", PARTS)
+    def test_unloadable_part_is_recorded_and_logged(self, d, file, part, caplog):
+        break_part(d, file)
+        m = EnergyForecastModel(d)  # must not raise
+        assert m.load_failures[part].startswith("TypeError")
+        assert list(m.load_failures) == [part]
+        assert f"Could not load model part {part} " in caplog.text
+        assert any(part in r for r in m.retrain_reasons())
+        assert any(part in p for p in m.health_problems())
+        assert (m.model is None) == (part in ("model", "meta"))  # never served without its own feature list
+
+    def test_failed_hash_check_is_a_load_failure(self, d):
+        (d / "energy_model.pkl").write_bytes(b"corrupt")  # the sidecar stays
+        m = EnergyForecastModel(d)
+        assert "integrity check failed" in m.load_failures["model"]
+        assert m.model is None
+
+    def test_healthy_model_has_no_reasons(self, d):
+        from energy_forecast.capture import library_versions
+
+        m = EnergyForecastModel(d)
+        assert m.load_failures == {} and m.retrain_reasons() == [] and m.health_problems() == []
+        assert m.trained_versions == library_versions()
+
+    def test_version_change_is_a_reason_but_not_a_problem(self, d, monkeypatch, caplog):
+        from energy_forecast import capture
+
+        now = {**capture.library_versions(), "sklearn": "99.0.0"}
+        monkeypatch.setattr(capture, "library_versions", lambda: now)
+        m = EnergyForecastModel(d)
+        assert len(m.retrain_reasons()) == 1 and "-> 99.0.0" in m.retrain_reasons()[0]
+        assert m.health_problems() == []
+        assert "-> 99.0.0" in caplog.text
+
+    def test_model_saved_before_this_change_is_not_retrained(self, d):
+        self._edit_meta(d, library_versions=None)
+        m = EnergyForecastModel(d)
+        assert m.trained_versions == {} and m.retrain_reasons() == []
+
+    def test_regime_parts_ignored_when_regimes_disabled(self, d):
+        self._edit_meta(d, enable_regimes=False)
+        break_part(d, "regime_model.pkl")
+        m = EnergyForecastModel(d)
+        assert m.retrain_reasons() == [] and m.health_problems() == []
+
+    def test_regime_parts_kept_when_meta_is_unreadable(self, d):
+        break_part(d, "meta.pkl")
+        break_part(d, "regime_model.pkl")
+        assert len(EnergyForecastModel(d).health_problems()) == 2
+
+    def test_retrain_clears_load_failures(self, d):
+        break_part(d, "regime_model.pkl")
+        m = EnergyForecastModel(d)
+        assert m.load_failures
+        self._train(m)
+        assert m.load_failures == {} and EnergyForecastModel(d).load_failures == {}
+
+    def test_failed_quantile_fit_keeps_the_load_failure(self, d, monkeypatch):
+        import energy_forecast.model as mm
+
+        break_part(d, "energy_model_q10.pkl")
+        m = EnergyForecastModel(d)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("no quantiles")
+
+        monkeypatch.setattr(mm, "_build_quantile_model", boom)
+        self._train(m)
+        assert list(m.load_failures) == ["q10"]  # the broken file is still on disk
+
+    def test_stale_regime_file_is_removed_when_training_yields_none(self, d, monkeypatch):
+        from energy_forecast import clustering
+
+        break_part(d, "regime_model.pkl")
+        m = EnergyForecastModel(d)
+        monkeypatch.setattr(clustering.DailyProfileClusterer, "fit", lambda self, *a, **k: None)
+        self._train(m)
+        assert m.load_failures == {}
+        assert not (d / "regime_model.pkl").exists() and EnergyForecastModel(d).retrain_reasons() == []
+
+    @pytest.mark.parametrize("file", ["energy_model.pkl", "meta.pkl"])
+    def test_rollback_refuses_archive_with_unloadable_main_model(self, d, file, caplog):
+        m = EnergyForecastModel(d)
+        before_model, before_cols = m.model, m.feature_cols
+        before = {p.name: p.read_bytes() for p in d.iterdir() if p.is_file()}
+        break_part(sorted((d / "archive").iterdir())[-1], file)
+        assert m.rollback_model() is False
+        assert m.model is before_model and m.feature_cols == before_cols
+        assert {p.name: p.read_bytes() for p in d.iterdir() if p.is_file()} == before
+        assert any(r.levelname == "ERROR" and file in r.getMessage() for r in caplog.records)
+
+    def test_rollback_with_unloadable_regime_model_is_reported(self, d):
+        m = EnergyForecastModel(d)
+        break_part(sorted((d / "archive").iterdir())[-1], "regime_model.pkl")
+        assert m.rollback_model() is True
+        assert "regime_model" in m.load_failures and m._regime_model is None
+
+    @pytest.mark.parametrize("method", ["predict", "predict_proba"])
+    def test_regime_serve_error_set_and_cleared(self, d, monkeypatch, method):
+        m = EnergyForecastModel(d)
+        assert m._regime_mode == "soft_oof"  # only here does a predict_proba failure change the forecast
+        fc = self._forecast_df()
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        def fail_once():
+            with monkeypatch.context() as mp:
+                mp.setattr(m._regime_model, method, boom)
+                m._prepare_prediction_X(fc, None, None)
+            assert "boom" in m.regime_serve_error
+            assert any("boom" in p for p in m.health_problems())
+            assert m.retrain_reasons() == []
+
+        fail_once()
+        m._prepare_prediction_X(fc, None, None)
+        assert m.regime_serve_error is None and m.health_problems() == []
+        fail_once()
+        m._regime_model = None  # the regime block is skipped
+        m._prepare_prediction_X(fc, None, None)
+        assert m.regime_serve_error is None
+
+    def _break_forest(self, m: EnergyForecastModel) -> None:
+        """The forest unpickled but cannot predict; RegimePredictor catches that itself."""
+        del m._regime_model.model.estimators_
+
+    @pytest.mark.parametrize("mode", ["soft_oof", "hard"])
+    def test_forest_that_loads_but_cannot_predict_is_reported(self, d, mode):
+        m = EnergyForecastModel(d)
+        m._regime_mode = mode
+        self._break_forest(m)
+        _, X = m._prepare_prediction_X(self._forecast_df(), None, None)[:2]
+        assert (X["regime_kwh"] == 0).all()
+        assert "estimators_" in m.regime_serve_error
+        assert any("estimators_" in p for p in m.health_problems())
+
+    def test_missing_weather_is_not_a_model_problem(self, d):
+        """A day without temperatures fails in the forest too, but a retrain would not help."""
+        m = EnergyForecastModel(d)
+        fc = self._forecast_df()
+        fc["temp_c"] = np.nan
+        m._prepare_prediction_X(fc, None, None)
+        assert m.health_problems() == []
+
+    def test_unfitted_regime_predictor_is_not_a_problem(self, d):
+        """Too little history for a regime model is by design, not a fault."""
+        from energy_forecast import clustering
+
+        m = EnergyForecastModel(d)
+        m._regime_model = clustering.RegimePredictor()
+        m._prepare_prediction_X(self._forecast_df(), None, None)
+        assert m.health_problems() == []
+
+
+class TestLagNanWarningRateLimit:
+    """A scenario burst (one get_scenario per candidate hour) must not repeat the identical
+    'lag_24h has N/48 NaN values' WARNING; a changed NaN count warns again."""
+
+    @staticmethod
+    def _call(n_actual_hours: int):
+        import pandas as pd
+        from energy_forecast import model as m
+
+        start = pd.Timestamp("2026-12-21 06:00")
+        future = pd.DataFrame({"timestamp": pd.date_range(start, periods=48, freq="h")})
+        past = pd.date_range(start - pd.Timedelta(hours=n_actual_hours), periods=n_actual_hours, freq="h")
+        actuals = pd.DataFrame({"timestamp": past, "gross_kwh": 1.0})
+        return m._add_lag_and_rolling_prediction(future, actuals)
+
+    @staticmethod
+    def _lag_warnings(caplog):
+        return [r for r in caplog.records if r.levelname == "WARNING" and "NaN values" in r.getMessage()]
+
+    def test_repeated_identical_gap_warns_once(self, caplog):
+        import logging
+
+        from energy_forecast import model as m
+
+        m._LAG_NAN_LAST_WARNED.clear()
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            for _ in range(5):
+                self._call(24)
+        warned = self._lag_warnings(caplog)
+        assert len(warned) == len({w.getMessage() for w in warned}) >= 1
+
+    def test_changed_nan_count_warns_again(self, caplog):
+        import logging
+
+        from energy_forecast import model as m
+
+        m._LAG_NAN_LAST_WARNED.clear()
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call(24)
+            first = len(self._lag_warnings(caplog))
+            self._call(24)
+            assert len(self._lag_warnings(caplog)) == first
+            self._call(12)
+            assert len(self._lag_warnings(caplog)) > first
+
+
+class TestLagNanStructuralThreshold:
+    """lag_24h is structurally NaN for 24 of the 48 horizon rows; only a real gap may warn."""
+
+    @pytest.fixture(autouse=True)
+    def _clear_warned(self):
+        from energy_forecast import model as m
+
+        m._LAG_NAN_LAST_WARNED.clear()
+        yield
+        m._LAG_NAN_LAST_WARNED.clear()
+
+    @staticmethod
+    def _actuals(missing_hours: int):
+        start = pd.Timestamp("2026-12-21 06:00")
+        ts = pd.date_range(end=start - pd.Timedelta(hours=1 + missing_hours), periods=400, freq="h")
+        return pd.DataFrame({"timestamp": ts, "gross_kwh": [float(i) for i in range(400)]})
+
+    @classmethod
+    def _call_gap(cls, missing_hours: int, n_future: int = 48):
+        from energy_forecast import model as m
+
+        start = pd.Timestamp("2026-12-21 06:00")
+        future = pd.DataFrame({"timestamp": pd.date_range(start, periods=n_future, freq="h")})
+        return m._add_lag_and_rolling_prediction(future, cls._actuals(missing_hours))
+
+    @staticmethod
+    def _warned(caplog, lag_name):
+        return [r for r in caplog.records if r.levelname == "WARNING" and lag_name in r.getMessage()]
+
+    def test_one_missing_hour_is_silent(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call_gap(1)
+        assert not [r for r in caplog.records if r.levelname == "WARNING" and "NaN values" in r.getMessage()]
+
+    def test_gap_at_threshold_silent_above_warns(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call_gap(12)
+            assert self._warned(caplog, "lag_24h") == []
+            self._call_gap(13)
+        assert len(self._warned(caplog, "lag_24h")) == 1
+
+    def test_real_gap_warns_once(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            for _ in range(3):
+                self._call_gap(24)
+        assert len(self._warned(caplog, "lag_24h")) == 1
+        assert len(self._warned(caplog, "lag_48h")) == 0  # excess 24 is not above the old 24 threshold
+
+    def test_lag_48_gap_below_old_threshold_silent(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call_gap(20)
+        assert self._warned(caplog, "lag_48h") == []
+        assert len(self._warned(caplog, "lag_24h")) == 1
+
+    def test_short_horizon_no_warning_no_exception(self, caplog):
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="energy_forecast"):
+            self._call_gap(0, n_future=12)
+        assert not [r for r in caplog.records if r.levelname == "WARNING" and "NaN values" in r.getMessage()]
+
+    def test_lag_columns_unchanged(self):
+        out = self._call_gap(5)
+        actuals = self._actuals(5)
+        series = actuals.set_index(pd.to_datetime(actuals["timestamp"]))["gross_kwh"].sort_index()
+        expected = series.reindex(out["timestamp"] - pd.Timedelta(hours=24)).values
+        np.testing.assert_array_equal(out["lag_24h"].values, expected)

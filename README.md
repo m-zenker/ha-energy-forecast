@@ -5,8 +5,8 @@
 
 *Know your electricity bill before the day begins.*
 
-![Version](https://img.shields.io/badge/version-v0.12.1-blue)
- ![License](https://img.shields.io/badge/license-MIT-green) ![Tests](https://img.shields.io/badge/tests-1927%20passing-brightgreen) ![AppDaemon](https://img.shields.io/badge/AppDaemon-4.x-orange)
+![Version](https://img.shields.io/badge/version-v0.12.2-blue)
+ ![License](https://img.shields.io/badge/license-MIT-green) ![Tests](https://img.shields.io/badge/tests-2106%20passing-brightgreen) ![AppDaemon](https://img.shields.io/badge/AppDaemon-4.x-orange)
 
 Plan EV charging, avoid bill surprises, and know your daily energy use before the day starts — using a two-stage machine-learning model trained on *your own* historical grid-import data and local weather. The system identifies your household's "daily regimes" (e.g. Workday vs. Home Office) to provide a stable baseline, then fine-tunes hourly predictions based on real-time weather and lags.
 
@@ -276,6 +276,8 @@ This configuration is also available as [`ha_appdaemon_config.yaml`](ha_appdaemo
 | `holidays` ≥ 0.46 | Swiss public holiday feature |
 | `scikit-learn` ≥ 1.4.0 | Required — GBR fallback engine + Daily Regime Clustering |
 | `lightgbm` ≥ 4.7.0, < 5.0 | Optional — primary engine; uses the `eval_X`/`eval_y` fit API (replaces deprecated `eval_set`) |
+
+Unpinned packages can change on any restart. The app retrains at startup when scikit-learn or LightGBM changed to another major or minor version, or when a part of the saved model cannot be loaded. To avoid the change, pin exact versions in `python_packages`, e.g. `scikit-learn==1.10.0`.
 
 ---
 
@@ -576,6 +578,49 @@ All sensors have `unit_of_measurement: kWh` and carry `attribution`, `model_engi
 | `sensor.energy_forecast_next_3h` | Predicted consumption for the next 3 hours |
 | `sensor.energy_forecast_today` | Total for today (midnight to midnight): actuals for elapsed hours + forecast for remaining hours. Attributes: `shap_top_features` (top driving features), `shap_narrative` (human-readable explanation, e.g. "Mainly driven by: current outdoor temperature; yesterday's same-hour consumption"; per-appliance sub-sensor features read like "last week's dishwasher consumption"). `shap_top_features` keeps the raw column names. |
 | `sensor.energy_forecast_tomorrow` | Predicted total for tomorrow |
+| `sensor.energy_forecast_hourly` | Hourly forecast for the next 48 hours (MQTT mode: `sensor.ha_energy_forecast_hourly`). State: the time the forecast was made. Attribute `forecast`: one record per hour. See [Hourly forecast](#hourly-forecast). |
+
+### Hourly forecast
+
+`sensor.energy_forecast_hourly` exposes the model's hourly forecast for energy-management systems and tariff
+planning. Its state is the time the forecast was made (`device_class: timestamp`); it changes every hourly
+update, so automations can trigger on it.
+
+```yaml
+forecast:              # chronological; normally 48 records
+  - start: "2026-12-08T14:00:00+01:00"   # each record covers start .. start + 1 h
+    kwh: 0.412
+  - start: "2026-12-08T15:00:00+01:00"
+    kwh: 0.398
+history:               # chronological; the last 48 complete hours
+  - start: "2026-12-08T13:00:00+01:00"
+    forecast_day_ahead: 0.385            # first stored forecast for this hour, made at most 25 h ahead
+    actual: 0.402                        # measured consumption
+history_basis: target
+```
+
+- **Join by `start`, never by list position.** On the spring-forward day the non-existent 02:00 has no record
+  (47 records), so a positional list shifts by one hour. On the fall-back day the model's single 02:00 value
+  is the first 02:00 (`+02:00`); the second 02:00 has no record.
+- The first record is a full-hour value for the hour that has already started (the same hour as `next_1h`).
+- Values are the EV-free baseline (and exclude the sub-meters in `baseline_mode`), not total house load.
+- Values are median-like: summed hourly values undercount energy by about 5–7 %.
+- `history` compares the stored forecast with the measured consumption. A value that is missing is `null`, and an
+  hour without both values has no record. `actual` is on the same basis as the forecast (without EV charging and,
+  in `baseline_mode`, without the sub-meters). `history_basis: raw` means that the app still has to convert older
+  measurements to this basis; until then, every `actual` is `null`.
+- No hourly bands are published. Bands derived from the 3-hour block ratios understate the spread of a
+  single hour.
+- Recorder: about 7 KB of attributes per update (~160 KB/day, ~1.6 MB at the default 10-day purge).
+  Consumers that read the live state (like `ha-energy-manager`) are unaffected if you exclude it:
+
+```yaml
+recorder:
+  exclude:
+    entities:
+      - sensor.energy_forecast_hourly       # native mode
+      - sensor.ha_energy_forecast_hourly    # MQTT mode
+```
 
 ### Prediction intervals (calibrated 80% coverage)
 
@@ -713,6 +758,8 @@ fetch_forecast()  [SRG-SSR → Open-Meteo fallback]
 When `sub_energy_sensors` is configured, each sub-sensor adds four features: `lag_24h` (same hour yesterday), `lag_168h` (same hour last week, requires ≥ 268 rows of sub-sensor history), `{prefix}_active_24h` (was the appliance active in the past 24 h?), and `{prefix}_runs_7d` (how many on/off cycles in the past 7 days).
 
 Lag features are dynamically enabled as history grows — short-horizon lags (`lag_1h` etc.) activate at ≥ 101 rows; the full autoregressive feature set is active at ≥ 436 rows (≈ 18 days).
+
+Beyond the hours that are already measured, the short-horizon lags follow the model's own forecast hour by hour, and the 24 h std is held at its value at the time of the forecast.
 
 ### Input capture (diagnostics)
 
@@ -1229,6 +1276,7 @@ All sensors are registered at startup. The 6 prediction-interval sensors (`*_low
 | Sensor group | Count |
 |---|---|
 | Forecast totals (`next_1h`, `next_3h`, `today`, `tomorrow`) | 4 |
+| Hourly forecast (`hourly`) | 1 |
 | 3-hour blocks (today + tomorrow) | 16 |
 | EV actuals (`ev_today`, `ev_yesterday`) | 2 |
 | Model diagnostics (`mae`, `mae_7d`, `mae_30d`, `relative_mae_7d`, `relative_mae_30d`) | 5 |
@@ -1236,7 +1284,7 @@ All sensors are registered at startup. The 6 prediction-interval sensors (`*_low
 | Anomaly detection (`unusual_consumption`) | 1 |
 | Thermal pressure (`thermal_pressure_net`) | 1 |
 | Prediction intervals (`*_low`/`*_high`) | 6 (lazy) |
-| **Total** | **36** |
+| **Total** | **37** |
 
 ### Availability
 

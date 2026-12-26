@@ -17,7 +17,7 @@ def _stub(path: Path, body: str) -> str:
     return str(path)
 
 
-def _call(tmp_path, pull="exit 0", run="exit 0"):
+def _call(tmp_path, pull="exit 0", run="exit 0", guard="exit 0"):
     data = tmp_path / "data"
     (data / "captures").mkdir(parents=True, exist_ok=True)
     env = {
@@ -25,22 +25,56 @@ def _call(tmp_path, pull="exit 0", run="exit 0"):
         "SHADOW_DATA": str(data),
         "SHADOW_PULL": _stub(tmp_path / "pull", f'echo pulled >> "{tmp_path}/calls"; {pull}'),
         "SHADOW_RUN": _stub(tmp_path / "run", f'echo "ran $*" >> "{tmp_path}/calls"; {run}'),
+        "SHADOW_GUARD": _stub(tmp_path / "guard", f'echo "guard $*" >> "{tmp_path}/calls"; {guard}'),
     }
     res = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=60)
     calls = (tmp_path / "calls").read_text().splitlines() if (tmp_path / "calls").exists() else []
     return res, calls, data
 
 
-def test_success_pulls_then_runs(tmp_path):
+def _ran(calls: list[str]) -> list[str]:
+    return [c for c in calls if c.startswith("ran ")]
+
+
+def test_success_pulls_checks_runs_then_reports(tmp_path):
     res, calls, data = _call(tmp_path)
-    assert res.returncode == 0 and calls[0] == "pulled"
-    assert calls[1] == f"ran run {data}/captures --out {data}/backtest/shadow --pull-exit 0"
-    assert len(list((data / "backtest/shadow/log").glob("*.log"))) == 1
+    (log,) = (data / "backtest/shadow/log").glob("*.log")
+    assert res.returncode == 0
+    assert calls == [
+        "pulled",
+        f"guard check {data}/captures",
+        f"ran run {data}/captures --out {data}/backtest/shadow --pull-exit 0",
+        f"guard report 0 {log}",
+    ]
+
+
+def test_version_mismatch_skips_run(tmp_path):
+    res, calls, data = _call(tmp_path, guard='[ "$1" = check ] && echo "sklearn 2 -> 1" && exit 3; exit 0')
+    assert res.returncode == 3 and not _ran(calls)
+    assert any(c.startswith("guard report 3 ") for c in calls)
+    assert "sklearn 2 -> 1" in next((data / "backtest/shadow/log").glob("*.log")).read_text()
+
+
+def test_guard_crash_does_not_block_run(tmp_path):
+    res, calls, _ = _call(tmp_path, guard="exit 1")
+    assert res.returncode == 0 and len(_ran(calls)) == 1
+
+
+@pytest.mark.parametrize("pull, run, code", [("exit 7", "exit 0", 1), ("exit 0", "exit 2", 2), ("exit 0", "exit 0", 0)])
+def test_exit_code_is_reported(tmp_path, pull, run, code):
+    res, calls, _ = _call(tmp_path, pull=pull, run=run)
+    assert any(c.startswith(f"guard report {code} ") for c in calls) and res.returncode == code
+
+
+def test_report_output_is_logged(tmp_path):
+    _, _, data = _call(tmp_path, guard="echo guard-output-$1")
+    text = next((data / "backtest/shadow/log").glob("*.log")).read_text()
+    assert text.index("guard-output-check") < text.index("done: pull 0, run 0") < text.index("guard-output-report")
 
 
 def test_failed_pull_still_runs_and_is_reported(tmp_path):
     res, calls, data = _call(tmp_path, pull="exit 7")
-    assert res.returncode == 1 and calls[1].endswith("--pull-exit 7")
+    assert res.returncode == 1 and _ran(calls)[0].endswith("--pull-exit 7")
     assert "pull failed" in next((data / "backtest/shadow/log").glob("*.log")).read_text()
 
 
