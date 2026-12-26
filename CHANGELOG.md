@@ -30,6 +30,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `backtest/livetemp.py` — offline test of a live outdoor temperature (#134): replays the stored forecasts with the first hours of the temperature moved towards a weather station, and judges them by a rule fixed beforehand. Not part of the app; forecasts do not change.
+
 - `apps/energy_forecast/energy_history_backfill.py` — new setting `cache_path` for the import tool. Use the same value as in the main app; before, the imported history went to the default place and was not used.
 
 ### Fixed
