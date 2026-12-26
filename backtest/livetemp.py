@@ -28,6 +28,7 @@ import pandas as pd
 from . import capture_replay as cr
 from . import shadow as sh
 from . import wf_score as ws
+from .capture_frame import CaptureFrame, IncompleteModelError, load_model
 from .env import TZ, frozen_now
 
 USED_SINCE = pd.Timestamp("2026-11-15")  # window of the 2026-12-12 estimate: information only
@@ -115,8 +116,6 @@ def _serve(model, payload: dict, tz: str, forecast_df: pd.DataFrame) -> pd.DataF
 
 def replay(root: Path, sidecar: dict, ref: Path, station: pd.Series, init_cache: dict) -> pd.DataFrame:
     """Rows of both arms for one predict capture. Each arm gets a freshly loaded model."""
-    from .capture_frame import load_model
-
     payload, _ = cr._capture_mod().load_capture(root, "predict", sidecar["capture_id"])
     init = cr._model_init_for(root, sidecar.get("last_trained"), init_cache)
     origin = sh._naive_local(payload["now_local"]).floor("h")
@@ -150,7 +149,7 @@ def run(root: Path, out: Path, station: pd.Series, since: pd.Timestamp, part: tu
     """Replay every capture without a rows file. *part* ``(i, n)`` takes every n-th capture, for parallel runs."""
     rows_dir = Path(out) / "rows"
     rows_dir.mkdir(parents=True, exist_ok=True)
-    status: dict = dict(done=0, waiting=0, no_model=0, parity_failed=[], errors={})
+    status: dict = dict(done=0, waiting=0, no_model=0, other_libraries=0, parity_failed=[], errors={})
     cache: dict = {}
     refs: dict = {}
     todo = hourly_captures(cr._capture_mod().list_captures(root, "predict"), since)[part[0] :: part[1]]
@@ -169,6 +168,9 @@ def run(root: Path, out: Path, station: pd.Series, since: pd.Timestamp, part: tu
             continue
         try:
             rows = replay(root, sc, refs[want], station, cache)
+        except IncompleteModelError:  # replay it in the env of its library versions (README, "Library versions")
+            status["other_libraries"] += 1
+            continue
         except Exception as exc:  # noqa: BLE001  one broken capture must not stop the run
             status["errors"][sc["capture_id"]] = f"{type(exc).__name__}: {exc}"
             continue
@@ -258,14 +260,17 @@ def _line(label: str, g: dict) -> str:
 
 
 def report(rows: pd.DataFrame, noise: pd.DataFrame, actuals: pd.Series, daily_temp: pd.Series) -> str:
-    failed = rows.loc[rows["parity"] != "PASS", "origin"].nunique()
+    failed = rows[(rows["parity"] != "PASS") & (rows["origin"] >= FRESH_SINCE)]["origin"].nunique()
     missing = rows.loc[rows["offset"].isna(), "origin"].nunique()
-    lines = [f"origins {rows['origin'].nunique()}, parity FAIL {failed} (left out), no station value {missing}", ""]
-    used = rows[(rows["parity"] == "PASS") & (rows["origin"] >= USED_SINCE) & (rows["origin"] < FRESH_SINCE)]
+    n = rows["origin"].nunique()
+    lines = [f"origins {n}, fresh ones that do not reproduce live {failed} (left out), no station value {missing}", ""]
+    # older app code served part of this window: both arms run on today's code, so the comparison still holds
+    used = rows[(rows["origin"] >= USED_SINCE) & (rows["origin"] < FRESH_SINCE)]
     if not used.empty:
         per = intraday(ws.attach_actuals(used, actuals, daily_temp))
         big = per["offset"].abs() > MISS_C
-        lines.append(f"used window {USED_SINCE:%m-%d}..{FRESH_SINCE - pd.Timedelta(days=1):%m-%d}, information only")
+        last = FRESH_SINCE - pd.Timedelta(days=1)
+        lines.append(f"used window {USED_SINCE:%m-%d}..{last:%m-%d}, information only (today's app code)")
         lines += [_line("  all", gain(per)), _line(f"  offset > {MISS_C:g} °C", gain(per[big])), ""]
     if not (rows["origin"] >= FRESH_SINCE).any():
         return "\n".join([*lines, "fresh window: no origins yet"])
@@ -307,8 +312,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         status = run(args.captures_dir, args.out, station, USED_SINCE, tuple(args.part))
         print(json.dumps(status, indent=1))
         return 1 if status["errors"] else 0
-    from .capture_frame import CaptureFrame
-
     rows = sh.load_rows(args.out)
     if rows.empty:
         print("no rows: run first")

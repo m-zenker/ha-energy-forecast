@@ -8,6 +8,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `backtest/livetemp.py` — offline test of a live outdoor temperature (#134): replays the stored forecasts with the first hours of the temperature moved towards a weather station, and judges them by a rule fixed beforehand. Not part of the app; forecasts do not change.
+
 ## [0.12.2] - 2026-12-26
 
 Better forecasts on cold days and a new hourly forecast sensor. The model no longer uses placeholder averages for recent consumption that has not happened yet; in a 28-day backtest on one house in November and December, the mean daily error fell from 4.6 to 2.5 kWh. `sensor.energy_forecast_hourly` gives you the next 48 hours, hour by hour, for tariff planning and energy-management systems. The app also notices when part of the saved model cannot be loaded, for example after a package update, and trains again. Entries marked as backtest tooling do not touch the running app.

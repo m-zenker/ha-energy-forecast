@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from backtest import livetemp as lt
+from backtest.capture_frame import IncompleteModelError
 
 ORIGIN = pd.Timestamp("2026-12-20 11:00")
 
@@ -68,6 +69,37 @@ def test_first_capture_of_the_hour_without_a_retrain():
         pd.Timestamp("2026-12-20"),
     )
     assert [s["capture_id"] for s in got] == ["b", "d"]
+
+
+def test_run_counts_models_from_other_libraries_and_waits_for_station_values(tmp_path, monkeypatch):
+    def sc(cid, ts):
+        return dict(capture_id=cid, ts_utc=ts, last_trained="m")
+
+    class Captures:
+        @staticmethod
+        def list_captures(root, kind):
+            return [
+                sc("ok", "2026-12-20T09:01:00+00:00"),
+                sc("old", "2026-12-20T10:01:00+00:00"),
+                sc("broken", "2026-12-20T11:01:00+00:00"),
+                sc("early", "2026-12-20T13:01:00+00:00"),  # 14:01 local, station values end with hour 12
+            ]
+
+    def replay(root, sidecar, ref, station, cache):
+        if sidecar["capture_id"] == "old":
+            raise IncompleteModelError("saved by another scikit-learn")
+        if sidecar["capture_id"] == "broken":
+            raise ValueError("boom")
+        return pd.DataFrame(dict(origin=[ORIGIN], parity=["PASS"]))
+
+    monkeypatch.setattr(lt.cr, "_capture_mod", lambda: Captures)
+    monkeypatch.setattr(lt.cr, "reference_dir_for", lambda root, sidecar: tmp_path)
+    monkeypatch.setattr(lt, "replay", replay)
+    station = _station(1.0, pd.Timestamp("2026-12-20 12:00"))
+    status = lt.run(tmp_path, tmp_path / "out", station, pd.Timestamp("2026-12-20"))
+    assert (status["done"], status["other_libraries"], status["waiting"]) == (1, 1, 1)
+    assert list(status["errors"]) == ["broken"]
+    assert [p.stem for p in (tmp_path / "out" / "rows").iterdir()] == ["ok"]
 
 
 # ── decision rule ────────────────────────────────────────────────────────────
@@ -167,6 +199,11 @@ def test_report_shows_the_used_window_and_the_verdict():
     text = _report(pd.concat([used, _rows(days=30)], ignore_index=True))
     assert "information only" in text
     assert text.splitlines()[-1] in ("PASS", "FAIL")
+
+
+def test_used_window_does_not_need_parity():
+    used = _rows(days=3, start=lt.USED_SINCE).assign(parity="FAIL")
+    assert "72 origins" in _report(used)
 
 
 def test_report_leaves_out_origins_without_parity():

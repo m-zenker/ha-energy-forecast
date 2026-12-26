@@ -242,6 +242,30 @@ PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m bac
   | 1 (capture or pull failed), 3 (versions), 137 (out of memory), other | creates `hef_shadow` |
   | 2 (base did not reproduce live) | creates `hef_shadow_parity`, which only you dismiss |
 
+## Live outdoor temperature (#134)
+
+`backtest/livetemp.py` serves every hourly predict capture twice with the model that served it live: as captured, and
+with the first hours of `temp_c` moved towards a weather station (full offset for leads 0-2, faded out by lead 6). No
+training, so it is separate from the shadow runner and leaves its arm-code hash alone.
+
+```bash
+D=/home/jovyan/work/ha-energy-forecast/data
+PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast/bin/python -m backtest.livetemp \
+    fetch $D/backtest/livetemp/station.csv --entity <station temperature sensor>      # EM_HA_TOKEN, read-only
+PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m backtest.livetemp \
+    run $D/captures --station $D/backtest/livetemp/station.csv --out $D/backtest/livetemp
+PYTHONPATH=apps:. /home/jovyan/my_envs/ha-energy-forecast-live/bin/python -m backtest.livetemp \
+    report $D/captures --out $D/backtest/livetemp --shadow $D/backtest/shadow
+```
+
+- `run` only does captures without a rows file, about 2 s each. `--part 0 3`, `1 3`, `2 3` split it over three processes.
+  Run it before an app change ships: later code may no longer reproduce older captures. `other_libraries` counts
+  captures that need another env (see "Library versions").
+- The app changed on 2026-12-10 (#123), so earlier captures do not reproduce live. The report shows that window for
+  information only.
+- `report` judges origins from 2026-12-13 on by the rule fixed in
+  `docs/superpowers/plans/2026-12-26-134-livetemp-replay.md`. It withholds their error figures until 28 days are in.
+
 ## Library versions
 
 The live add-on, the replay env (`ha-energy-forecast-live`), the test env and CI use the same scikit-learn and LightGBM
