@@ -184,7 +184,7 @@ Day band (RSS of calibrated blocks): interval score 34.5 → 13.8, width 34 → 
 
 ### #134 — Wire the Live Outdoor Temperature Into the Forecast (added 2026-12-12)
 
-**Priority:** Low. **Status:** estimated 2026-12-12. Timing (owner 2026-12-12): a `livetemp` shadow arm after the 12-25 readings (check C-2026-12-25-HEF-134), at least 4 weeks of shadow days, verdict about early February 2027; ship only after v1.0 and the higher-value queue (`droptp_nb`, keep-NaN-lag flip, `noss` / `hint`).
+**Priority:** Low. **Status:** test running, verdict due 2027-01-11 (check C-2026-12-25-HEF-134). Built 2026-12-26 as an offline replay (`backtest/livetemp.py`, plan `docs/superpowers/plans/2026-12-26-134-livetemp-replay.md`) instead of the shadow arm planned on 2026-12-12: the arm needs no training, and the station's hourly history covers the stored captures. Judged on fresh days from 2026-12-13 by a rule fixed beforehand. Used window 2026-11-15..12-12 with the real station (information only): 3 h MAE over 0–5 h −2.7 %, −16.6 % where station and forecast differ by more than 2 °C. Ship only after v1.0 and the higher-value queue (`droptp_nb`, keep-NaN-lag flip).
 
 **Source:** 2026-12-12 bias investigation. `_retrain` passes `outdoor_df=None` (since v1.0.0), so `outdoor_temp_live` / `temp_bias` are never trained. The bias-fade blend (`_build_prediction_temp_df`, `SENSOR_FULL_TRUST_HOURS` / `SENSOR_BLEND_HOURS`) therefore never runs: replaying capture `20261212T200105Z` with `live_temp` −5 / +5 / None changes the 48 h forecast by exactly 0.0. The configured sensor is also the wrong one. Kermi reads +3.2 °C warm against MeteoSwiss station KOP (`swissweather` integration), Netatmo outdoor +1.0 °C, and Open-Meteo training temperatures sit within 0.1 °C of KOP (`memory/reference_outdoor_temp_sources.md`).
 
@@ -421,4 +421,4 @@ Deferred from #98's final whole-branch review (plan `docs/superpowers/plans/2026
 | 129 | Move open-window detection into `model.py` and decouple `model.py` from `physics.py` | structure only | M | follow-up of physics heating removal (2026-11-16); low |
 | 132 | Weather-provider outage: reuse the last good frame | robustness | — | live since v0.12.1-alpha-6; waits for the first real outage |
 | 133 | Morning setpoint step inflates the 48 h forecast | dawn plan of `ha-energy-manager` | — | **closed, not shipped** (owner 2026-12-26): `noss` FAIL; `droptp_nb` (#120) removes these inputs |
-| 134 | Wire the live outdoor temperature into the forecast | intraday 3 h blocks −1.6 % (−8 % on big temperature misses), day-ahead none | S | low — shadow arm after the 12-25 readings; ships after v1.0 |
+| 134 | Wire the live outdoor temperature into the forecast | intraday 3 h blocks −1.6 % (−8 % on big temperature misses), day-ahead none | S | low — offline replay running, verdict 2027-01-11; ships after v1.0 |
