@@ -1,6 +1,6 @@
 # Forecast Accuracy Roadmap
 
-Current: **main v0.12.2** (2026-12-26) · **dev v0.12.2-alpha-7** (2026-12-21) · last full review 2026-12-24 · finished items and older status notes: [`docs/roadmap/completed.md`](docs/roadmap/completed.md) · versions: `CHANGELOG.md`
+Current: **main v0.12.2** (2026-12-26) · **dev v0.13.0-alpha-1** (2026-12-26) · last full review 2026-12-24 · finished items and older status notes: [`docs/roadmap/completed.md`](docs/roadmap/completed.md) · versions: `CHANGELOG.md`
 
 ---
 
@@ -17,7 +17,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 | 9a | #123 item 3 holdout: KEEP, EXTEND or ROLLBACK (C-123-HEF-2) | done 2026-12-26 | **KEEP** (14 days: score 7.91 kWh, bias −4.4 %, better than fills off on all six measures); live since v0.12.2-alpha-3 (2026-12-10); no-harm check January to March 2026 PASS (bias −3.7 % vs −6.8 %) |
 | 9 | Shadow arms re-scored on top of the fills with the **EM decision rule** (`backtest/README.md`): `droptp_nb` (#120, C-123-HEF-4), then `noss` (#133) and `hint` (#106) (C-2026-12-25-HEF-RESCORE), regime-fix arms (C-2026-12-25-HEF-REGIME). At most one PASS arm is planned, in its own window | right after 9a | on the old code every arm failed (2026-12-10: `droptp_nb` 7.76, `noss` 9.05, `hint` 9.68 kWh); **2026-12-26, 14 new days on the fills:** `droptp_nb` PASS (6.19; live captures 8.43), `noss` FAIL (9.57), `hint` FAIL (8.47); regime arms 12 of 14 days, INCONCLUSIVE (`dnb_nogate` leads, 6.14 vs `droptp_nb` 6.66), final reading from 2026-12-29 |
 | 8 | Read the cold-day gate again after the fills: `python -m backtest.live_gate data --since "2026-12-10 20:06"` (C-123-HEF-3) | from 2026-12-26, at 14 cold days | last formal reading FAIL 2026-12-02 (14 cold days, +21.9 %); 2026-12-26: 7 of 14 cold days, −6.2 % |
-| 16 | **Local review, package 1** (plans 00, 01, 02, 05, 11, 15: settings and entities, units, outages and state files, safe storage) | live by 2026-12-30, after steps 9a and 9 are read | merged into `train/next` 2026-12-26 (8899149), not deployed. A later ship would leave the two-tier test (step 17) without 14 days on the newest code |
+| 16 | **Local review, package 1** (plans 00, 01, 02, 05, 11, 15: settings and entities, units, outages and state files, safe storage) | live by 2026-12-30, after steps 9a and 9 are read | deployed v0.13.0-alpha-1 2026-12-26, awaiting the dawn check (C-2026-12-26-HEF-LR-1-LIVE). Starts a new epoch of the two-tier test (step 17) |
 | 17 | Two-tier daily anchor, holdout B, look 1 (C-2026-12-15-HEF-2TB-1); look 2 only on CONTINUE | about 2027-01-14; look 2 about 2027-02-11 | pre-registered; no other app change between package 1 and look 1 |
 | 12 | #121 block and daily bands: shadow verdict (C-121-HEF-1), then an owner decision on the flip | 2027-01-05 | shadow since v0.12.1-alpha-5 (2026-12-02), `INTERVAL_CALIBRATION_LIVE = False` |
 | 18 | **Local review, later packages**, one forecast-changing package per window: 10 appliance profiles, 03 gaps, 04 weather alignment, then 07 hot-water correction, 14 heating season, 08 charging without a meter, 12 meters, 09 away | after look 1; plan 04 must be live before the clock change 2027-03-28 | built on stacked local branches; plans 13 and 06 not started |
@@ -45,7 +45,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 ## Current Status (as of 2026-12-26)
 
-- **dev:** v0.12.2-alpha-7 (2026-12-21, deployed; lag-NaN warning once per distinct gap, log-only). Awaiting C-2026-12-21-HEF-2 (first legionella candidate walk, about 2026-12-26..28).
+- **dev:** v0.13.0-alpha-1 (2026-12-26, deployed; local review package 1). Awaiting C-2026-12-26-HEF-LR-1-LIVE (dawn) and, for the lag-NaN warning of v0.12.2-alpha-7, C-2026-12-21-HEF-2 (first legionella candidate walk, about 2026-12-26..28).
 - **main:** v0.12.2 (2026-12-26). Version history: `CHANGELOG.md`.
 - **Accuracy:** cold-day gate FAIL 2026-12-02 (+21.9 %); fills live since 2026-12-10. On 12-12 and 12-13 (actual 35 and 31 kWh) the day-ahead forecast was 7 to 10 kWh too low. The replay shows the fills raise the forecast on those days, so they are not the cause; the lead is the regime feature, which was served lower than it was trained (arms in step 9).
 - **Waiting for an event:** #132 (weather-outage frame) has not met a real provider outage yet (C-132-HEF-1); the alert test of the shadow container is deferred by the owner.
