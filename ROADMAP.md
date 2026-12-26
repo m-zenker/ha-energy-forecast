@@ -43,7 +43,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 ---
 
-## Current Status (as of 2026-12-24)
+## Current Status (as of 2026-12-26)
 
 - **dev:** v0.12.2-alpha-7 (2026-12-21, deployed; lag-NaN warning once per distinct gap, log-only). Awaiting C-2026-12-21-HEF-2 (first legionella candidate walk, about 2026-12-26..28).
 - **main:** v0.12.2 (2026-12-26). Version history: `CHANGELOG.md`.
@@ -92,7 +92,7 @@ New gate: pooled cold-day bias within −12 % to +6 % of mean daily consumption,
 
 ### #120 — Drop the Thermal-Pressure Feature Family
 
-**Priority:** Medium. **Status:** flag (`drop_feature_groups`, default off) and shadow tooling (`droptp` / `droptp_nb` arms, `wf_score.shadow_verdict`) shipped alpha-41 (2026-11-15), default off; shadow running since 2026-11-25: the `hef-shadow` container (`python -m backtest.shadow`) logs the frozen `droptp` / `droptp_nb` arms and the other arms every 6 h on live captures, parity PASS, training verified 2026-11-27 (`memory/project_shadow_runner.md`); reading (shadow score + walk-forward) 2026-12-10 or later. Plan: `docs/superpowers/plans/2026-11-14-audit-batch-5-drop-feature-flag.md`. The shadow needs ≥ 14 capture days after 2026-11-25 (earliest 2026-12-10): `droptp` was already scored on 11-08..24 in the over-forecast diagnosis, so those days are no longer a blind holdout (owner, 2026-11-25).
+**Priority:** Medium. **Status:** flag (`drop_feature_groups`, default off) and shadow tooling (`droptp` / `droptp_nb` arms, `wf_score.shadow_verdict`) shipped alpha-41 (2026-11-15), default off; shadow running since 2026-11-25: the `hef-shadow` container (`python -m backtest.shadow`) logs the frozen `droptp` / `droptp_nb` arms and the other arms every 6 h on live captures, parity PASS, training verified 2026-11-27 (`memory/project_shadow_runner.md`); reading 2026-12-26 on 14 new days: `droptp_nb` PASS (live score 8.43 kWh, walk-forward 6.19 kWh, C-123-HEF-4), no app change before look 1. Plan: `docs/superpowers/plans/2026-11-14-audit-batch-5-drop-feature-flag.md`. The shadow needs ≥ 14 capture days after 2026-11-25 (earliest 2026-12-10): `droptp` was already scored on 11-08..24 in the over-forecast diagnosis, so those days are no longer a blind holdout (owner, 2026-11-25).
 
 `thermal_pressure`, `_max`, `_std`, `_cop`, `_net` and `infiltration_pressure`: the served values have about zero correlation with the values later trained on (−0.06 at 24–47 h, −0.03 at 1–5 h), and a 0.4 K projected room deficit moved the 11-14 forecast between 25.0 and 31.4 kWh. Dropping them: hourly +0.2 % (CI −1.0..+1.3) and 3 h −0.4 % pooled over dev; holdout hourly −0.8 %, cold-day bias +0.95 against +1.76; spread of the next-day total across the previous day's four forecasts 1.25 → 0.57 kWh (Sep), 1.41 → 1.33 (Oct), 2.44 → 1.39 (holdout). Not testable on last winter (no climate data then).
 
@@ -178,7 +178,7 @@ Day band (RSS of calibrated blocks): interval score 34.5 → 13.8, width 34 → 
 - Diagnostic only: `noss` (steady deficit 0).
 - Primary metric: the step-origin jump (≤ 50 % of base, other hours ≤ +10 %). Accuracy guard: the step-9 EM decision rule (non-inferior + guardrails).
 
-**Relation to #120 / step 9:** `droptp` / `droptp_nb` remove the whole family. If step 9 (≥ 2026-12-10) adopts one of them, #133 closes unshipped. The R2 reading compares all four arms on the same yardstick. Any #133 fix is forecast-changing and needs its own window.
+**Relation to #120 / step 9:** `droptp` / `droptp_nb` remove the whole family. #133 closed unshipped 2026-12-26. The R2 reading compared all four arms on the same yardstick. Any #133 fix is forecast-changing and needs its own window.
 
 ---
 
