@@ -7,7 +7,6 @@ import logging
 
 import numpy as np
 import pandas as pd
-import pytest
 from energy_forecast import model as model_mod
 from energy_forecast.model import EnergyForecastModel
 
@@ -139,23 +138,6 @@ def test_default_calibration_has_no_heating_keys():
     assert {"Q_base_el", "Q_dhw_daily", "UA_dhw"} <= keys
 
 
-@pytest.fixture
-def _restore_module_loggers():
-    """app.initialize() on a MagicMock app replaces module _LOGGERs with mocks; restore them (same as
-    tests/test_energy_forecast_physics_config.py's autouse fixture) so later caplog tests are unaffected."""
-    from energy_forecast import energy_forecast as ef_module
-    from energy_forecast import ha_data, weather
-
-    modules = (ef_module, ha_data, model_mod, weather)
-    originals = [m._LOGGER for m in modules]
-    try:
-        yield
-    finally:
-        for m, lg in zip(modules, originals):
-            m._LOGGER = lg
-
-
-@pytest.mark.usefixtures("_restore_module_loggers")
 def test_physics_sensors_never_published(tmp_path, monkeypatch):
     from energy_forecast.physics import ThermalPhysicsModel
 
@@ -248,7 +230,6 @@ def _scenario_app(monkeypatch=None):
     return app
 
 
-@pytest.mark.usefixtures("_restore_module_loggers")
 def test_get_scenario_ignores_dhw_schedule():
     app = _scenario_app()
     today = pd.Timestamp("2026-01-16").date().isoformat()
@@ -262,7 +243,6 @@ def test_get_scenario_ignores_dhw_schedule():
     assert first == second
 
 
-@pytest.mark.usefixtures("_restore_module_loggers")
 def test_retired_physics_sensors_cleared_at_startup():
     from unittest.mock import MagicMock
 
@@ -272,6 +252,7 @@ def test_retired_physics_sensors_cleared_at_startup():
 
     app = TestPhysicsMqttDiscoveryRegistration()._make_mqtt_app({})
     app._retire_physics_sensors = EnergyForecast._retire_physics_sensors.__get__(app, type(app))
+    app._mqtt_send = EnergyForecast._mqtt_send.__get__(app, type(app))
     app.call_service = MagicMock()
     app.initialize()
     pubs = [c.kwargs for c in app.call_service.call_args_list if c.args and c.args[0] == "mqtt/publish"]
@@ -285,7 +266,6 @@ def test_retired_physics_sensors_cleared_at_startup():
         assert not any(x in str(p) for x in _PHYSICS_SENSOR_IDS)
 
 
-@pytest.mark.usefixtures("_restore_module_loggers")
 def test_retire_physics_sensors_failure_only_warns():
     from unittest.mock import MagicMock
 
@@ -294,12 +274,11 @@ def test_retire_physics_sensors_failure_only_warns():
     app = MagicMock()
     app._mqtt_discovery_prefix = "homeassistant"
     app._mqtt_namespace = "mqtt"
-    app.call_service.side_effect = RuntimeError("broker down")
+    app._mqtt_send.side_effect = RuntimeError("broker down")
     EnergyForecast._retire_physics_sensors(app)  # must not raise
-    assert app.call_service.call_count == 2
+    assert app._mqtt_send.call_count == 2
 
 
-@pytest.mark.usefixtures("_restore_module_loggers")
 def test_today_attributes_have_no_model_phase(tmp_path, monkeypatch):
     from energy_forecast.physics import ThermalPhysicsModel
 
@@ -315,7 +294,6 @@ def test_today_attributes_have_no_model_phase(tmp_path, monkeypatch):
     assert not hasattr(type(stub), "_model_phase_attr")
 
 
-@pytest.mark.usefixtures("_restore_module_loggers")
 def test_removed_physics_keys_are_ignored(monkeypatch):
     from unittest.mock import MagicMock
 

@@ -10,8 +10,11 @@ agree when every day is complete.
 
 from __future__ import annotations
 
-import numpy as np
-import pandas as pd
+try:
+    import numpy as np
+    import pandas as pd
+except ImportError:  # the app reports it in the setup status
+    np = pd = None
 
 BLOCK_HOURS = 3
 MIN_DAY_HOURS = 22

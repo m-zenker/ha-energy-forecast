@@ -33,12 +33,15 @@ Persistence:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
+import os
 import pickle
 import shutil
 import statistics
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -51,7 +54,7 @@ if TYPE_CHECKING:
 
     from .physics import ThermalPhysicsModel
 
-from . import capture, clustering
+from . import capture, clustering, storage
 from .const import (
     APPLIANCE_HI_PERCENTILE,
     APPLIANCE_MAX_WINDOW_HOURS,
@@ -60,6 +63,7 @@ from .const import (
     DEFICIT_RECOVERY_TAU_H,
     DEFICIT_STEADY_MIN_ROWS,
     DEFICIT_STEADY_WINDOW_H,
+    EV_MIN_CHARGE_KWH,
     HEATING_BUFFER_SMOOTH_H,
     HOLDOUT_FRACTION,
     KEEP_NAN_LAG_ROWS,
@@ -180,8 +184,11 @@ def _droppable_features() -> set[str]:
 
 def _write_hash(path: Path) -> None:
     """Write a SHA-256 sidecar file next to *path*."""
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    path.with_suffix(path.suffix + ".sha256").write_text(digest)
+    _write_sidecar(path, hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def _write_sidecar(path: Path, digest: str) -> None:
+    storage.atomic_write(path.with_suffix(path.suffix + ".sha256"), lambda fh: fh.write(digest.encode()))
 
 
 def _verify_hash(path: Path) -> bool:
@@ -198,10 +205,20 @@ def _verify_hash(path: Path) -> bool:
     return actual == expected
 
 
-def _read_pickle(path: Path) -> Any:
-    """Unpickle *path* after its hash check; raises on any failure."""
+def _check_same_run(path: Path, files: dict[str, str] | None) -> None:
+    """Raise ValueError if *files* (from the metadata, None before it had one) does not list this content.
+
+    A stop between two saves, or a failed one, leaves files of two training runs next to each other.
+    """
+    if files is not None and files.get(path.name) != hashlib.sha256(path.read_bytes()).hexdigest():
+        raise ValueError(f"{path.name} is from another training run")
+
+
+def _read_pickle(path: Path, files: dict[str, str] | None = None) -> Any:
+    """Unpickle *path* after its hash check and _check_same_run(); raises on any failure."""
     if not _verify_hash(path):
         raise ValueError(f"integrity check failed for {path.name}")
+    _check_same_run(path, files)
     with open(path, "rb") as fh:
         return pickle.load(fh)
 
@@ -335,8 +352,6 @@ class EnergyForecastModel:
         self._tau_anchor_ts: pd.Timestamp | None = None
         self._tau_long_anchor_hours: float | None = None
         self._tau_long_anchor_ts: pd.Timestamp | None = None
-        # Solar-compensated thermal pressure from last predict() call
-        self._latest_thermal_pressure_net: float | None = None
         # Features this model was trained without (#120); informational, serving slices by feature_cols
         self._drop_features: tuple[str, ...] = ()
 
@@ -353,6 +368,7 @@ class EnergyForecastModel:
         self._last_regime_info: dict[date, dict] = {}
 
         # Load health: what is missing from the forecast, and which versions trained the model
+        self._files: dict[str, str] = {}  # file name -> SHA-256 of the parts saved by this training run
         self.load_failures: dict[str, str] = {}  # model part -> error, until its file is rewritten
         self.trained_versions: dict[str, str] = {}  # empty for models saved before versions were stored
         self.regime_serve_error: str | None = None  # the last prediction had to do without (part of) the regime model
@@ -367,8 +383,21 @@ class EnergyForecastModel:
         self._model_archive_count: int = model_archive_count
 
         self._load()
+        if self.model is None and self.load_failures:
+            self._load_from_snapshot()
 
     # ── Public API ────────────────────────────────────────────────────────────
+
+    def clone_for_training(self) -> EnergyForecastModel:
+        """Return a copy that train() can change while this one keeps serving forecasts.
+
+        Fitted estimators are shared: a training replaces them, it never changes them.
+        """
+        clone = copy.copy(self)
+        for name, value in self.__dict__.items():
+            if isinstance(value, dict | list | set):
+                setattr(clone, name, copy.copy(value))
+        return clone
 
     def train(
         self,
@@ -395,7 +424,7 @@ class EnergyForecastModel:
         regime_mode: str = "soft_oof",  # "soft_oof": out-of-fold probabilities (#110); "hard": true daily labels
         regime_oof_cv: str = "blocked",  # soft_oof folds: "blocked" (contiguous, default) | "shuffled" (backtest only)
         drop_features: Sequence[str] = (),  # feature names to leave out of the model (#120); default: none
-    ) -> None:
+    ) -> bool:
         """Train/retrain the model on historical data."""
         import numpy as np
         import pandas as pd
@@ -500,11 +529,10 @@ class EnergyForecastModel:
         df = _add_sub_sensor_lags_training(df, sub_sensors_dict)
 
         # ── Appliance signature learning (Stage 3) ──────────────────────────
-        self._appliance_signatures = _learn_appliance_signatures(
+        signatures = _learn_appliance_signatures(
             sub_sensors_dict,
             program_histories=program_histories,
         )
-        self._save_signatures()
 
         # ── Thermal time constant calibration (#55) ──────────────────────────
         if climate_dfs and heating_active_df is not None and not heating_active_df.empty:
@@ -549,7 +577,7 @@ class EnergyForecastModel:
                 if smoothed.notna().any():  # < 3 readings in total -> all NaN -> every row would be dropped
                     heating_buffer_temp_series, smooth_h = smoothed, HEATING_BUFFER_SMOOTH_H
 
-        for prefix, sig in self._appliance_signatures.items():
+        for prefix, sig in signatures.items():
             _LOGGER.info(
                 "Appliance signature | %s | cycles=%d | total=%.2f kWh | peak_hour=%d",
                 prefix,
@@ -557,12 +585,11 @@ class EnergyForecastModel:
                 sig["total_kwh"],
                 sig["peak_hour"],
             )
-        if not self._appliance_signatures and sub_sensors_dict:
+        if not signatures and sub_sensors_dict:
             _LOGGER.info("Appliance signatures: no signatures learned (insufficient cycles in history)")
 
         # ── EV session probability: which hour_of_week slots charge regularly ─
         likely_ev_hours = _compute_likely_ev_hours(energy_df, residual_ev_rows(ev_df))
-        self._likely_ev_hours = likely_ev_hours
 
         # ── Sample weighting for decay (Stage 1.5) ──────────────────────────
         # Calculate hourly weights for all rows in energy_df
@@ -639,11 +666,12 @@ class EnergyForecastModel:
                 hourly_weights = hourly_weights * _down_weight_migration
 
         # ── Daily Regime Clustering (Stage 4) ───────────────────────────────
-        self._enable_regimes = enable_regimes
-        self._regime_count = regime_count
-        self._regime_mode = "hard"
-        self._regime_oof_acc = None
-        self._regime_oof_majority = None
+        # Built in local variables: they replace the ones in use together with the model, so a
+        # retrain that is skipped or fails keeps the day types and fill values in use.
+        new_regime_mode = "hard"
+        new_oof_acc: float | None = None
+        new_oof_majority: float | None = None
+        clusterer, regime_model = self._clusterer, self._regime_model  # kept when regimes are off
         regime_kwh_series = None
 
         if enable_regimes:
@@ -668,9 +696,9 @@ class EnergyForecastModel:
                     sample_weight=daily_weights,
                     ev_day_dates=ev_day_dates,
                 )
-            self._clusterer = clustering.DailyProfileClusterer(n_clusters=_actual_k)
-            self._regime_count = _actual_k
-            labels = self._clusterer.fit(_strip_partial_last_day(energy_df), ev_day_dates=ev_day_dates)
+            clusterer = clustering.DailyProfileClusterer(n_clusters=_actual_k)
+            regime_count = _actual_k
+            labels = clusterer.fit(_strip_partial_last_day(energy_df), ev_day_dates=ev_day_dates)
 
             if labels is not None and not labels.empty:
                 # ── Train Regime Predictor ──
@@ -686,9 +714,9 @@ class EnergyForecastModel:
                     )
                 )
 
-                n_clusters = self._clusterer.centroids.shape[0]
-                self._regime_model = clustering.RegimePredictor()
-                oof = self._regime_model.fit(
+                n_clusters = clusterer.centroids.shape[0]
+                regime_model = clustering.RegimePredictor()
+                oof = regime_model.fit(
                     daily_features, labels, sample_weight=daily_weights, n_clusters=n_clusters, oof_cv=regime_oof_cv
                 )
 
@@ -702,23 +730,30 @@ class EnergyForecastModel:
                     if n_missing:
                         _LOGGER.info("soft_oof regime_kwh: %d labelled days without weather features get 0", n_missing)
                     regime_proba = regime_proba.fillna(0.0)
-                    self._regime_mode = "soft_oof"
+                    new_regime_mode = "soft_oof"
                     _y = labels.reindex(oof.index)
-                    self._regime_oof_acc = float((oof.to_numpy().argmax(axis=1) == _y.to_numpy()).mean())
-                    self._regime_oof_majority = float(_y.value_counts(normalize=True).max())
+                    new_oof_acc = float((oof.to_numpy().argmax(axis=1) == _y.to_numpy()).mean())
+                    new_oof_majority = float(_y.value_counts(normalize=True).max())
                     _LOGGER.info(
                         "Regime classifier out-of-fold accuracy %.2f (majority class %.2f)",
-                        self._regime_oof_acc,
-                        self._regime_oof_majority,
+                        new_oof_acc,
+                        new_oof_majority,
                     )
                 else:
                     regime_proba = clustering.one_hot(labels, n_clusters)
-                regime_rows = clustering.regime_kwh_from_proba(regime_proba, ts_idx, self._clusterer.centroids)
+                regime_rows = clustering.regime_kwh_from_proba(regime_proba, ts_idx, clusterer.centroids)
 
                 regime_kwh_series = pd.Series(regime_rows, index=ts_idx)
+            else:
+                regime_model = None  # the previous one belongs to the previous clusters
 
         # ── Store recent weather tail for prediction-time lag gating ────────
         self._weather_tail = weather_df.sort_values("timestamp").tail(400).reset_index(drop=True).copy()
+
+        # Without any humidity the dropna below would remove every row. On a copy, after the tail
+        # is stored: neither the caller's frame nor the tail may hold the invented value.
+        if "humidity" in weather_df.columns and weather_df["humidity"].isna().all():
+            weather_df = weather_df.assign(humidity=70.0)
 
         # ── Weather / outdoor / calendar features ───────────────────────────
         df = _engineer_features(
@@ -758,8 +793,12 @@ class EnergyForecastModel:
                 sub_sensor_cols.append(f"{prefix}_active_24h")
                 sub_sensor_cols.append(f"{prefix}_runs_7d")
 
+        # A sub-sensor without any history has no columns at all: train without it.
+        sub_sensor_cols = [c for c in sub_sensor_cols if c in df.columns]
+
         base_features = [c for c in _FEATURES_BASE if c not in all_lag_cols] + active_lag_cols + sub_sensor_cols
-        if heating_buffer_temp_series is not None:
+        # All NaN = no reading overlaps the training rows; the dropna below would remove every row.
+        if heating_buffer_temp_series is not None and df["heating_buffer_temp"].notna().any():
             base_features = [*base_features, "heating_buffer_temp"]
         if drop_features:
             base_features = [c for c in base_features if c not in drop_features]
@@ -785,10 +824,10 @@ class EnergyForecastModel:
 
         if len(df) < MIN_TRAINING_ROWS:
             _LOGGER.warning("Only %d clean rows — skipping (need ≥%d)", len(df), MIN_TRAINING_ROWS)
-            return
+            return False
 
         # ── Store medians for NaN-filling at predict time ───────────────────
-        self._feature_medians = {col: float(df[col].median()) for col in feature_cols if col in df.columns}
+        feature_medians = {col: float(df[col].median()) for col in feature_cols if col in df.columns}
 
         # Per-hour-of-week medians for lag and rolling columns (#31).
         # These columns vary significantly by HOW (e.g. lag_24h at Monday 08:00
@@ -807,9 +846,9 @@ class EnergyForecastModel:
             how_med = (
                 df.groupby("hour_of_week")[how_cols].median().to_dict(orient="index")  # {how: {col: median}}
             )
-            self._feature_medians_by_how = how_med
+            feature_medians_by_how = how_med
         else:
-            self._feature_medians_by_how = {}
+            feature_medians_by_how = {}
 
         X = df[feature_cols].astype(float)  # coerce int32/extension types → float64 (sklearn/lgb compat)
         y = df["gross_kwh"].to_numpy(dtype=float)
@@ -970,6 +1009,16 @@ class EnergyForecastModel:
 
         self.model = model
         self.feature_cols = feature_cols
+        self._feature_medians = feature_medians
+        self._feature_medians_by_how = feature_medians_by_how
+        self._likely_ev_hours = likely_ev_hours
+        self._enable_regimes = enable_regimes
+        self._regime_count = regime_count
+        self._regime_mode = new_regime_mode
+        self._regime_oof_acc = new_oof_acc
+        self._regime_oof_majority = new_oof_majority
+        self._clusterer = clusterer
+        self._regime_model = regime_model
         self._drop_features = drop_features
         self._heating_buffer_smooth_h = smooth_h
         self.last_trained = datetime.now()
@@ -980,7 +1029,7 @@ class EnergyForecastModel:
         self._canton = canton
         self._country = country
         self._sub_sensor_prefixes = list(sub_sensors_dict.keys()) if sub_sensors_dict else []
-        self._save()
+        self._save(signatures)
 
         mae_str = f"cv_MAE={cv_mae:.4f}" if cv_mae else (f"holdout_MAE={holdout_mae:.4f}" if holdout_mae else "MAE=n/a")
         _LOGGER.info(
@@ -1020,11 +1069,14 @@ class EnergyForecastModel:
             self._calibrate_intervals(X_cal, y_cal_log)
             self._save_quantile_models()
             self._save_interval_correction()
+            self._save_meta()  # again, now that the band files are complete
             _LOGGER.info("Quantile models trained (q10, q90) — prediction intervals available")
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Quantile model training failed: %s — prediction intervals unavailable", exc)
             self._model_q10 = None
             self._model_q90 = None
+            self._delete_quantile_files()
+        return True
 
     def _prepare_prediction_X(
         self,
@@ -1042,6 +1094,7 @@ class EnergyForecastModel:
         setpoint_off: float | None = None,
         heating_buffer_temp_recent: pd.DataFrame
         | None = None,  # cols: timestamp, heating_buffer_temp — most recent reading(s)
+        now: pd.Timestamp | None = None,  # naive local time of the update; default: the clock
     ):
         """Build the 48-hour feature matrix shared by predict() and predict_intervals().
 
@@ -1052,7 +1105,7 @@ class EnergyForecastModel:
         import pandas as pd
 
         self._last_regime_info = {}
-        now_naive = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
+        now_naive = pd.Timestamp.now(tz=self._timezone).tz_localize(None) if now is None else now
         future_hours = pd.date_range(start=now_naive.floor("1h"), periods=48, freq="1h")
 
         future_df = pd.DataFrame({"timestamp": future_hours, "gross_kwh": np.nan})
@@ -1066,7 +1119,9 @@ class EnergyForecastModel:
             _hod_series = _ra.groupby(_ra["timestamp"].dt.hour)["gross_kwh"].mean().reindex(range(24))
             _hod_means = _hod_series.to_numpy()
 
-        future_df = _add_sub_sensor_lags_prediction(future_df, sub_sensors_recent or {})
+        # A sub-sensor the model was trained with but that is missing now gets the same NaN/0 columns as an empty one.
+        sub_sensors_all = {**dict.fromkeys(self._sub_sensor_prefixes), **(sub_sensors_recent or {})}
+        future_df = _add_sub_sensor_lags_prediction(future_df, sub_sensors_all)
 
         outdoor_pred_df: pd.DataFrame | None = None
         if live_temp is not None and "outdoor_temp_live" in self.feature_cols:
@@ -1127,7 +1182,7 @@ class EnergyForecastModel:
                 # hold the most recent reading flat across the forecast horizon — same "recent" pattern
                 # used for dhw_recent/climate_recent elsewhere in this method
                 latest_val = float(heating_buffer_temp_recent.sort_values("timestamp")["heating_buffer_temp"].iloc[-1])
-            heating_buffer_temp_series = pd.Series(latest_val, index=pd.DatetimeIndex(forecast_df["timestamp"]))
+            heating_buffer_temp_series = pd.Series(latest_val, index=future_hours)
 
         feat_df = _engineer_features(
             future_df,
@@ -1309,15 +1364,6 @@ class EnergyForecastModel:
         X = feat_df[self.feature_cols].fillna(0)
         if ORIGIN_KNOWN_FILLS:  # last: every other feature must be final before the model predicts hour by hour
             X = self._fill_short_lags_recursive(X)
-        # thermal_pressure_net feeds a published sensor even when the model was trained without it (#120):
-        # carry the value on X so predict() can set it whether or not the column is a model feature.
-        if "thermal_pressure_net" in X.columns:
-            _tpn = float(X["thermal_pressure_net"].iloc[0])
-        elif "thermal_pressure_net" in feat_df.columns:
-            _tpn = float(feat_df["thermal_pressure_net"].fillna(0.0).iloc[0])
-        else:
-            _tpn = 0.0
-        X.attrs["thermal_pressure_net"] = _tpn
         return future_hours, X
 
     def _fill_short_lags_recursive(self, X: pd.DataFrame) -> pd.DataFrame:
@@ -1371,7 +1417,7 @@ class EnergyForecastModel:
         heating_buffer_temp_recent: pd.DataFrame | None = None,  # cols: timestamp, heating_buffer_temp
         _prepared: tuple | None = None,
     ) -> pd.DataFrame:
-        """Return 48-hour DataFrame [timestamp (naive), predicted_kwh]."""
+        """Return 48-hour DataFrame [timestamp (naive), predicted_kwh]; 47 hours across the change to summer time."""
         import numpy as np
         import pandas as pd
 
@@ -1396,18 +1442,12 @@ class EnergyForecastModel:
                 setpoint_off=setpoint_off,
                 heating_buffer_temp_recent=heating_buffer_temp_recent,
             )
-        if "thermal_pressure_net" in X.attrs:
-            self._latest_thermal_pressure_net = float(X.attrs["thermal_pressure_net"])
-        elif "thermal_pressure_net" in X.columns:
-            self._latest_thermal_pressure_net = float(X["thermal_pressure_net"].iloc[0])
-        else:
-            self._latest_thermal_pressure_net = 0.0
         preds = self.model.predict(X)
         if self._log_transform:
             preds = np.expm1(preds)
 
         preds = np.maximum(0, preds)
-        return pd.DataFrame({"timestamp": future_hours, "predicted_kwh": preds})
+        return _without_missing_hour(pd.DataFrame({"timestamp": future_hours, "predicted_kwh": preds}), self._timezone)
 
     def predict_intervals(
         self,
@@ -1427,7 +1467,7 @@ class EnergyForecastModel:
         heating_buffer_temp_recent: pd.DataFrame | None = None,
         _prepared: tuple | None = None,
     ) -> pd.DataFrame | None:
-        """Return 48-hour DataFrame [timestamp, low_kwh, high_kwh], or None.
+        """Return DataFrame [timestamp, low_kwh, high_kwh] with the hours of predict(), or None.
 
         Returns None when quantile models are not yet trained.  low_kwh and
         high_kwh are guaranteed non-negative and ordered (low ≤ high).
@@ -1468,7 +1508,9 @@ class EnergyForecastModel:
         high = np.maximum(0, high)
         # Enforce ordering in case of quantile crossing
         low, high = np.minimum(low, high), np.maximum(low, high)
-        return pd.DataFrame({"timestamp": future_hours, "low_kwh": low, "high_kwh": high})
+        return _without_missing_hour(
+            pd.DataFrame({"timestamp": future_hours, "low_kwh": low, "high_kwh": high}), self._timezone
+        )
 
     def predict_scenario(
         self,
@@ -1537,11 +1579,12 @@ class EnergyForecastModel:
 
         Uses LightGBM's native TreeSHAP (``pred_contrib=True``) when the engine
         is LightGBM; falls back to global ``feature_importances_`` for GBR.
-        Values are mean absolute SHAP contributions over today's hours (or all
-        48 hours if today's slice is empty).  When ``_log_transform=True`` the
-        contributions are in log-space — still valid for ranking.
+        Values are shares from 0 to 1: the mean absolute contribution over today's
+        hours (or all 48 hours if today's slice is empty), divided by the sum over
+        all features. They are not kWh, because the model may work in log-space.
 
-        Returns an empty dict when the model is not trained or ``n <= 0``.
+        Returns an empty dict when the model is not trained, ``n <= 0``, or no
+        feature contributes anything.
         """
         import numpy as np
         import pandas as pd
@@ -1582,13 +1625,16 @@ class EnergyForecastModel:
             _LOGGER.debug("shap_summary: GBR engine uses global feature_importances_ (not per-prediction SHAP)")
             mean_abs = self.model.feature_importances_.astype(float)
 
+        total = float(mean_abs.sum())
+        if not total > 0:
+            return {}
         # Pair with feature names and return top-N descending
         pairs = sorted(
             zip(self.feature_cols, mean_abs.tolist()),
             key=lambda x: x[1],
             reverse=True,
         )
-        return {name: round(float(val), 6) for name, val in pairs[:n]}
+        return {name: round(float(val) / total, 4) for name, val in pairs[:n]}
 
     def hours_since_trained(self) -> float:
         if self.last_trained == datetime.min:
@@ -1614,18 +1660,14 @@ class EnergyForecastModel:
 
     # ── Persistence ───────────────────────────────────────────────────────────
 
-    def _archive_current(self) -> None:
-        """Copy the current model files to a timestamped archive subdirectory.
+    def _archive_current(self) -> Path | None:
+        """Copy the current model files to a timestamped archive folder and return it; None if that failed.
 
-        Called before overwriting the active model files.  Skipped when no
-        model exists yet (first-ever save).  Prunes the oldest archive
-        directories beyond self._model_archive_count.
+        Called before overwriting the active model files. _prune_archive() removes the oldest folders.
         """
-        if not self._model_path.exists():
-            return  # nothing to archive on first save
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+        snap_dir = self._archive_dir / stamp
         try:
-            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
-            snap_dir = self._archive_dir / stamp
             snap_dir.mkdir(parents=True, exist_ok=True)
             _artifacts = [
                 self._model_path,
@@ -1635,6 +1677,7 @@ class EnergyForecastModel:
                 self._interval_correction_path,
                 self._model_dir / "clusterer.pkl",
                 self._model_dir / "regime_model.pkl",
+                self._signatures_path,
             ]
             for src in _artifacts:
                 if src.exists():
@@ -1644,73 +1687,179 @@ class EnergyForecastModel:
                 sidecar = src.with_suffix(src.suffix + ".sha256")
                 if sidecar.exists():
                     shutil.copy2(sidecar, snap_dir / sidecar.name)
-            # Prune oldest archives beyond the configured limit
-            dirs = sorted(self._archive_dir.iterdir())
-            while len(dirs) > self._model_archive_count:
-                shutil.rmtree(dirs.pop(0))
+            return snap_dir
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Model archive failed (save will continue): %s", exc)
+            shutil.rmtree(snap_dir, ignore_errors=True)  # an incomplete one would push out a good one
+            return None
+
+    def _prune_archive(self) -> None:
+        """Remove the oldest archive folders beyond the configured number."""
+        try:
+            dirs = sorted(self._archive_dir.iterdir()) if self._archive_dir.exists() else []
+            while len(dirs) > self._model_archive_count:
+                shutil.rmtree(dirs.pop(0))
+        except OSError as exc:
+            _LOGGER.warning("Old model archives not removed: %s", exc)
+
+    def _remove_files_missing_in(self, snapshot: Path) -> None:
+        """Delete current model files that *snapshot* does not have: they belong to the model being replaced."""
+        parts = [
+            self._model_path,
+            self._meta_path,
+            self._model_q10_path,
+            self._model_q90_path,
+            self._interval_correction_path,
+            self._model_dir / "clusterer.pkl",
+            self._model_dir / "regime_model.pkl",
+        ]
+        for path in parts + [p.with_suffix(p.suffix + ".sha256") for p in parts]:
+            if not (snapshot / path.name).exists():
+                path.unlink(missing_ok=True)
+
+    def _newest_usable_snapshot(self) -> Path | None:
+        """Return the newest archive folder whose main model and metadata load and are from one run."""
+        folders = [d for d in self._archive_dir.iterdir() if d.is_dir()] if self._archive_dir.exists() else []
+        if not folders:
+            _LOGGER.warning("No model archive available — nothing to restore.")
+        for folder in sorted(folders, reverse=True):
+            problem = self._problem_of_set(folder)
+            if problem is None:
+                return folder
+            _LOGGER.error("Model archive %s is not used: %s", folder.name, problem)
+        return None
+
+    def _problem_of_set(self, folder: Path) -> str | None:
+        """Why the main model and metadata in *folder* cannot be used together; None if they can."""
+        name = self._meta_path.name
+        try:
+            files = _read_pickle(folder / name).get("files")
+            name = self._model_path.name
+            _read_pickle(folder / name, files)
+            return None
+        except Exception as exc:  # noqa: BLE001
+            return f"{name} cannot be loaded ({type(exc).__name__}: {exc})"
+
+    def _load_from_snapshot(self) -> None:
+        """After a start without a usable model: go on with the newest archived one until the next retrain."""
+        failures = self.load_failures
+        snapshot = self._newest_usable_snapshot()
+        if snapshot is None:
+            return
+        try:
+            self._restore(snapshot)
+        except OSError as exc:
+            _LOGGER.error("The archived model %s could not be restored: %s", snapshot.name, exc)
+            return
+        self._load()
+        # Kept until the files are written again, so that the next retrain does not wait for a week.
+        for part, error in failures.items():
+            self.load_failures.setdefault(part, f"{error} (using the snapshot {snapshot.name})")
+        _LOGGER.warning("The saved model cannot be used — going on with the archived one from %s.", snapshot.name)
+
+    def _restore(self, snapshot: Path) -> None:
+        """Replace the current model files by those of *snapshot*."""
+        # Copy everything first: a full disk must not leave a mix of two models or none at all.
+        staging = self._model_dir / ".rollback"
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            staging.mkdir()
+            for src in snapshot.iterdir():
+                shutil.copy2(src, staging / src.name)
+            for src in list(staging.iterdir()):
+                os.replace(src, self._model_dir / src.name)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        self._remove_files_missing_in(snapshot)
 
     def rollback_model(self) -> bool:
-        """Restore model files from the most recent archive and reload in-memory state.
+        """Restore the newest archived model that loads, with its appliance profiles, and reload it.
 
-        Returns True on success, False when no archive exists or its main model cannot be loaded (no-op).
-        Logs a WARNING naming the archive snapshot being restored from.
+        Returns False, and changes nothing, when there is none. A snapshot without appliance profiles
+        (made by an older version) keeps the current ones.
         """
         try:
-            if not self._archive_dir.exists():
-                _LOGGER.warning("rollback_model: no archive available — nothing to restore.")
+            snapshot = self._newest_usable_snapshot()
+            if snapshot is None:
                 return False
-            dirs = sorted(d for d in self._archive_dir.iterdir() if d.is_dir())
-            if not dirs:
-                _LOGGER.warning("rollback_model: no archive available — nothing to restore.")
-                return False
-            latest = dirs[-1]
-            for name in (self._model_path.name, self._meta_path.name):
-                try:
-                    _read_pickle(latest / name)
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.error(
-                        "rollback_model: %s in archive %s cannot be loaded (%s: %s) — keeping the current model.",
-                        name,
-                        latest.name,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return False
-            _LOGGER.warning("rollback_model: restoring from archive %s", latest.name)
-            for src in latest.iterdir():
-                shutil.copy2(src, self._model_dir / src.name)
+            _LOGGER.warning("rollback_model: restoring from archive %s", snapshot.name)
+            self._restore(snapshot)
             self._load()
             return True
         except Exception as exc:  # noqa: BLE001
             _LOGGER.error("rollback_model failed: %s", exc)
             return False
 
-    def _save(self) -> None:
-        self._archive_current()
-        with open(self._model_path, "wb") as fh:
-            pickle.dump(self.model, fh)
-        _write_hash(self._model_path)
-        self.load_failures.pop("model", None)  # a failure ends only when its own file is rewritten
+    def _save(self, signatures: dict | None = None) -> None:
+        """Archive the current files, then save this training run; the band files follow later.
+
+        The metadata is written after the parts it lists. Until then they do not match and are not loaded.
+        If a write fails, the archived files are put back and the error is raised.
+        """
+        snapshot = None
+        if self._model_path.exists() and self._problem_of_set(self._model_dir) is None:
+            snapshot = self._archive_current()
+        try:
+            if snapshot is not None:
+                self._drop_unlisted_meta()
+            self._save_run(signatures)
+        except Exception:
+            if snapshot is not None:
+                self._undo_save(snapshot)
+            raise
+        self._prune_archive()
+
+    def _undo_save(self, snapshot: Path) -> None:
+        try:
+            self._restore(snapshot)
+            shutil.rmtree(snapshot, ignore_errors=True)  # the same files again
+            _LOGGER.warning("The new model could not be saved — the previous files are back.")
+        except OSError as exc:
+            _LOGGER.error("The previous model files could not be put back, they are in %s: %s", snapshot, exc)
+
+    def _save_run(self, signatures: dict | None) -> None:
+        if signatures is not None:
+            self._appliance_signatures = signatures
+            self._save_signatures()
+        self._files = {}
+        self._save_part("model", self._model_path, self.model)
 
         # Save regime components if present
-        if self._clusterer:
-            with open(self._model_dir / "clusterer.pkl", "wb") as fh:
-                pickle.dump(self._clusterer, fh)
-            self.load_failures.pop("clusterer", None)
-        if self._regime_model:
-            with open(self._model_dir / "regime_model.pkl", "wb") as fh:
-                pickle.dump(self._regime_model, fh)
-            self.load_failures.pop("regime_model", None)
-        elif self._enable_regimes:
-            # Training gave no regime model: an old file (kept in the archive) must not come back on restart
-            (self._model_dir / "regime_model.pkl").unlink(missing_ok=True)
-            self.load_failures.pop("regime_model", None)
+        for part, obj in (("clusterer", self._clusterer), ("regime_model", self._regime_model)):
+            path = self._model_dir / f"{part}.pkl"
+            if obj:
+                self._save_part(part, path, obj, sidecar=False)
+            elif self._enable_regimes:
+                # Training gave none: an old file (kept in the archive) must not come back on restart
+                path.unlink(missing_ok=True)
+                self.load_failures.pop(part, None)
 
+        self._save_meta()
+
+    def _drop_unlisted_meta(self) -> None:
+        """Delete metadata of an older version, after it is archived.
+
+        It has no list of files, so after a stop it would be used with the new model.
+        """
+        try:
+            listed = "files" in _read_pickle(self._meta_path)
+        except Exception:  # noqa: BLE001 — missing or damaged: not used at a start either
+            return
+        if not listed:
+            self._meta_path.unlink()
+
+    def _save_part(self, part: str, path: Path, obj: Any, sidecar: bool = True) -> None:
+        digest = storage.write_pickle(obj, path)
+        if sidecar:
+            _write_sidecar(path, digest)
+        self._files[path.name] = digest
+        self.load_failures.pop(part, None)  # a failure ends only when its own file is rewritten
+
+    def _save_meta(self) -> None:
         self.trained_versions = capture.library_versions()
         meta = {
             "library_versions": self.trained_versions,
+            "files": self._files,
             "feature_cols": self.feature_cols,
             "drop_features": list(self._drop_features),
             "last_trained": self.last_trained,
@@ -1735,9 +1884,9 @@ class EnergyForecastModel:
             "weather_tail": self._weather_tail,
             "heating_buffer_smooth_h": self._heating_buffer_smooth_h,
         }
-        with open(self._meta_path, "wb") as fh:
-            pickle.dump(meta, fh)
-        _write_hash(self._meta_path)
+        # Without its hash file the metadata is still accepted, with an outdated one the model is lost.
+        self._meta_path.with_suffix(self._meta_path.suffix + ".sha256").unlink(missing_ok=True)
+        _write_sidecar(self._meta_path, storage.write_pickle(meta, self._meta_path))
         self.load_failures.pop("meta", None)
 
     def _save_quantile_models(self) -> None:
@@ -1746,19 +1895,31 @@ class EnergyForecastModel:
             ("q90", self._model_q90_path, self._model_q90),
         ]:
             if mdl is not None:
-                with open(path, "wb") as fh:
-                    pickle.dump(mdl, fh)
-                _write_hash(path)
-                self.load_failures.pop(part, None)
+                self._save_part(part, path, mdl)
 
-    def _load_quantile_models(self) -> None:
+    def _delete_quantile_files(self) -> None:
+        """Remove the previous run's quantile files (kept in the archive): they do not fit the new model."""
+        for path in (self._model_q10_path, self._model_q90_path):
+            for stale in (path, path.with_suffix(path.suffix + ".sha256")):
+                self._unlink_stale(stale)
+            self._files.pop(path.name, None)
+        self._unlink_stale(self._interval_correction_path)
+
+    @staticmethod
+    def _unlink_stale(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            _LOGGER.warning("Could not remove outdated %s: %s", path.name, exc)
+
+    def _load_quantile_models(self, files: dict[str, str] | None = None) -> None:
         for part, path, attr in [
             ("q10", self._model_q10_path, "_model_q10"),
             ("q90", self._model_q90_path, "_model_q90"),
         ]:
             if path.exists():
-                setattr(self, attr, self._load_part(part, path))
-        self._load_interval_correction()
+                setattr(self, attr, self._load_part(part, path, files))
+        self._load_interval_correction(files)
 
     def _calibrate_intervals(self, X_cal: pd.DataFrame, y_cal_log: np.ndarray) -> None:
         """Compute CQR correction scalar from the calibration split and store it.
@@ -1784,16 +1945,24 @@ class EnergyForecastModel:
         _LOGGER.info("CQR correction: q_hat=%.4f (cal_n=%d)", q_hat, n)
 
     def _save_interval_correction(self) -> None:
+        path = self._interval_correction_path
         try:
-            with open(self._interval_correction_path, "w") as fh:
-                json.dump({"correction": self._interval_correction}, fh)
+            storage.write_json({"correction": self._interval_correction}, path)
+            self._files[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.load_failures.pop("interval_correction", None)
         except OSError as exc:
             _LOGGER.warning("Could not save interval correction: %s", exc)
 
-    def _load_interval_correction(self) -> None:
+    def _load_interval_correction(self, files: dict[str, str] | None = None) -> None:
         if not self._interval_correction_path.exists():
             return
         self._interval_correction = 0.0
+        try:
+            _check_same_run(self._interval_correction_path, files)
+        except (OSError, ValueError) as exc:
+            self.load_failures["interval_correction"] = f"{type(exc).__name__}: {exc}"
+            _LOGGER.warning("Interval correction not used: %s", exc)
+            return
         try:
             with open(self._interval_correction_path) as fh:
                 data = json.load(fh)
@@ -1803,8 +1972,7 @@ class EnergyForecastModel:
 
     def _save_signatures(self) -> None:
         try:
-            with open(self._signatures_path, "w") as fh:
-                json.dump(self._appliance_signatures, fh)
+            storage.write_json(self._appliance_signatures, self._signatures_path)
         except OSError as exc:
             _LOGGER.warning("Could not save appliance signatures: %s", exc)
 
@@ -1812,15 +1980,14 @@ class EnergyForecastModel:
         if not self._signatures_path.exists():
             return
         try:
-            with open(self._signatures_path) as fh:
-                raw = json.load(fh)
+            raw = storage.read_json(self._signatures_path, {})
             # JSON serialises dict keys as strings; convert hour_of_day_distribution
             # keys back to int so the in-memory representation is consistent.
             for sig in raw.values():
                 if "hour_of_day_distribution" in sig:
                     sig["hour_of_day_distribution"] = {int(k): v for k, v in sig["hour_of_day_distribution"].items()}
             self._appliance_signatures = raw
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except (storage.StorageUnreadable, AttributeError, TypeError, ValueError) as exc:
             _LOGGER.warning("Could not load appliance signatures: %s", exc)
 
     def _calibrate_tau(
@@ -2130,10 +2297,10 @@ class EnergyForecastModel:
         )
         return tau_result
 
-    def _load_part(self, part: str, path: Path) -> Any | None:
+    def _load_part(self, part: str, path: Path, files: dict[str, str] | None = None) -> Any | None:
         """Unpickle one model file. A failure is recorded in load_failures and logged, never raised."""
         try:
-            return _read_pickle(path)
+            return _read_pickle(path, files)
         except Exception as exc:  # noqa: BLE001  (a library upgrade can raise anything, e.g. TypeError)
             self.load_failures[part] = f"{type(exc).__name__}: {exc}"
             _LOGGER.warning(
@@ -2146,11 +2313,17 @@ class EnergyForecastModel:
     def _load(self) -> None:
         self.load_failures = {}
         self.trained_versions = {}
+        # Optional parts without a file stay empty, also when a rollback reloads over a newer model.
+        self._clusterer = self._regime_model = None
+        self._model_q10 = self._model_q90 = None
+        self._interval_correction = 0.0
+        # The metadata comes first: it lists the files of its training run (none before this was added).
+        meta = self._load_part("meta", self._meta_path) if self._meta_path.exists() else None
+        files = meta.get("files") if meta is not None else None
         if self._model_path.exists():
-            self.model = self._load_part("model", self._model_path)
+            self.model = self._load_part("model", self._model_path, files)
 
         if self._meta_path.exists():
-            meta = self._load_part("meta", self._meta_path)
             if meta is None:
                 self.model = None  # must not be served without its own feature list
             else:
@@ -2178,16 +2351,20 @@ class EnergyForecastModel:
                 self._weather_tail = meta.get("weather_tail", None)
                 self._heating_buffer_smooth_h = meta.get("heating_buffer_smooth_h", 0)
                 self.trained_versions = meta.get("library_versions", {})
+        elif self.model is not None:
+            self.model = None  # as above
+            self.load_failures["meta"] = "FileNotFoundError: metadata file is missing"
+            _LOGGER.warning("The model has no metadata file — it is unavailable until the next retrain.")
 
         # Load regime models if they exist
-        c_path = self._model_dir / "clusterer.pkl"
-        if c_path.exists():
-            self._clusterer = self._load_part("clusterer", c_path)
-        r_path = self._model_dir / "regime_model.pkl"
-        if r_path.exists():
-            self._regime_model = self._load_part("regime_model", r_path)
+        for part, attr in (("clusterer", "_clusterer"), ("regime_model", "_regime_model")):
+            path = self._model_dir / f"{part}.pkl"
+            if files is not None and not self._enable_regimes and path.name not in files:
+                continue  # left from a time with regimes; not used
+            if path.exists():
+                setattr(self, attr, self._load_part(part, path, files))
 
-        self._load_quantile_models()
+        self._load_quantile_models(files)
         self._load_signatures()
 
         changes = capture.version_changes(self.trained_versions)
@@ -2703,6 +2880,14 @@ def _learn_appliance_signatures(
     return result
 
 
+def _without_missing_hour(frame: pd.DataFrame, timezone: str) -> pd.DataFrame:
+    """*frame* without the local hour that the change to summer time skips."""
+    import pandas as pd
+
+    hours = pd.DatetimeIndex(frame["timestamp"]).tz_localize(timezone, nonexistent="NaT", ambiguous=True)
+    return frame if hours.notna().all() else frame[hours.notna()].reset_index(drop=True)
+
+
 def _composite_forecast(
     baseline_df: pd.DataFrame,
     schedule: dict[str, str | dict | None],
@@ -2711,7 +2896,7 @@ def _composite_forecast(
     """Overlay appliance run profiles onto a baseline forecast.
 
     Args:
-        baseline_df: DataFrame with columns [timestamp, predicted_kwh] — 48 rows, naive tz.
+        baseline_df: DataFrame with columns [timestamp, predicted_kwh] — hourly rows, naive tz.
         schedule:    {prefix: "HH:MM" | {"start": "HH:MM", "program": "eco"} | "off" | None}.
                      String form: plain start time, e.g. ``"22:30"``.
                      Dict form: ``{"start": "HH:MM", "program": "<label>"}`` — selects a
@@ -2742,7 +2927,8 @@ def _composite_forecast(
     if not schedule or not signatures:
         return result
 
-    forecast_start = pd.Timestamp(result["timestamp"].iloc[0])
+    times = pd.to_datetime(result["timestamp"])
+    forecast_start = pd.Timestamp(times.iloc[0])
 
     for prefix, sched_value in schedule.items():
         if sched_value is None or sched_value == "off":
@@ -2778,9 +2964,10 @@ def _composite_forecast(
         else:
             target_ts = tomorrow_ts
 
-        offset_h = int((target_ts - forecast_start).total_seconds() / 3600)  # floor: "14:30" → offset 0, not 1
-
-        if offset_h >= 48 or offset_h < 0:
+        # The row whose hour contains the start: "14:30" → the row of 14:00. If there is none (a time that the
+        # change to summer time skips), the next row; the rows after it still follow each other.
+        offset_h = int((times <= target_ts - pd.Timedelta(hours=1)).sum())
+        if offset_h >= len(result):
             continue
 
         # Profile selection: prefer per-program profile; fall back to combined
@@ -2802,10 +2989,10 @@ def _composite_forecast(
             profile = sig["hourly_profile"]
             profile_hi = sig.get("hourly_profile_hi") or profile
         # Clip profile to available window
-        profile = profile[: 48 - offset_h]
+        profile = profile[: len(result) - offset_h]
         if not profile:
             continue
-        profile_hi = profile_hi[: 48 - offset_h]
+        profile_hi = profile_hi[: len(result) - offset_h]
 
         n = len(profile)
         result.loc[result.index[offset_h : offset_h + n], "delta_kwh"] += profile
@@ -3045,7 +3232,7 @@ def _project_indoor_temps(
         # The hour-0 deficit is often transient (setpoint just stepped up, e.g. ~04–05 h): holding it for
         # 48 h swung the tomorrow forecast by +3–4 kWh for one hourly run (2026-10-19 replay). It now
         # decays to the room's steady same-setpoint deficit with DEFICIT_RECOVERY_TAU_H; d(0) = d0 keeps
-        # hour 0 (what the published sensors read) unchanged. Read the module global at call time — the
+        # hour 0 unchanged. Read the module global at call time — the
         # replay gate patches it to inf to reproduce the old constant-d0 floor.
         if on_arr[0]:
             initial_deficit = max(0.0, room_setpoint - t_in_start)
@@ -3061,8 +3248,7 @@ def _project_indoor_temps(
 
         # ── Deficit blend: live setpoint (near-term) → hysteresis-projected
         # setpoint (far-term) ────────────────────────────────────────────
-        # The published sensor reads hour 0 of this projection, so hour 0 (and
-        # the full-trust window around it) must reflect what the thermostat is
+        # Hour 0 (and the full-trust window around it) must reflect what the thermostat is
         # ACTUALLY set to right now — not what a seasonal on/off hysteresis model
         # thinks it *should* be set to. Beyond SENSOR_BLEND_HOURS we trust the
         # hysteresis projection fully, same rationale as the outdoor-temp blend
@@ -3127,6 +3313,62 @@ def heating_buffer_level(recent: pd.DataFrame, window_h: int, before: pd.Timesta
     in_window = ((ts >= end - pd.Timedelta(hours=window_h)) & (ts < end)).to_numpy()
     vals = d.loc[in_window, "heating_buffer_temp"]
     return float(vals.mean()) if len(vals) else None
+
+
+def sun_factor(hour: Any) -> Any:
+    """Share of the direct radiation that counts as heat gain at this hour (number or array); 1 at 13:00."""
+    import numpy as np
+
+    hour = np.asarray(hour, dtype=float)
+    return np.where((hour >= 9) & (hour <= 17), np.cos(np.pi * (hour - 13.0) / 4.0), 0.0).clip(0.0)
+
+
+def area_weighted_pressure(deficits: pd.DataFrame, room_areas: dict[str, float] | None) -> pd.Series:
+    """Mean deficit of the rooms (columns) per row, weighted by floor area."""
+    import pandas as pd
+
+    areas = {eid: (room_areas or {}).get(eid, DEFAULT_ROOM_AREA_M2) for eid in deficits.columns}
+    total_area = sum(areas.values()) or 1.0
+    return (deficits * pd.Series(areas)).sum(axis=1) / total_area
+
+
+@dataclass(frozen=True)
+class RoomNow:
+    current_temp: float
+    setpoint: float
+
+
+@dataclass(frozen=True)
+class ThermalPressureNow:
+    net: float  # °C, after the gain from the sun
+    gross: float
+    solar_known: bool
+    rooms_used: int
+    rooms_total: int
+
+
+def current_thermal_pressure(
+    rooms: dict[str, RoomNow | None],  # None: no usable reading
+    room_areas: dict[str, float] | None,
+    radiation_wm2: float | None,
+    hour: int,
+) -> ThermalPressureNow | None:
+    """Heating demand of the rooms as they are now; None if no room has a usable reading.
+
+    Unlike the model feature, a steady room keeps its demand, a room without a reading is left out with its area,
+    and missing radiation is not replaced by a typical value.
+    """
+    import pandas as pd
+
+    usable = {eid: room for eid, room in rooms.items() if room is not None}
+    if rooms and not usable:
+        return None
+    gross = 0.0
+    if usable:
+        deficits = pd.DataFrame([{eid: max(0.0, room.setpoint - room.current_temp) for eid, room in usable.items()}])
+        gross = float(area_weighted_pressure(deficits, room_areas).iloc[0])
+    gain = 0.0 if radiation_wm2 is None else 0.01 * radiation_wm2 * float(sun_factor(hour))
+    return ThermalPressureNow(max(0.0, gross - gain), gross, radiation_wm2 is not None, len(usable), len(rooms))
 
 
 def _engineer_features(
@@ -3265,7 +3507,8 @@ def _engineer_features(
     for col in ["cloud_cover_pct", "direct_radiation_wm2"]:
         if col not in df.columns:
             df[col] = np.nan
-    # humidity: default to 70 % RH when missing — avoids all-NaN dropna in training.
+    # humidity: default to 70 % RH when the column is missing. An all-empty column is train()'s
+    # business; in a forecast it is filled with the trained median like every other gap.
     if "humidity" not in df.columns:
         df["humidity"] = 70.0
 
@@ -3376,13 +3619,9 @@ def _engineer_features(
 
         if delta_series:
             delta_df = pd.DataFrame(delta_series)  # rows=timestamps, cols=entities
-            areas = {eid: (room_areas or {}).get(eid, DEFAULT_ROOM_AREA_M2) for eid in delta_series}
-            total_area = sum(areas.values()) or 1.0
-            area_weights = pd.Series(areas)
 
             # Weighted mean (°C·h) — primary feature
-            weighted_sum = (delta_df * area_weights).sum(axis=1)
-            pressure_series = weighted_sum / total_area
+            pressure_series = area_weighted_pressure(delta_df, room_areas)
 
             # Per-row secondary stats
             max_series = delta_df.max(axis=1)
@@ -3433,13 +3672,7 @@ def _engineer_features(
     # ── §3: Passive solar gain (time-of-day weighted radiation) ──────────────
     # Half-cosine window peaks at 13:00, reaches 0 at 09:00 and 17:00.
     # Captures south-facing passive gain that reduces actual heating demand.
-    hour_arr = df["timestamp"].dt.hour.values.astype(float)
-    cos_factor = np.where(
-        (hour_arr >= 9) & (hour_arr <= 17),
-        np.cos(np.pi * (hour_arr - 13.0) / 4.0),
-        0.0,
-    ).clip(0.0)  # cosine is negative near edges — floor at 0
-    df["weighted_solar_gain"] = df["direct_radiation_wm2"] * cos_factor
+    df["weighted_solar_gain"] = df["direct_radiation_wm2"] * sun_factor(df["timestamp"].dt.hour.values)
 
     # ── §3: COP proxy — thermal pressure as electrical urgency ───────────────
     # Linear COP model: COP ≈ 0.11 × T_out + 3.0 (air-to-water HP, radiators).
@@ -3623,7 +3856,7 @@ def _compute_likely_ev_hours(
         return ts.dt.dayofweek * 24 + ts.dt.hour
 
     total_counts = _how(baseline_df).value_counts()
-    ev_counts = _how(ev_df).value_counts()
+    ev_counts = _how(ev_df[ev_df["gross_kwh"] > EV_MIN_CHARGE_KWH]).value_counts()
 
     # Align on the same index; missing slots in ev_counts → 0
     fractions = ev_counts.reindex(total_counts.index, fill_value=0) / total_counts

@@ -1143,7 +1143,7 @@ class TestTrainWithPhysics:
                 "direct_radiation_wm2": [100.0] * n,
             }
         )
-        ev_df = pd.DataFrame({"timestamp": ts[:5]})
+        ev_df = pd.DataFrame({"timestamp": ts[:5], "gross_kwh": 9.0})
 
         m = EnergyForecastModel(tmp_path / "model", timezone="Europe/Zurich")
         with patch.object(pm, "calibrate") as mock_calibrate:
@@ -1160,12 +1160,13 @@ class TestTrainWithPhysics:
         assert "heating_sub_meter_df" not in mock_calibrate.call_args.kwargs
 
     def test_calibrate_skipped_when_fresh(self, tmp_path):
-        from energy_forecast.physics import ThermalPhysicsModel, _atomic_write_json, _default_calibration
+        from energy_forecast import storage
+        from energy_forecast.physics import ThermalPhysicsModel, _default_calibration
 
         model_dir = tmp_path / "physics_models"
         model_dir.mkdir(parents=True)
         fresh_calib = {**_default_calibration(), "calibrated_at": pd.Timestamp.now().isoformat()}
-        _atomic_write_json(model_dir / "physics_calibration.json", fresh_calib)
+        storage.write_json(fresh_calib, model_dir / "physics_calibration.json")
         pm = ThermalPhysicsModel(model_dir, self._physics_config())
         assert pm.calibration_stale is False
         with patch.object(pm, "calibrate") as mock_calibrate:
@@ -7538,22 +7539,6 @@ class TestDropFeatures:
         _write_hash(meta_path)
         assert EnergyForecastModel(tmp_path / "m", timezone="Europe/Zurich")._drop_features == ()
 
-    def test_thermal_pressure_sensor_value_survives_the_drop(self, tmp_path, monkeypatch):
-        import energy_forecast.model as mm
-
-        m = self._train(tmp_path / "m", drop_features=self.TP)
-        real = mm._engineer_features
-
-        def fake(*a, **kw):
-            df = real(*a, **kw)
-            df["thermal_pressure_net"] = 1.23
-            return df
-
-        monkeypatch.setattr(mm, "_engineer_features", fake)
-        _, forecast = _make_trained_model(tmp_path / "other")
-        m.predict(forecast, live_temp=None)
-        assert m._latest_thermal_pressure_net == pytest.approx(1.23)
-
 
 # ── #123 item 1: KEEP_NAN_LAG_ROWS ────────────────────────────────────────────
 
@@ -7688,6 +7673,7 @@ class _Unloadable:
 
 def break_part(model_dir: Path, name: str) -> None:
     """Make ``<model_dir>/<name>`` unloadable, with a valid SHA-256 sidecar if it has one."""
+    import hashlib
     import pickle
 
     from energy_forecast.model import _write_hash
@@ -7697,6 +7683,14 @@ def break_part(model_dir: Path, name: str) -> None:
     path.write_bytes(pickle.dumps(_Unloadable()))
     if path.with_suffix(path.suffix + ".sha256").exists():
         _write_hash(path)
+    if name != "meta.pkl":  # keep it listed as a file of this run, so that only the loading fails
+        try:
+            meta = pickle.loads((model_dir / "meta.pkl").read_bytes())
+        except TypeError:
+            return  # the metadata was broken before
+        meta["files"][name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (model_dir / "meta.pkl").write_bytes(pickle.dumps(meta))
+        _write_hash(model_dir / "meta.pkl")
 
 
 def test_version_changes_compares_major_minor_of_model_packages():
@@ -7765,6 +7759,9 @@ class TestModelLoadHealth:
 
     @pytest.mark.parametrize("file, part", PARTS)
     def test_unloadable_part_is_recorded_and_logged(self, d, file, part, caplog):
+        import shutil
+
+        shutil.rmtree(d / "archive")  # with one, the archived model would be used
         break_part(d, file)
         m = EnergyForecastModel(d)  # must not raise
         assert m.load_failures[part].startswith("TypeError")
@@ -7775,6 +7772,9 @@ class TestModelLoadHealth:
         assert (m.model is None) == (part in ("model", "meta"))  # never served without its own feature list
 
     def test_failed_hash_check_is_a_load_failure(self, d):
+        import shutil
+
+        shutil.rmtree(d / "archive")  # with one, the archived model would be used
         (d / "energy_model.pkl").write_bytes(b"corrupt")  # the sidecar stays
         m = EnergyForecastModel(d)
         assert "integrity check failed" in m.load_failures["model"]

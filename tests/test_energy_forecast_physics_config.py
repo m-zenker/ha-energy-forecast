@@ -9,30 +9,6 @@ import pandas as pd
 import pytest
 
 
-@pytest.fixture(autouse=True)
-def _restore_module_loggers():
-    """Prevent EnergyForecast.initialize() from leaking a MagicMock _LOGGER.
-
-    initialize() reassigns the module-level `_LOGGER` global in
-    energy_forecast, ha_data, model, and weather to `self.logger` (intentional
-    production wiring for AppDaemon's per-app logger). Since these tests bind
-    and call the real initialize() against a MagicMock app, that permanently
-    overwrites those globals with a MagicMock for the rest of the pytest
-    process, breaking caplog-based assertions in other test modules. Snapshot
-    and restore the real loggers around every test in this file.
-    """
-    from energy_forecast import energy_forecast as ef_module
-    from energy_forecast import ha_data, model, weather
-
-    modules = (ef_module, ha_data, model, weather)
-    original_loggers = [m._LOGGER for m in modules]
-    try:
-        yield
-    finally:
-        for m, logger in zip(modules, original_loggers):
-            m._LOGGER = logger
-
-
 def _make_app(args: dict):
     """Build a minimal fake EnergyForecast instance for initialize() testing."""
     from energy_forecast.energy_forecast import EnergyForecast
@@ -397,6 +373,7 @@ class TestRetrainCallsPhysicsFetch:
             }
         )
         empty_df = pd.DataFrame(columns=["timestamp"])
+        from tests.test_energy_forecast import _full_weather
 
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history", lambda *a, **kw: energy_df)
         monkeypatch.setattr(
@@ -404,7 +381,7 @@ class TestRetrainCallsPhysicsFetch:
             "split_ev_charging",
             lambda df, *a, **kw: (df, pd.DataFrame(columns=["timestamp", "gross_kwh"])),
         )
-        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: empty_df)
+        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _full_weather())
         monkeypatch.setattr(weather_mod, "fetch_open_meteo", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_boolean_entity_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
@@ -1395,3 +1372,25 @@ class TestSetDhwScheduleClearKwarg:
         self._call(app, {"dhw_schedule": {"legionella": None}})
 
         assert app._physics_model._schedule["committed_override"] is None
+
+
+@pytest.mark.parametrize(
+    ("area", "expected", "warnings"),
+    [(None, 20.0, 0), ("", 20.0, 0), ("abc", 20.0, 1), (0, 20.0, 1), (float("nan"), 20.0, 1), ("35", 35.0, 0)],
+)
+def test_room_area_fallback(area, expected, warnings):
+    room = {"climate_entity": "climate.living_room", "temp_sensor": "sensor.living_room", "area_m2": area}
+    app = _make_app({"physics": {"room_thermostats": [room]}})
+    app.initialize()
+    assert app._room_thermostats[0]["area_m2"] == expected
+    texts = [str(call) for call in app.logger.warning.call_args_list if "area_m2" in str(call)]
+    assert len(texts) == warnings
+    assert all("climate.living_room" in text for text in texts)
+
+
+@pytest.mark.parametrize("name", ["latitude", "longitude"])
+def test_unreadable_coordinate_is_not_repeated(name):
+    with pytest.raises(ValueError, match=name) as raised:
+        _make_app({name: "12,3456"}).initialize()
+    assert "12,3456" not in str(raised.value)
+    assert raised.value.__suppress_context__

@@ -10,7 +10,7 @@ from energy_forecast import capture, weather
 from energy_forecast import energy_forecast as ef_mod
 from energy_forecast.physics import ThermalPhysicsModel
 
-from tests.test_energy_forecast import _empty_weather, _FakeRetrain, _make_energy_df
+from tests.test_energy_forecast import _empty_weather, _FakeRetrain, _full_weather, _make_energy_df
 from tests.test_physics import DEFAULT_CONFIG
 
 
@@ -22,7 +22,7 @@ def _patch_deps(monkeypatch):
     empty_df = pd.DataFrame()
     monkeypatch.setattr(ha_data_mod, "fetch_energy_history", lambda *a, **kw: energy_df)
     monkeypatch.setattr(ha_data_mod, "split_ev_charging", lambda df, *a, **kw: (df, empty_df))
-    monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _empty_weather())
+    monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _full_weather())
     monkeypatch.setattr(weather_mod, "fetch_open_meteo", lambda *a, **kw: _empty_weather())
     monkeypatch.setattr(ha_data_mod, "fetch_boolean_entity_history", lambda *a, **kw: empty_df)
     monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
@@ -391,11 +391,23 @@ def test_retrain_cb_passes_after_retrain(tmp_path):
     stub._lock = MagicMock()
     stub._lock.acquire.return_value = True
     stub._ml_model.model = object()
-    ef_mod.EnergyForecast._retrain_cb(stub)
+    ef_mod.EnergyForecast._try_retrain(stub)
     stub._update_sensors.assert_called_once_with(after_retrain=True)
 
 
-def test_predict_sidecar_names_serving_model_when_adaptive_retrain_fires_mid_update(tmp_path, monkeypatch):
+def _during_prediction(stub, action):
+    """Run *action* while the update predicts, as a retrain in another thread would."""
+    real = stub._ml_model.predict
+
+    def predict(*args, **kwargs):
+        result = real(*args, **kwargs)
+        action()
+        return result
+
+    stub._ml_model.predict = predict
+
+
+def test_predict_sidecar_names_serving_model_when_a_retrain_ends_mid_update(tmp_path, monkeypatch):
     from datetime import datetime
 
     stub = _predict_stub(tmp_path, monkeypatch, capture_on=True, run=False)
@@ -403,10 +415,11 @@ def test_predict_sidecar_names_serving_model_when_adaptive_retrain_fires_mid_upd
     after = datetime(2026, 1, 2, 3, 0)
     stub._ml_model.last_trained = before
 
-    def _retrain_mid_update(_actuals):
+    def swap():
+        stub._ml_model = copy.copy(stub._ml_model)
         stub._ml_model.last_trained = after
 
-    stub._maybe_adaptive_retrain = _retrain_mid_update
+    _during_prediction(stub, swap)
     ef_mod.EnergyForecast._update_sensors(stub)
     payload, meta = _load_predict()
     assert meta["last_trained"] == str(before)
@@ -424,10 +437,7 @@ def test_predict_sidecar_not_flagged_retrained_when_model_unchanged(tmp_path, mo
 def test_retrain_running_at_snapshot_marks_in_progress(tmp_path, monkeypatch):
     stub = _predict_stub(tmp_path, monkeypatch, capture_on=True, run=False, retrain_running=True)
 
-    def _finish(_actuals):
-        stub._retrain_running = False
-
-    stub._maybe_adaptive_retrain = _finish
+    _during_prediction(stub, lambda: setattr(stub, "_retrain_running", False))
     ef_mod.EnergyForecast._update_sensors(stub)
     _, meta = _load_predict()
     assert meta["retrain_in_progress"] is True

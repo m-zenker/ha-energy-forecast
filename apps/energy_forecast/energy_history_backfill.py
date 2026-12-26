@@ -16,6 +16,7 @@ HOW TO USE
          # timezone: Europe/Zurich   # optional; defaults to HA's own configured
                                      # timezone. Set explicitly only if AppDaemon's
                                      # timezone differs from your HA instance's.
+         # cache_path: ...          # only if the main app has cache_path: the same value
 
 3. AppDaemon will start the app automatically. Watch the AppDaemon log for
    the final summary line.
@@ -42,6 +43,7 @@ from pathlib import Path
 
 import hassapi as hass
 
+from . import history_units, storage, units
 from .const import CACHE_PATH, resolve_timezone
 
 _LOGGER = logging.getLogger("energy_forecast")
@@ -79,12 +81,7 @@ class EnergyHistoryBackfill(hass.Hass):
 
         entity_id = self.args["energy_sensor"]
         db_path = self.args.get("ha_db_path", DEFAULT_DB_PATH)
-        energy_unit: str = self.args.get("energy_unit", "kWh")
-        _UNIT_TO_KWH = {"kWh": 1.0, "MWh": 1000.0, "Wh": 0.001}
-        unit_multiplier: float = _UNIT_TO_KWH.get(energy_unit, 1.0)
-        if energy_unit not in _UNIT_TO_KWH:
-            _LOGGER.warning("energy_unit %r not recognised — defaulting to kWh", energy_unit)
-            unit_multiplier = 1.0
+        cache_path = Path(self.args.get("cache_path") or CACHE_PATH)
         timezone: str = resolve_timezone(self.args.get("timezone") or None, self.get_timezone(), _LOGGER)
 
         if not Path(db_path).exists():
@@ -97,8 +94,7 @@ class EnergyHistoryBackfill(hass.Hass):
 
         _LOGGER.info("Reading statistics for %s from %s …", entity_id, db_path)
         _LOGGER.info("Using timezone: %s", timezone)
-        if unit_multiplier != 1.0:
-            _LOGGER.info("Applying unit conversion: %s → kWh (×%.4g)", energy_unit, unit_multiplier)
+        _LOGGER.info("History file: %s", cache_path)
 
         cutoff_ts = (datetime.now(tz=UTC) - timedelta(days=365 * LOOKBACK_YEARS)).timestamp()
 
@@ -123,7 +119,8 @@ class EnergyHistoryBackfill(hass.Hass):
             query = f"""
                 SELECT
                     {ts_expr}  AS epoch,
-                    s.sum      AS cumsum
+                    s.sum      AS cumsum,
+                    sm.unit_of_measurement
                 FROM statistics s
                 JOIN statistics_meta sm ON s.metadata_id = sm.id
                 WHERE sm.statistic_id = ?
@@ -144,8 +141,23 @@ class EnergyHistoryBackfill(hass.Hass):
 
         _LOGGER.info("Retrieved %d raw statistic rows from DB.", len(rows))
 
+        # The statistics have a unit of their own. As in the main app, the setting counts instead of it.
+        statistics_unit, setting = units.clean(rows[0][2]), units.clean(self.args.get("energy_unit"))
+        unit = setting or statistics_unit
+        if setting and statistics_unit and setting != statistics_unit:
+            _LOGGER.warning(
+                "The statistics are in %s, but energy_unit is %s, which is used. If the statistics are right, remove "
+                "energy_unit here, restore %s and import again.",
+                statistics_unit,
+                setting,
+                cache_path,
+            )
+        factor = units.energy_factor(unit)  # raises for a unit that cannot be converted, before anything is written
+        if factor != 1.0:
+            _LOGGER.info("Applying unit conversion: %s → kWh (×%.4g)", unit, factor)
+
         # ── 2. Convert to hourly kWh ──────────────────────────────────────────
-        df = pd.DataFrame(rows, columns=["epoch", "cumsum"])
+        df = pd.DataFrame(rows, columns=["epoch", "cumsum", "unit"]).drop(columns="unit")
         df["epoch"] = pd.to_numeric(df["epoch"], errors="coerce")
         df["cumsum"] = pd.to_numeric(df["cumsum"], errors="coerce")
         df = df.dropna()
@@ -161,45 +173,37 @@ class EnergyHistoryBackfill(hass.Hass):
         # All three conditions are evaluated against the pre-dropna index together
         # to avoid a boolean-Series alignment mismatch after row removal.
         raw_diff = df["cumsum"].diff()
-        df["gross_kwh"] = raw_diff.clip(lower=0) * unit_multiplier
+        df["gross_kwh"] = raw_diff.clip(lower=0) * factor
         valid = raw_diff.notna() & (raw_diff >= 0) & (df["gross_kwh"] < MAX_HOURLY_KWH)
         df = df[valid]
 
         df_new = df[["timestamp", "gross_kwh"]].reset_index(drop=True)
         _LOGGER.info("After diff & filtering: %d clean hourly rows.", len(df_new))
 
-        # ── 3. Load existing CSV ──────────────────────────────────────────────
-        df_cache = pd.DataFrame(columns=["timestamp", "gross_kwh"])
-        if CACHE_PATH.exists():
-            try:
-                df_cache = pd.read_csv(CACHE_PATH)
-                ts = pd.to_datetime(df_cache["timestamp"])
-                if ts.dt.tz is not None:
-                    ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
-                df_cache["timestamp"] = ts
-                _LOGGER.info("Loaded %d existing rows from %s.", len(df_cache), CACHE_PATH.name)
-            except (OSError, pd.errors.ParserError) as exc:
-                _LOGGER.warning("Could not read existing CSV (%s) — will create fresh.", exc)
-
-        # ── 4. Merge — CSV wins on conflicts ──────────────────────────────────
-        combined = (
-            pd.concat([df_new, df_cache])  # cache last → keep="last" favours it
-            .drop_duplicates(subset=["timestamp"], keep="last")
-            .sort_values("timestamp")
-            .dropna(subset=["timestamp", "gross_kwh"])
-            .reset_index(drop=True)
-        )
+        # ── 3. Merge into the existing CSV — its rows win on conflicts ─────────
+        # The first training of the main app writes the same file at about the same time:
+        # read, merge, and replace under the lock that it uses too.
+        with storage.file_lock(cache_path):
+            converts = factor != 1.0 and not self.args.get("energy_unit")  # older versions used the setting too
+            history_units.before_import(cache_path, cache_path.parent / "units.json", converts)
+            df_cache = storage.read_history_csv(cache_path, ["gross_kwh"], timezone=timezone)
+            _LOGGER.info("Loaded %d existing rows from %s.", len(df_cache), cache_path)
+            combined = (
+                pd.concat([df_new, df_cache] if not df_cache.empty else [df_new])  # cache last → keep="last" favours it
+                .drop_duplicates(subset=["timestamp"], keep="last")
+                .sort_values("timestamp")
+                .dropna(subset=["timestamp", "gross_kwh"])
+                .reset_index(drop=True)
+            )
+            storage.write_csv(combined, cache_path)
 
         added = len(combined) - len(df_cache)
         date_range = f"{combined['timestamp'].min().date()} → {combined['timestamp'].max().date()}"
 
-        # ── 5. Save ───────────────────────────────────────────────────────────
-        combined.to_csv(CACHE_PATH, index=False)
-
         _LOGGER.info(
             "Saved %d rows to %s (%+d rows added). Range: %s.",
             len(combined),
-            CACHE_PATH.name,
+            cache_path,
             added,
             date_range,
         )

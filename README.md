@@ -92,6 +92,9 @@ In HA go to **Settings → Add-ons → Add-on Store**, install **AppDaemon**, th
     ├── heating_season.py
     ├── model.py
     ├── physics.py
+    ├── storage.py
+    ├── history_units.py
+    ├── units.py
     ├── clustering.py
     ├── weather.py
     ├── const.py
@@ -300,6 +303,9 @@ Unpinned packages can change on any restart. The app retrains at startup when sc
                ├── heating_season.py
                ├── model.py
                ├── physics.py
+               ├── storage.py
+               ├── history_units.py
+               ├── units.py
                ├── clustering.py
                ├── weather.py
                ├── const.py
@@ -318,7 +324,7 @@ Unpinned packages can change on any restart. The app retrains at startup when sc
    ```
    HA Energy Forecast initialising…
    ML engine: LightGBM
-   Config validated — lat=…
+   Config validated — timezone=…
    HA Energy Forecast ready.
    ```
 
@@ -409,9 +415,8 @@ energy_forecast:
   # Lower = recent data weighted more heavily. 0 = disable weighting.
   weight_halflife_days: 90
 
-  # Unit of your energy_sensor (default: kWh). Set to MWh or Wh if your sensor
-  # reports in a different unit (some integrations default to MWh).
-  # If you add this after the app has been running, delete energy_history.csv first.
+  # Only if the unit that Home Assistant shows for your energy_sensor is wrong or missing.
+  # It then counts instead of that unit. See "Units" in the README.
   # energy_unit: kWh
 
   # EV charging detection thresholds (defaults shown).
@@ -485,6 +490,8 @@ energy_forecast:
 
 ### Parameter reference
 
+A setting that takes a list also accepts a single value.
+
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|
 | `energy_sensor` | Yes | — | Entity ID of your cumulative grid-import kWh meter (`state_class: total_increasing`) |
@@ -494,11 +501,11 @@ energy_forecast:
 | `srg_client_secret` | No | — | SRG-SSR API client secret |
 | `outdoor_temp_sensor` | No | — | Entity ID of an outdoor temperature sensor. Blended with forecast for hours 0–6 |
 | `timezone` | No | HA's own configured timezone, else `Europe/Zurich` | IANA timezone name. If set and it differs from Home Assistant's own configured timezone, a WARNING is logged at startup — a mismatch shifts historical timestamps by the offset between the two zones (daytime consumption can appear to occur at night). Also honoured by the backfill tool (see [Backfilling history](#backfilling-history)). |
-| `weight_halflife_days` | No | `90` | Sample weight half-life in days. Must be `≥ 1`. Typical range: 60–180 (lower = recent data weighted more heavily). |
+| `weight_halflife_days` | No | `90` | Sample weight half-life in days. Typical range: 60–180 (lower = recent data weighted more heavily). `0` switches the weighting off, and with it the lower weight of hours with an open window. |
 | `ev_charging_threshold_kwh` | No | `7` | Hours above this value (kWh/h) are treated as EV charging (threshold-based detection) |
 | `ev_charger_kw` | No | `9.0` | Fixed charger power subtracted from EV hours (kW) |
 | `ev_charging_sensor` | No | — | Entity ID of a cumulative wallbox energy meter (`total_increasing`, e.g. `sensor.wallbox_total_energy`). When set, actual sensor readings replace threshold-based EV detection within the sensor's own history — required for variable-power solar-surplus charging where grid import never exceeds the threshold. Falls back to threshold detection if the sensor returns no data at all, and automatically for any date outside the sensor's recorded history window (both before it was first configured and after its most recent cached reading). |
-| `energy_unit` | No | `kWh` | Unit reported by your `energy_sensor`. Supported: `kWh`, `MWh`, `Wh`. Set to `MWh` if your sensor reports in megawatt-hours (some integrations default to MWh). Values are converted to kWh before storage. If you add this after the app has been running, **delete `energy_history.csv`** so it rebuilds with correct values. Also accepted by the backfill tool. |
+| `energy_unit` | No | — | Unit of your `energy_sensor`, used **instead of** the unit that Home Assistant shows for it, also by the import tool. You only need it if that unit is wrong or missing. An unknown unit stops the start with a message. See [Units](#units). |
 | `solar_production_sensor` | No | — | Entity ID of a cumulative solar production kWh meter (`total_increasing`). Adds solar generation to the training target. See [Solar PV + battery](#solar-pv--battery). |
 | `grid_export_sensor` | No | — | Entity ID of a cumulative grid-export kWh meter (`total_increasing`). Subtracts exported energy from the training target. Recommended when solar is configured. |
 | `battery_charge_sensor` | No | — | Entity ID of a cumulative battery charge kWh meter (`total_increasing`). Subtracts battery charging from the training target. |
@@ -511,7 +518,7 @@ energy_forecast:
 | `enable_regimes` | No | `false` | Enable [Daily Regime Clustering](#daily-regime-clustering-optional). Groups historical 24h profiles and predicts the regime for tomorrow. Requires `scikit-learn`. |
 | `regime_count` | No | `5` | Number of distinct daily patterns to identify (e.g. Workday, Weekend, High-Heating). Typical range: 3–7. Set to `0` to enable Auto-K (selects K ∈ [2, 8] via inertia elbow; experimental). |
 | `baseline_mode` | No | `false` | When `true`, subtracts all `sub_energy_sensors` from the training target so the model learns the household baseline without controllable-appliance noise. Mirrors the same subtraction at prediction time. See [Baseline / Passive mode](#baseline--passive-mode). |
-| `baseline_included_sensors` | No | `[]` | When `baseline_mode: true`, sensors listed here are **kept** in the training target (not subtracted). Use to include heating/DHW sub-sensors in the baseline model while still removing schedulable appliances (dishwasher, washer) for clean scenario deltas. Sensors absent from this list are subtracted as before. |
+| `baseline_included_sensors` | No | `[]` | When `baseline_mode: true`, sensors listed here are **kept** in the training target (not subtracted). Use to include heating/DHW sub-sensors in the baseline model while still removing schedulable appliances (dishwasher, washer) for clean scenario deltas. Sensors absent from this list are subtracted as before. A sensor that is not in `sub_energy_sensors` gives a warning in the log. |
 | `drop_feature_groups` | No | `[]` | **Experimental.** Feature groups the model is trained without: `thermal_pressure` (the six thermal-pressure / infiltration features) and `heating_buffer` (`heating_buffer_temp`). An unknown name stops startup with an error. Takes effect at the next retrain (also when you remove it); the saved model keeps its own feature list, so a restart in between changes nothing. `sensor.energy_forecast_thermal_pressure_net` keeps its value either way. Leave empty until the shadow check in `backtest/README.md` has passed (ROADMAP #120). |
 | `climate_entities` | No | `[]` | List of HA `climate` entity IDs. Used to derive `thermal_pressure` (area-weighted setpoint − current temp, in °C·h). See [Thermal & DHW modeling](#thermal--dhw-modeling). |
 | `climate_room_areas` | No | `{}` | Dict mapping `climate` entity IDs to floor areas in m² (e.g. `climate.living_room: 30`). Used to area-weight `thermal_pressure` so larger rooms have more influence. Rooms not listed default to 15 m². |
@@ -528,11 +535,11 @@ energy_forecast:
 | `mqtt_discovery` | No | `false` | Enable MQTT Discovery mode. Registers all sensors in the HA entity registry (area assignment, labels). Requires a running MQTT broker and the AppDaemon MQTT plugin. See [MQTT Discovery](#mqtt-discovery-optional) |
 | `mqtt_namespace` | No | `mqtt` | AppDaemon MQTT plugin namespace. Must match the `namespace:` key in the MQTT plugin block of `appdaemon.yaml` |
 | `mqtt_discovery_prefix` | No | `homeassistant` | HA MQTT discovery prefix. Change only if your HA instance uses a non-default discovery prefix |
-| `heating_temp_on` | No | learned (fallback `12.0`) | Daily-mean outdoor temperature (°C) below which heating is projected ON for a forecast day. Set **together with** `heating_temp_off` to override the thresholds hef learns at each retrain from the heating label (`physics.heating_sub_meter_sensor` if configured, else `heating_system_active_entity`). Setting only one is ignored with a warning. Learned values are shown in the `heating_season` attribute of `sensor.energy_forecast_today`. |
+| `heating_temp_on` | No | learned (fallback `12.0`) | Daily-mean outdoor temperature (°C) below which heating is projected ON for a forecast day. Set **together with** `heating_temp_off` to override the thresholds hef learns at each retrain from the heating label (`physics.heating_sub_meter_sensor` if configured, else `heating_system_active_entity`). Setting only one is ignored with a warning; a value above `heating_temp_off` stops the start with an error. Learned values are shown in the `heating_season` attribute of `sensor.energy_forecast_today`. |
 | `heating_temp_off` | No | learned (fallback `16.0`) | Daily-mean outdoor temperature (°C) above which heating is projected OFF. Between the two thresholds the previous day's state is held. |
 | `heating_setpoint_on` | No | `20.0` | Climate setpoint (°C) projected when heating is ON. Used to compute `thermal_pressure` for future hours. |
 | `heating_setpoint_off` | No | `12.0` | Climate setpoint (°C) projected when heating is OFF (e.g. night/summer setback). |
-| `physics` | No | — | Optional block configuring DHW tank and override modelling. Omitting the block leaves behaviour unchanged. Even `physics: {}` (empty) activates the feature. See [Physics model](#physics-model-dhw-and-override-modelling-optional). |
+| `physics` | No | — | Optional block configuring DHW tank and override modelling. Omitting the block leaves behaviour unchanged. Even `physics: {}` (empty) activates the feature; `physics: false` switches it off. See [Physics model](#physics-model-dhw-and-override-modelling-optional). |
 | `physics.dhw_tank_temp_sensor` | No | — | Entity ID of a DHW tank temperature sensor (°C). Also sourced as the `buffer_temp` column used for DHW calibration and schedule inference. |
 | `physics.heating_buffer_temp_sensor` | No | — | Entity ID of a heating buffer temperature sensor (°C). Sourced as the `heating_buffer_temp` feature. |
 | `physics.heating_sub_meter_sensor` | No | — | Entity ID of a cumulative kWh meter measuring **space heating only** (excluding DHW). Supplies the heating label for the learned `heating_temp_on`/`heating_temp_off` thresholds; without it, `heating_system_active_entity` is used. |
@@ -561,14 +568,23 @@ The `program_sensor` sub-key enables per-program appliance signatures (requires 
 
 After install you will see sensors in **Developer Tools → States** under the `sensor.energy_forecast_*` prefix. With [MQTT Discovery](#mqtt-discovery-optional) enabled they appear as a single **HA Energy Forecast** device in the entity registry.
 
+A value that is not known is shown as `unknown`, not as 0. One exception: past hours of today without a measurement still count as 0 in the total and the blocks of today. In the scenario sensors, past blocks of today are 0. An hour without a value is left out of the hourly forecast.
+
 All sensors have `unit_of_measurement: kWh` and carry `attribution`, `model_engine`, and `last_trained` attributes.
 
 > **Note — MQTT Discovery entity IDs:** When `mqtt_discovery: true` is set, Home Assistant
-> creates entities under the device "HA Energy Forecast". Entity IDs take the form
-> `sensor.ha_energy_forecast_<unique_id>` (e.g. `sensor.ha_energy_forecast_energy_forecast_today`).
-> Block forecast sensors use `HH_MM_HH_MM` format for time slots (e.g. `sensor.ha_energy_forecast_energy_forecast_today_06_00_09_00` for 06:00–09:00).
-> The `sensor.energy_forecast_*` IDs in the table below reflect the `set_state()` path; update
-> any automations accordingly when switching modes.
+> creates entities under the device "HA Energy Forecast". The tables below show the ids without MQTT
+> Discovery. With it, new entities get these ids; entities that already exist keep theirs:
+>
+> | Without MQTT Discovery | With MQTT Discovery |
+> |---|---|
+> | `sensor.energy_forecast_<name>` | `sensor.ha_energy_forecast_energy_forecast_<name>`, e.g. `sensor.ha_energy_forecast_energy_forecast_today` |
+> | `…_today_low`, `…_today_high` (also `next_3h`, `tomorrow`) | `…_today_low_10th_pct`, `…_today_high_90th_pct` |
+> | `…_today_06_09` (block) | `…_today_06_00_09_00` |
+> | `…_today_06_09_10th_pct`, `…_90th_pct` | `…_today_06_00_09_00_p10`, `…_p90` |
+> | `sensor.energy_forecast_hourly` | `sensor.ha_energy_forecast_hourly` |
+> | `sensor.energy_forecast_thermal_pressure_net` | `sensor.ha_energy_forecast_thermal_pressure_net` |
+> | `binary_sensor.energy_forecast_unusual_consumption` | `binary_sensor.ha_energy_forecast_unusual_consumption` |
 
 ### Forecast totals
 
@@ -576,7 +592,7 @@ All sensors have `unit_of_measurement: kWh` and carry `attribution`, `model_engi
 |-----------|-------------|
 | `sensor.energy_forecast_next_1h` | Predicted consumption for the next hour |
 | `sensor.energy_forecast_next_3h` | Predicted consumption for the next 3 hours |
-| `sensor.energy_forecast_today` | Total for today (midnight to midnight): actuals for elapsed hours + forecast for remaining hours. Attributes: `shap_top_features` (top driving features), `shap_narrative` (human-readable explanation, e.g. "Mainly driven by: current outdoor temperature; yesterday's same-hour consumption"; per-appliance sub-sensor features read like "last week's dishwasher consumption"). `shap_top_features` keeps the raw column names. |
+| `sensor.energy_forecast_today` | Total for today (midnight to midnight): actuals for elapsed hours + forecast for remaining hours. Attributes: `shap_top_features` (top driving features with their share of all influences, from 0 to 1), `shap_narrative` (human-readable explanation, e.g. "Mainly driven by: current outdoor temperature (34 %); yesterday's same-hour consumption (12 %)"; per-appliance sub-sensor features read like "last week's dishwasher consumption"). `shap_top_features` keeps the raw column names. |
 | `sensor.energy_forecast_tomorrow` | Predicted total for tomorrow |
 | `sensor.energy_forecast_hourly` | Hourly forecast for the next 48 hours (MQTT mode: `sensor.ha_energy_forecast_hourly`). State: the time the forecast was made. Attribute `forecast`: one record per hour. See [Hourly forecast](#hourly-forecast). |
 
@@ -645,7 +661,7 @@ Slots: `00_03`, `03_06`, `06_09`, `09_12`, `12_15`, `15_18`, `18_21`, `21_24` (8
 
 | Entity ID | Description |
 |-----------|-------------|
-| `sensor.energy_forecast_ev_today` | EV kWh detected in grid import today |
+| `sensor.energy_forecast_ev_today` | EV kWh detected in grid import today; `unknown` if consumption could not be read |
 | `sensor.energy_forecast_ev_yesterday` | EV kWh detected in grid import yesterday |
 
 These sensors carry `ev_threshold_kwh` and `ev_charger_kw` as attributes.
@@ -655,20 +671,20 @@ These sensors carry `ev_threshold_kwh` and `ev_charger_kw` as attributes.
 | Entity ID | Description |
 |-----------|-------------|
 | `sensor.energy_forecast_model_mae` | Model mean absolute error (kWh). Attributes include `cv_mae`, `model_engine`, `last_trained` |
-| `sensor.energy_forecast_mae_7d` | Rolling mean absolute error over the last 7 days. Attribute `n_pairs` shows how many prediction–actual pairs were used. State is `"0.0"` until enough history accumulates. With `baseline_mode`, actuals exclude the energy of the `baseline_mode` sub-meters (the same definition the model trains on). |
+| `sensor.energy_forecast_mae_7d` | Rolling mean absolute error over the last 7 days. Attribute `n_pairs` shows how many prediction–actual pairs were used. `unknown` until enough history accumulates. With `baseline_mode`, actuals exclude the energy of the `baseline_mode` sub-meters (the same definition the model trains on). |
 | `sensor.energy_forecast_mae_30d` | Rolling MAE over the last 30 days (`n_pairs` attribute). Reaches full depth after ~30 days. Same actuals definition as `mae_7d`. |
-| `sensor.energy_forecast_setup_status` | Setup health check. State is `ok` when all packages loaded correctly, or `missing_packages` when one or more pip packages failed to import. The `missing_packages` attribute lists the affected package names — use it to diagnose install issues directly from **Developer Tools → States** without reading AppDaemon logs. |
+| `sensor.energy_forecast_setup_status` | Setup health check. State is `ok` when all packages loaded correctly, `missing_packages` when one or more pip packages failed to import (without `pandas` or `numpy` there is no forecast until they are installed and AppDaemon is restarted), or `unsupported_unit` when a sensor has a unit that cannot be converted (see [Units](#units)). The `missing_packages` attribute lists the affected package names — use it to diagnose install issues directly from **Developer Tools → States** without reading AppDaemon logs. |
 | `sensor.energy_forecast_relative_mae_7d` | Rolling relative MAE over the last 7 days (%). Normalized accuracy independent of consumption scale. Same actuals definition as `mae_7d`. |
 | `sensor.energy_forecast_relative_mae_30d` | Rolling relative MAE over the last 30 days (%). Same actuals definition as `mae_7d`. |
-| `sensor.energy_forecast_block_mae_7d` / `_30d` | Mean absolute error of the 3 h block totals (kWh per block; clock-aligned blocks, counted only when all 3 hours have actuals). With the daily bias below, this is the primary accuracy number; hourly MAE is secondary because it rewards under-forecasting. Attributes: `n_blocks`, `naive_block_mae` and `skill_vs_naive_pct` (against the naive same-hour mean of the 2–8 days before; above 0 means the forecast beats it), `hourly_mae`, `hourly_naive_mae`, `hourly_skill_vs_naive_pct`, `block_hours`. `hourly_mae` covers all scored hours while `hourly_naive_mae` covers only hours that have a naive value, so `1 − hourly_mae / hourly_naive_mae` need not equal `hourly_skill_vs_naive_pct`. In the 30-day window the naive baseline is thin for the first days, because actuals are kept for 30 days. `unavailable` until enough history accumulates. |
-| `sensor.energy_forecast_daily_bias_7d` / `_30d` | Mean daily bias, forecast minus actual (kWh/day; negative means under-forecast), over days with at least 22 hours of actuals. Attributes: `bias_pct` (% of actual consumption on those days), `daily_abs_error`, `n_days`. `unavailable` when no day qualifies. |
-| `sensor.energy_forecast_thermal_pressure_net` | Thermal pressure (heat deficit minus solar gain) for the current hour. Unit: °C·m². Attribute: `tau_hours` (building thermal time constant in hours; `null` when uncalibrated). Consumed by `ha-energy-manager` heat pump optimiser. |
+| `sensor.energy_forecast_block_mae_7d` / `_30d` | Mean absolute error of the 3 h block totals (kWh per block; clock-aligned blocks, counted only when all 3 hours have actuals). With the daily bias below, this is the primary accuracy number; hourly MAE is secondary because it rewards under-forecasting. Attributes: `n_blocks`, `naive_block_mae` and `skill_vs_naive_pct` (against the naive same-hour mean of the 2–8 days before; above 0 means the forecast beats it), `hourly_mae`, `hourly_naive_mae`, `hourly_skill_vs_naive_pct`, `block_hours`. `hourly_mae` covers all scored hours while `hourly_naive_mae` covers only hours that have a naive value, so `1 − hourly_mae / hourly_naive_mae` need not equal `hourly_skill_vs_naive_pct`. In the 30-day window the naive baseline is thin for the first days, because actuals are kept for 30 days. `unknown` until enough history accumulates. |
+| `sensor.energy_forecast_daily_bias_7d` / `_30d` | Mean daily bias, forecast minus actual (kWh/day; negative means under-forecast), over days with at least 22 hours of actuals. Attributes: `bias_pct` (% of actual consumption on those days), `daily_abs_error`, `n_days`. `unknown` when no day qualifies. |
+| `sensor.energy_forecast_thermal_pressure_net` | How far the rooms are below their target temperature right now, averaged by floor area, minus the gain from the sun (°C). It uses the thermostat states in Home Assistant; a room without a temperature or target, or with its thermostat switched off, is left out. If all thermostats are off it is 0. Otherwise, without any usable room, it is `unknown` (`unavailable` without MQTT), and without `climate_entities` it is 0. Attributes: `gross` (without the sun), `solar_known` (`false`: no radiation data for this hour, so the sun is not subtracted), `rooms_used`, `rooms_total`, `tau_hours` (building thermal time constant in hours; `null` when uncalibrated). `ha-energy-manager` uses it only in its older on/off heating logic; there, an unknown value counts as 0. |
 
 ### Anomaly detection
 
 | Entity ID | Description |
 |-----------|-------------|
-| `binary_sensor.energy_forecast_unusual_consumption` | `on` when the latest actual consumption deviates more than `anomaly_sigma_threshold` std-deviations from the stored day-ahead prediction. `off` during cold-start (< 10 matched hours). Same actuals definition as `mae_7d`. Attributes: `residual_kwh`, `residual_std_kwh`, `sigma_threshold`, `n_pairs`. |
+| `binary_sensor.energy_forecast_unusual_consumption` | `on` when the latest actual consumption deviates more than `anomaly_sigma_threshold` std-deviations from the stored day-ahead prediction. `off` during cold-start (< 10 matched hours) and when the newest actual is more than 3 hours old. Same actuals definition as `mae_7d`. Attributes: `residual_kwh`, `residual_std_kwh`, `sigma_threshold`, `n_pairs`. |
 
 ---
 
@@ -718,7 +734,7 @@ fetch_forecast()  [SRG-SSR → Open-Meteo fallback]
 | Sensor update | ~2 minutes after startup |
 | Retrain | Every 7 days (168 hours) |
 | Sensor update | Every hour |
-| Adaptive retrain | Any hourly update where live day-ahead MAE exceeds `adaptive_retrain_threshold` × CV MAE (≥ 24 matched pairs required; 24h cooldown between triggers) |
+| Adaptive retrain | Any hourly update where live day-ahead MAE exceeds `adaptive_retrain_threshold` × CV MAE (≥ 24 matched pairs of the current model required; 24h cooldown between triggers and after a rollback) |
 
 ### Features used
 
@@ -782,10 +798,52 @@ event: RELOAD_ENERGY_MODEL
 
 `energy_history.csv` grows at roughly **50 KB/month**. It is automatically compacted (sorted, deduplicated) on each weekly retrain. To force a full re-fetch from the HA database, delete the file — the next retrain will rebuild it from scratch.
 
+### Units
+
+The app calculates in kWh and °C and converts every reading by the unit that Home Assistant shows for the sensor. Nothing has to be set.
+
+- **Energy:** mWh, Wh, kWh, MWh, GWh, J, kJ, MJ, GJ. Upper and lower case matter, because `mWh` and `MWh` differ by a factor of a billion.
+- **Temperature:** °C, °F, K. Thermostats use the unit system of Home Assistant.
+- **No unit:** kWh or °C is assumed, with one warning in the log.
+- **Your own temperature settings**, for example the heating thresholds, are always in °C.
+
+If a sensor has another unit, for example kW, `sensor.energy_forecast_setup_status` shows `unsupported_unit` and names the sensor in the attribute `unsupported_units`. If it is the energy meter, solar, grid export or battery, there is no training and no forecast until it is corrected, because consumption is calculated from these meters. Any other sensor is left out.
+
+**After the update from a version without this conversion**, the app looks once at each stored history. If the sensor does not report in kWh or °C, the file is converted, or started again if the unit is smaller than MJ, because most of those values were dropped before. The old file is kept as `<name>.before-units`. While Home Assistant does not show a unit for a sensor, its file is used as it is but not written; after a day it is taken to be in kWh or °C. Home Assistant shows a notification, and the forecast comes back after a new model is trained. The app remembers in `units.json` that this is done; do not delete that file.
+
+### Damaged files
+
+The app keeps its history, model, and schedule in files that Home Assistant cannot restore. It protects them like this:
+
+- A file is written completely under a temporary name first and then replaces the old one, so a restart or a full disk cannot leave half a file.
+- If a file is damaged, the app keeps using what can still be read. It saves a copy of the damaged file next to it as `<name>.damaged-<date>-<time>` (at most three per file) and shows one Home Assistant notification with the names.
+- If a file cannot be read at all, for example because of a storage error, the app does not write to it and tries again later. A retrain that needs the file is skipped, and the current model stays in use.
+- The same applies if a history file has content but no usable row. The notification then says that training waits: restore the file from a backup, or delete it to start again with the last 30 days from Home Assistant.
+- Model files that come from two different training runs are not used together. The app goes on with the newest archived model that loads and starts a new training.
+
+Times in the history files must look like `2026-01-31 14:00:00`. If you edit a file with a spreadsheet program, check that it did not change them: rows with other formats are dropped.
+
+After such a notification, check the free space and the health of the disk. If you can repair a copy, stop AppDaemon, put it back under the original name, and start AppDaemon again. You can delete the copies at any time.
+
+### What happens during an outage
+
+| Problem | What the app does |
+|---------|-------------------|
+| No successful update for 3 hours | The forecast sensors become `unavailable`, so nothing plans with an old forecast, and `get_scenario` gives no result. They return with the next successful update; the scenario sensors return with the next `get_scenario` that publishes. With `mqtt_discovery`, a scenario also expires about 3 hours after it was published. |
+| Restart of AppDaemon | A forecast younger than 3 hours stays. An older one, or any forecast without a usable model, is `unavailable` until the first successful update. |
+| Restart of Home Assistant or the MQTT broker | With `mqtt_discovery`, all entities are sent again. After a restart of the broker, their last values follow at once; after a restart of Home Assistant, with the next update about 2 minutes later. |
+| Weather forecast not reachable | The last weather forecast is used while it is recent enough. After that, typical values replace the weather. |
+| Weather archive not reachable during a retrain | No training, because a model trained without weather would be worse. The current model stays in use. |
+| Retrain fails for any reason | The current model and everything learned with it stay unchanged. The app tries again after 6 hours, or every hour if there is no model yet. |
+| No successful retrain for 24 hours, or no model at all | One Home Assistant notification with the reason. It disappears after the next successful retrain. |
+| You go back to an older version of the app | Delete `forecast_state.json` next to `energy_history.csv` before you update again; otherwise Home Assistant can show old forecasts once. |
+| You roll back the model | For 24 hours, neither an early retrain nor a restart brings a new model. The weekly retrain and `RELOAD_ENERGY_MODEL` still do, and so does a restart if a model file cannot be used, the ML libraries have a different version than at the training of the restored model, or a retrain has failed since the rollback. |
+
+An early retrain looks only at forecasts made by the current model and needs at least 24 of them with actual consumption, so a new model is not judged by the mistakes of the previous one.
+
 ### Fallback chain
 
-- **Weather API failure**: if the Open-Meteo request fails, the previous forecast is reused until the next successful fetch.
-- **Corrupt model pickle**: if the SHA-256 sidecar check fails at startup, a warning is logged and a cold-start retrain is triggered automatically.
+- **Corrupt model pickle**: if the SHA-256 sidecar check fails at startup, a warning is logged, the newest archived model that loads is used, and a retrain is started automatically.
 
 ---
 
@@ -800,8 +858,9 @@ energy_history_backfill:
   class: EnergyHistoryBackfill
   energy_sensor: sensor.your_grid_import_sensor
   ha_db_path: /homeassistant/home-assistant_v2.db  # adjust path for your setup
-  # energy_unit: MWh  # add if your sensor reports in MWh or Wh (default: kWh)
+  # energy_unit: MWh  # only if the unit of the statistics is wrong or missing
   # timezone: Europe/Zurich  # only needed if AppDaemon's timezone differs from HA's; warns on mismatch
+  # cache_path: /path/to/energy_history.csv  # only if the main app has cache_path: the same value
 ```
 
 Common database paths:
@@ -816,7 +875,7 @@ Common database paths:
 ```
 Retrieved N raw statistic rows from DB.
 After diff & filtering: N clean hourly rows.
-Saved N rows to energy_history.csv (+N rows added). Range: YYYY-MM-DD → YYYY-MM-DD.
+Saved N rows to <path>/energy_history.csv (+N rows added). Range: YYYY-MM-DD → YYYY-MM-DD.
 Backfill complete — remove 'energy_history_backfill' from apps.yaml and delete energy_history_backfill.py.
 ```
 
@@ -834,7 +893,7 @@ Backfill complete — remove 'energy_history_backfill' from apps.yaml and delete
 | [SRG-SSR Forecast API](https://developer.srgssr.ch) | 7-day hourly forecast | Free API key |
 | [Open-Meteo Forecast](https://open-meteo.com/) | Forecast fallback | Nothing (free, no key) |
 
-Both SRG-SSR and Open-Meteo provide temperature, precipitation, sunshine, and wind data. SRG-SSR offers higher spatial resolution for Swiss locations. When SRG-SSR credentials are configured, the app resolves the nearest weather station from your `latitude`/`longitude` (via the v2 `/geolocations` endpoint), then fetches a 7-day hourly forecast from `/forecastpoint/{id}`. Open-Meteo is supplemented for cloud cover and direct radiation, and to anchor the 3-day rolling temperature feature with measured history. If credentials are not configured, or if any SRG-SSR request fails, Open-Meteo is used automatically — the app will never fail to produce a forecast due to a weather API issue.
+Both SRG-SSR and Open-Meteo provide temperature, precipitation, sunshine, and wind data. SRG-SSR offers higher spatial resolution for Swiss locations. When SRG-SSR credentials are configured, the app resolves the nearest weather station from your `latitude`/`longitude` (via the v2 `/geolocations` endpoint), then fetches a 7-day hourly forecast from `/forecastpoint/{id}`. Open-Meteo is supplemented for cloud cover and direct radiation, and to anchor the 3-day rolling temperature feature with measured history. If credentials are not configured, or if any SRG-SSR request fails, Open-Meteo is used automatically. If Open-Meteo is down as well, see [What happens during an outage](#what-happens-during-an-outage).
 
 ---
 
@@ -862,7 +921,7 @@ total_consumption = grid_import − grid_export
 
 Any subset can be configured — e.g. solar-only without a battery, or just `grid_export_sensor` to cancel self-consumption. Sensors not configured are treated as zero.
 
-**Sensor requirements:** all sensors must be *cumulative* kWh entities (`device_class: energy`, `state_class: total_increasing`). If your inverter only exposes instantaneous power (W or kW), create a **Riemann sum integration helper** in HA first (**Settings → Helpers → Add helper → Riemann sum integral**).
+**Sensor requirements:** all sensors must be *cumulative* energy entities (`device_class: energy`, `state_class: total_increasing`). If your inverter only exposes instantaneous power (W or kW), create a **Riemann sum integration helper** in HA first (**Settings → Helpers → Add helper → Riemann sum integral**).
 
 ### Hardware examples
 
@@ -1319,7 +1378,7 @@ Dashboard YAML files are in the `dashboard/` directory. To import them into Home
 - Use the [backfill tool](#backfilling-history) to import history from the HA SQLite DB.
 
 **`Insufficient history (N h). Skipping.`**
-- Fewer than 48 hours of data are available (training additionally needs ≥ 100 clean rows). The app will retry on the next training cycle. Normal on a new install — history accumulates automatically.
+- Fewer than 48 hours of data are available (training additionally needs ≥ 100 clean rows). The app tries again every hour. Normal on a new install — history accumulates automatically.
 - **New installs:** run the [backfill tool](#backfilling-history) to import existing HA history before the first training run. Without it, you will not receive a forecast until at least 48 hours of history and 100 clean hourly rows have been collected.
 
 **`ML engine: sklearn GBR` instead of LightGBM**

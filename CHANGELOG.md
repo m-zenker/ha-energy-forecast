@@ -11,10 +11,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - `backtest/shadow_guard.py`, `backtest/shadow_nightly.sh` — the shadow runner no longer sends a parity alert when its retrained model differs from live only because of rounding between the two CPU types. It checks that live's own model still reproduces the forecast, that nothing in the saved models shows a different training (settings, feature ranges, first tree, saved training values), and that the difference is at most 1.0 kWh/h; otherwise it alerts as before and now names the reason. If only the number of trees differs, in all three models alike, the alert says "possibly rounding". Such forecasts still stay out of the scoring. Backtest tooling only; live forecasts are unchanged.
+- **Breaking:** a value that is not known is now shown as `unknown` instead of 0. This applies to the forecast totals, blocks and bands, the model error, the accuracy sensors (some of them were `unavailable` before), the charging sensors and the scenario sensors. In the `forecast` attribute of the hourly sensor, an hour without a value is left out. Past hours of today without a measurement still count as 0 in the total of today, and past blocks of today are 0 in the scenario sensors. Check automations and templates that expect a number.
+
+- **Breaking:** `shap_top_features` now holds the share of each driver from 0 to 1, and `shap_narrative` shows it in percent. Before, the numbers were labelled kWh but were not. `dashboard/shap-importance.yaml` is adapted.
+
+- **Breaking:** with `mqtt_discovery`, the charging sensor for today has the state class `total_increasing`, so Home Assistant handles its reset at midnight. If a wallbox reading later replaces a higher estimate, Home Assistant may take the drop for a reset and count that energy twice in its statistics. The one for yesterday has no state class any more, because it is not a counter; Home Assistant may offer to delete its long-term statistics.
+
+- With `mqtt_discovery`, new installations get the entity ids listed in the README, whatever the Home Assistant version. Entities that already exist keep their ids and history.
+
+- **Breaking:** `physics: false` switches the physics model off; before, it switched it on. A text, a number or a list there also switches it off, with a warning. A `heating_temp_on` above `heating_temp_off` stops the start with an error.
+
+- Settings that take a list also accept a single value or a text with commas. `weight_halflife_days: 0` switches the weighting off instead of stopping the start. A sensor in `baseline_included_sensors` that is not in `sub_energy_sensors` gives a warning.
+
+- **Breaking:** the thermal pressure sensor now has the unit `°C`, which it always was, instead of `°C·m²`. Home Assistant may ask you once whether to convert its long-term statistics; choose to change the unit without converting the values. Until you do, it records no new long-term statistics for this sensor.
+
+- The thermal pressure sensor leaves out rooms whose thermostat is switched off. Before, such a room counted as too cold while it was below its old target. If all thermostats are off, the sensor shows 0.
 
 - `apps/energy_forecast/model.py` — the `lag_24h … NaN values` WARNING no longer fires on every prediction. Of the 48 horizon rows, 24 look up `lag_24h` in the future and are NaN by construction; the warning now counts only NaNs beyond those and fires when more than half of the remaining rows are missing (a real gap in `recent_actuals`). It is also logged once per distinct NaN count, so a burst of `get_scenario` calls (EM's legionella candidate walk scores up to 24 hours back-to-back) no longer repeats the identical line. Lags of 48 h and longer behave as before. Log-only, no change to predictions.
 
 ### Added
+
+- `apps/energy_forecast/energy_history_backfill.py` — new setting `cache_path` for the import tool. Use the same value as in the main app; before, the imported history went to the default place and was not used.
 
 - `apps/energy_forecast/energy_forecast.py` — the hourly forecast sensor (`sensor.ha_energy_forecast_hourly`) now also publishes `history`: the last 48 complete hours as `{start, forecast_day_ahead, actual}` plus `history_basis`. `forecast_day_ahead` is the first stored forecast for that hour (at most 25 h ahead, the value the 7/30-day MAE scores); `actual` is the baseline consumption on the training-target basis (EV and appliance sub-meters subtracted, EV-excluded hours `null`), `null` throughout while the actuals are still on the legacy basis (`history_basis: raw`). Missing hours stay `null` (never zero-filled), the spring-forward hour is dropped, and a failure building the history only logs a warning and never blocks the forecast publish. Additive attribute: the `forecast` attribute and the model are unchanged. Read by the EM dashboard consumption chart (past hours).
 - `backtest/experiments/chronos_baseline.py` — offline benchmark that compares the LightGBM forecast with pretrained forecasting models used without any training on this house (Chronos-2 with weather and calendar inputs, Chronos-Bolt on consumption history only). It reuses the forecast times of two earlier backtest windows and scores all arms with the existing backtest scorers. The models run in a separate Python env with PyTorch, so neither project env gains a dependency. The steps are documented in `backtest/README.md`. Backtest tooling, nothing to deploy.
@@ -34,6 +51,124 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
 
 ### Fixed
+
+- `apps/energy_forecast/model.py`, `apps/energy_forecast/energy_forecast.py` — on the day the clocks go forward, the hour that does not exist is no longer part of the forecast. It added about an hour of consumption to that day. A scheduled appliance run across the change now covers the right hours.
+
+- `apps/energy_forecast/ha_data.py`, `apps/energy_forecast/weather.py`, `apps/energy_forecast/const.py` — excluded ranges and SRG-SSR forecasts around a clock change work with pandas 2 as well as pandas 3, and so do appliances with a `program_sensor`.
+
+- `apps/energy_forecast/energy_forecast.py` — if pandas or numpy is missing, the setup status sensor says so. Before, the app failed to load without a message in Home Assistant.
+
+- `dashboard/` — the ids of the bands and of the unusual-consumption sensor match the entities that the app creates.
+
+- **Every sensor is converted by its own unit.** `apps/energy_forecast/units.py`, `apps/energy_forecast/ha_data.py` — before, only the main meter was converted, and only with `energy_unit`. A solar, battery or appliance meter in Wh or MWh, and a temperature in °F, was used as if it were kWh or °C. Now every reading is converted to kWh or °C, also if the unit of a sensor changes. The import tool uses the unit of the statistics if `energy_unit` is not set. A sensor with an unusable unit, for example kW, is shown in `sensor.energy_forecast_setup_status` as `unsupported_unit`; if it is one of the main meters, there is no training and no forecast until it is corrected. With sensors in kWh and °C nothing changes.
+
+- **After the update:** histories that were stored in another unit are converted once, with a copy, a notification and a new training before the next forecast (`apps/energy_forecast/history_units.py`). `energy_unit` now counts only if it is set, and an unknown value stops the start instead of being taken as kWh. After a conversion, the accuracy sensors can be wrong for up to 30 days, and a rollback to a model from before it gives wrong forecasts.
+
+- `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py` — the thermal pressure sensor shows the real demand of the rooms. Before, a room whose readings had not changed for two hours counted as warm enough, and missing radiation data was replaced by a typical value. The sensor now reads the thermostats directly, leaves out rooms without a reading and is unknown if there is none. The forecast does not change.
+
+- **Old forecasts no longer look current.** `apps/energy_forecast/energy_forecast.py` — the forecast sensors become `unavailable` after 3 hours without a successful update, and after a restart if the last forecast is older than that or no model can be used. Automations that read these sensors should handle `unavailable`.
+
+- `apps/energy_forecast/energy_forecast.py` — with `mqtt_discovery`, all entities are sent again after a restart of Home Assistant or the MQTT broker. Before, some stayed missing until AppDaemon restarted.
+
+- **A failed retrain no longer changes anything.** `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py`, `apps/energy_forecast/physics.py` — a retrain works on a copy, and the app switches to the new model only when it is complete. Before, a failed one could already have changed the hot-water calibration and the heating thresholds.
+
+- `apps/energy_forecast/energy_forecast.py` — if the weather archive cannot be reached, the current model is kept. Before, the app trained a worse one with typical weather values. A failed retrain is tried again after 6 hours, or every hour without a model, and a Home Assistant notification gives the reason after 24 hours, or at once without a model.
+
+- `apps/energy_forecast/energy_forecast.py` — after a rollback, early retrains and the retrain at startup pause for 24 hours. Before, they could undo the rollback within the hour. An early retrain now also counts only forecasts made by the current model.
+
+- `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/model.py` — an update that runs across a full hour no longer loses that hour in `today`.
+
+- `apps/energy_forecast/energy_forecast.py` — the unusual-consumption sensor switches off when there are no new consumption values for 3 hours, for example because the history cannot be read, and when the forecast becomes `unavailable`. A meter that is `unavailable` still counts as 0 kWh. Also, an outdoor temperature that is not a number or outside -60 to 60 °C is ignored.
+
+- `apps/energy_forecast/weather.py` — an SRG-SSR station number that is no longer valid is looked up again. Before, that needed a restart.
+
+- **Saved history is protected.** `apps/energy_forecast/storage.py` (new) — all history, model and state files are now replaced in one step, so a restart or a full disk no longer leaves half a file. A damaged file is no longer overwritten with an empty one: the readable rows are kept, a copy is saved next to it, and one Home Assistant notification names the files. A file that cannot be read, or in which nothing can be read, is not written, and a retrain that needs it is skipped. See "Damaged files" in the README.
+
+- `apps/energy_forecast/energy_history_backfill.py` — imported history is no longer lost when the first training saves the same file at the same time.
+
+- `apps/energy_forecast/model.py` — model files left from two different training runs, for example after a stop during a save, are no longer used together. The app goes on with the newest archived model that loads and starts a new training. If saving a model fails, the previous files are put back.
+
+- `apps/energy_forecast/model.py` — a rollback now uses the newest snapshot that loads, not only the last one, and also restores the learned appliance profiles. A skipped retrain no longer replaces these profiles.
+
+- `apps/energy_forecast/physics.py` — two hot-water schedule changes at the same moment are now both saved.
+
+- `apps/energy_forecast/energy_forecast.py` — warnings of the physics, heating season and clustering modules now appear in the log of the app.
+
+- `apps/energy_forecast/energy_forecast.py` — `adaptive_retrain_threshold: 0` now switches early retrains off, as documented. Before, it caused about one retrain a day.
+
+- `apps/energy_forecast/energy_forecast.py` — a blank or only partly filled key under `physics:` now keeps its default. Before, it could make every hourly update fail.
+
+- `apps/energy_forecast/energy_forecast.py` — a blank or invalid `area_m2` of a room now counts as the default of 20 m². Before, it stopped the app from starting.
+
+- `apps/energy_forecast/energy_forecast.py` — heating thresholds removed from `apps.yaml` no longer come back after a restart.
+
+- `apps/energy_forecast/energy_forecast.py` — in MQTT mode, the setup status sensor now lists the missing packages in its `missing_packages` attribute.
+
+- `apps/energy_forecast/physics.py` — a hot-water schedule with an invalid date or hour is now skipped with a warning, also when an older version already saved it. Before, it made every hourly update fail, even after a restart.
+
+- `apps/energy_forecast/energy_forecast.py` — a retrain that is skipped because of too few usable rows no longer resets the 24 h pause between early retrains, and is no longer logged as "Retrained".
+
+- `apps/energy_forecast/energy_forecast.py` — the hourly update now detects charging by threshold for hours outside the wallbox history, as the retrain does. Before, such hours counted as household consumption.
+
+- `apps/energy_forecast/energy_forecast.py` — if the wallbox history cannot be read, the hourly update falls back to threshold detection. Before, it discarded all recent consumption.
+
+- `apps/energy_forecast/energy_forecast.py` — switching to `mqtt_discovery` now also removes the old P10/P90 sensors of the 3 h blocks.
+
+- `apps/energy_forecast/energy_forecast.py` — `today` and the EV sensors now detect charging by threshold when the wallbox meter is unavailable. An idle wallbox counts as 0 kWh, and its standby power (up to 0.1 kWh per hour) does not count as charging.
+
+- `apps/energy_forecast/energy_forecast.py` — `ev_today` and `ev_yesterday` now show the full energy measured by the wallbox. Before, each hour was capped at `ev_charger_kw`.
+
+- `apps/energy_forecast/energy_forecast.py` — the daily update check announces only releases newer than the installed version, and tries again the next day if the notification could not be sent. If AppDaemon returns no result, it is sent at most twice.
+
+- `apps/energy_forecast/energy_forecast.py` — in MQTT mode, the hourly records are now published before the sensor state, so automations triggered by the state read the new records.
+
+- `apps/energy_forecast/model.py` — a sub-meter without any history (new or misspelled) no longer makes every retrain fail; the model is trained without it.
+
+- `apps/energy_forecast/model.py` — a heating-buffer sensor that was only just created no longer stops training.
+
+- `apps/energy_forecast/model.py` — if training the P10/P90 models fails, the previous ones no longer come back after a restart.
+
+- `apps/energy_forecast/model.py` — a retrain that is skipped or fails no longer changes the day types and fill values of the model in use.
+
+- `apps/energy_forecast/model.py` — if clustering fails in a retrain, the previous regime model is dropped. Before, every forecast then reported an error.
+
+- `apps/energy_forecast/model.py` — a sub-meter that cannot be read no longer stops the forecast; its inputs are filled like those of a meter without data.
+
+- `apps/energy_forecast/model.py` — the heating-buffer reading is now also used when both weather services fail.
+
+- `apps/energy_forecast/capture.py` — a capture that cannot be written, for example because the disk is full, no longer leaves a partial file behind, and old captures are still cleaned up.
+
+- `apps/energy_forecast/model.py` — a rollback no longer keeps parts of the newer model, such as its P10/P90 models, that the restored one did not have. If the files cannot be copied, for example because the disk is full, the current model stays complete.
+
+- `apps/energy_forecast/model.py` — a model whose metadata file is missing is no longer served with default settings; the app retrains instead.
+
+- `apps/energy_forecast/const.py` — forecasts no longer fail around a clock change when Open-Meteo is unavailable and only SRG data arrives.
+
+- `apps/energy_forecast/model.py` — training no longer stops when the weather service sends no humidity values; the documented default of 70 % is used. Forecasts fill missing humidity with the typical value from training.
+
+- `apps/energy_forecast/ha_data.py` — a comma in the reason text of `excluded_ranges.csv` no longer stops forecasts and retraining, in any row and also without quotes.
+
+- `apps/energy_forecast/ha_data.py` — a `device_tracker` or away entity with repeated time stamps no longer stops every retrain.
+
+- `apps/energy_forecast/ha_data.py` — retraining no longer fails when the last presence or away change was in the repeated hour of the October clock change.
+
+- `apps/energy_forecast/ha_data.py` — a thermostat that was unavailable for the whole fetch window, or that reports no room temperature, keeps its cached history.
+
+- `apps/energy_forecast/energy_history_backfill.py` — the backfill can read an existing history file that contains a midnight row without a time.
+
+- `apps/energy_forecast/weather.py` — failed weather requests no longer write the home coordinates to the log. The start line and the error for an invalid latitude or longitude no longer show the location either.
+
+- `apps/energy_forecast/weather.py` — an SRG-SSR answer without hourly rows now falls back to Open-Meteo cleanly; before, no forecast was published when Open-Meteo was down too.
+
+- `apps/energy_forecast/weather.py` — an SRG-SSR hour without a temperature now falls back to Open-Meteo instead of counting as 0 °C or stopping the update.
+
+- `apps/energy_forecast/weather.py` — null sunshine values from Open-Meteo no longer stop the weather fetch; they are filled with the median.
+
+- `apps/energy_forecast/weather.py` — the archive request is also retried when the connection breaks during the download.
+
+- `apps/energy_forecast/physics.py` — `set_dhw_schedule` now skips an unusable date, hour or temperature with a warning; before, it was saved and every later forecast update failed.
+
+- `apps/energy_forecast/physics.py` — a non-numeric target temperature in the override history no longer stops retraining.
 
 - `backtest/em_score.py` — the EM-rule shadow scorer no longer refuses a window only because older shadow rows outside it were made by an earlier version of the arm code. It now applies `--since` first and checks that the rows left share one arm code. Before, every reading since 2026-12-03 stopped with `rows come from different arm code`. New option `--origin-since` (local time, inclusive) also leaves out forecast runs issued before a given time. Use it after a ship: runs from before the ship look 48 h ahead and would otherwise be scored as if they came from the new code. Backtest tooling, nothing to deploy.
 

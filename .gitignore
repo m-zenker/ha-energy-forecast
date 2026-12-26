@@ -18,6 +18,9 @@ apps/energy_forecast/meta.pkl.sha256
 apps/energy_forecast/energy_history.csv
 apps/energy_forecast/regime_log.jsonl
 apps/energy_forecast/models/
+# copies of damaged data files and leftovers of interrupted saves (storage.py)
+*.damaged-*
+.*.tmp
 
 # HA database (large, local only)
 *.db
