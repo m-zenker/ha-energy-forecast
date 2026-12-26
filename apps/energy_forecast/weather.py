@@ -45,9 +45,10 @@ def _parse_sunshine_min(sunshine_seconds: list) -> list:
     """Convert Open-Meteo sunshine_duration (seconds) to minutes, clamped to [0, 60].
 
     Values above 60 min/h are physically impossible for hourly slots and indicate
-    API bugs or schema drift; they are clamped and logged as a warning.
+    API bugs or schema drift; they are clamped and logged as a warning. Null values
+    become NaN, so they are imputed by the median later.
     """
-    result = [s / 60.0 for s in sunshine_seconds]
+    result = [float("nan") if s is None else s / 60.0 for s in sunshine_seconds]
     over = [v for v in result if v > 60.0]
     if over:
         _LOGGER.warning(
@@ -56,7 +57,17 @@ def _parse_sunshine_min(sunshine_seconds: list) -> list:
             len(over),
             max(over),
         )
-    return [min(60.0, v) for v in result]
+    return [60.0 if v > 60.0 else v for v in result]
+
+
+def describe_error(exc: BaseException) -> str:
+    """Return log text for *exc* without the request address, which holds the home coordinates."""
+    import requests
+
+    if not isinstance(exc, requests.RequestException):
+        return f"{type(exc).__name__}: {exc}"
+    status = getattr(exc.response, "status_code", None)
+    return type(exc).__name__ if status is None else f"{type(exc).__name__} {status}"
 
 
 def fetch_historical_weather(
@@ -88,7 +99,7 @@ def fetch_historical_weather(
         f"&timezone={tz_encoded}"
     )
     max_attempts = len(_ARCHIVE_BACKOFF_S) + 1
-    last_exc: Exception | None = None
+    last_exc: requests.RequestException | None = None
     for attempt in range(max_attempts):
         try:
             res = requests.get(url, timeout=30)
@@ -97,17 +108,20 @@ def fetch_historical_weather(
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else None
             if status is None or (status < 500 and status != 429):
-                raise  # 4xx other than 429 (or no response object) — not transient, fail immediately
+                # 4xx other than 429 (or no response object) — not transient, fail immediately
+                raise type(exc)(describe_error(exc), response=exc.response) from None
             last_exc = exc
-        except (requests.ConnectionError, requests.Timeout) as exc:
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
             last_exc = exc
+        except requests.RequestException as exc:
+            raise type(exc)(describe_error(exc), response=exc.response) from None
         if attempt < max_attempts - 1:
             delay = _ARCHIVE_BACKOFF_S[attempt]
             _LOGGER.info(
                 "Open-Meteo archive request failed (attempt %d/%d): %s — retrying in %ds",
                 attempt + 1,
                 max_attempts,
-                last_exc,
+                describe_error(last_exc),
                 delay,
             )
             time.sleep(delay)
@@ -115,9 +129,9 @@ def fetch_historical_weather(
         _LOGGER.warning(
             "Open-Meteo archive request failed after %d attempts: %s",
             max_attempts,
-            last_exc,
+            describe_error(last_exc),
         )
-        raise last_exc
+        raise type(last_exc)(describe_error(last_exc), response=last_exc.response) from None
 
     h = res.json()["hourly"]
     n = len(h["time"])
@@ -192,9 +206,8 @@ def fetch_forecast(
                 _srg_token_expires_at = time.monotonic() + 55 * 60  # 55-minute window
             except (ValueError, KeyError):
                 _LOGGER.warning(
-                    "SRG-SSR auth failed — HTTP %s, body: %.200r — falling back to Open-Meteo.",
+                    "SRG-SSR auth failed — HTTP %s, unreadable answer — falling back to Open-Meteo.",
                     auth_res.status_code,
-                    auth_res.text,
                 )
                 return _tag_source(fetch_open_meteo(lat, lon, timezone=timezone), "open_meteo")
         token = _srg_token
@@ -224,18 +237,15 @@ def fetch_forecast(
         # 3. Get Forecast (60min intervals)
         forecast_url = f"https://api.srgssr.ch/srf-meteo/v2/forecastpoint/{geo_id}"
         res = requests.get(forecast_url, headers=headers, timeout=10)
+        if res.status_code in (400, 404):
+            _srg_geo_id.pop(loc_key, None)  # the station number is no longer valid: look it up again next time
         res.raise_for_status()
         try:
             data = res.json()
         except ValueError:
-            import re as _re
-
-            _title = _re.search(r"<title[^>]*>(.*?)</title>", res.text, _re.I | _re.S)
-            title_str = _title.group(1).strip() if _title else res.text[:120].strip()
             _LOGGER.warning(
-                "SRG-SSR forecast parse failed — HTTP %s, page: %r — falling back to Open-Meteo.",
+                "SRG-SSR forecast parse failed — HTTP %s, unreadable answer — falling back to Open-Meteo.",
                 res.status_code,
-                title_str,
             )
             return _tag_source(fetch_open_meteo(lat, lon, timezone=timezone), "open_meteo")
 
@@ -244,25 +254,28 @@ def fetch_forecast(
             records.append(
                 {
                     "timestamp": hour.get("date_time"),
-                    "temp_c": float(hour.get("TTT_C", 0)),
+                    "temp_c": float(hour["TTT_C"]),  # missing or null: fall back, never invent 0 °C
                     "precipitation_mm": float(hour.get("RRR_MM", 0)),
                     "sunshine_min": float(hour.get("SUN_MIN", 0)),
                     "wind_kmh": float(hour.get("FF_KMH", 0)),
                 }
             )
 
+        if not records:
+            raise ValueError("response has no hourly rows")
         srg_df = pd.DataFrame(records)
 
         # 3. Supplement with Open-Meteo: cloud/radiation + 3-day historical tail
         om_df = fetch_open_meteo(lat, lon, timezone=timezone)
         return _tag_source(_supplement_from_open_meteo(srg_df, om_df, timezone=timezone), "srg")
 
-    except (requests.RequestException, KeyError, ValueError) as exc:
+    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
         if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 401:
             _srg_token = None  # force re-auth on next call
             _srg_token_expires_at = 0.0
-        _LOGGER.warning("SRG-SSR forecast failed (%s) — falling back to Open-Meteo.", exc)
-        return _tag_source(fetch_open_meteo(lat, lon, timezone=timezone), "open_meteo")
+        _LOGGER.warning("SRG-SSR forecast failed (%s) — falling back to Open-Meteo.", describe_error(exc))
+    # Outside the except block: a later error must not carry the SRG error, with its address, along.
+    return _tag_source(fetch_open_meteo(lat, lon, timezone=timezone), "open_meteo")
 
 
 def _supplement_from_open_meteo(
@@ -284,13 +297,6 @@ def _supplement_from_open_meteo(
     if om_df.empty:
         return srg_df
 
-    srg_df = srg_df.copy()
-    try:
-        srg_df["timestamp"] = pd.to_datetime(srg_df["timestamp"])
-    except ValueError:
-        # SRG strings carry mixed UTC offsets (+01:00 / +02:00 across DST boundary);
-        # utc=True normalises them before converting to local time.
-        srg_df["timestamp"] = pd.to_datetime(srg_df["timestamp"], utc=True)
     srg_df = _strip_tz(srg_df, timezone)
     om_df = om_df.copy()
     om_df["timestamp"] = pd.to_datetime(om_df["timestamp"])
@@ -369,9 +375,10 @@ def fetch_open_meteo(lat: float, lon: float, timezone: str = "Europe/Zurich", pa
                 "humidity": h.get("relative_humidity_2m", [np.nan] * n),
             }
         )
-    except (requests.RequestException, KeyError, ValueError) as exc:
+    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
         _LOGGER.warning(
-            "Open-Meteo forecast fetch failed (%s) — weather features will be imputed from training medians.", exc
+            "Open-Meteo forecast fetch failed (%s) — weather features will be imputed from training medians.",
+            describe_error(exc),
         )
         # Typed empty frame: a bare columns-only DataFrame has object dtype, which
         # later makes np.exp()/np.maximum() fail in _engineer_features.

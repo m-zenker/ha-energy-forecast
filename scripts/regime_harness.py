@@ -180,8 +180,10 @@ class TrainRecorder(MagicMock):
                 kwargs = dict(kwargs)
                 args = (kwargs.pop("energy_df"), kwargs.pop("weather_df"))
             self.captured = {"_args": args, **kwargs}
+            return True
 
         self.train.side_effect = _train
+        self.clone_for_training = lambda: self  # _retrain() trains a copy
 
     def _get_child_mock(self, **kw):
         return MagicMock(**kw)

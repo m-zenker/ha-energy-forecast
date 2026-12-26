@@ -21,6 +21,7 @@ import pandas as pd
 import pytest
 from energy_forecast.energy_forecast import (
     EnergyForecast,
+    RetrainResult,
     _append_regime_log,
     _apply_target_correction,
     _blend_today_totals,
@@ -40,33 +41,8 @@ from energy_forecast.energy_forecast import (
 )
 from energy_forecast.heating_season import default_thresholds
 from energy_forecast.interval_calibration import BlockCalibration
-from energy_forecast.model import EnergyForecastModel
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
-
-
-@pytest.fixture(autouse=True)
-def _restore_module_loggers():
-    """Prevent EnergyForecast.initialize() from leaking a MagicMock _LOGGER.
-
-    initialize() reassigns the module-level `_LOGGER` global in
-    energy_forecast, ha_data, model, and weather to `self.logger` (intentional
-    production wiring for AppDaemon's per-app logger). Since these tests bind
-    and call the real initialize() against a MagicMock app, that permanently
-    overwrites those globals with a MagicMock for the rest of the pytest
-    process, breaking caplog-based assertions in other test modules. Snapshot
-    and restore the real loggers around every test in this file.
-    """
-    from energy_forecast import energy_forecast as ef_module
-    from energy_forecast import ha_data, model, weather
-
-    modules = (ef_module, ha_data, model, weather)
-    original_loggers = [m._LOGGER for m in modules]
-    try:
-        yield
-    finally:
-        for m, logger in zip(modules, original_loggers):
-            m._LOGGER = logger
 
 
 def _make_app(args: dict):
@@ -483,7 +459,7 @@ class TestHourlyRecords:
     def test_rounding_and_nan_inf(self):
         ts, _ = _arrays("2026-12-08 14:00", 3)
         recs = _hourly_records(ts, np.array([0.12345, np.nan, np.inf]), "Europe/Zurich")
-        assert [r["kwh"] for r in recs] == [0.123, 0.0, 0.0]
+        assert [r["kwh"] for r in recs] == [0.123]  # hours without a value are left out
 
     def test_spring_forward_drops_nonexistent_hour(self):
         ts, v = _arrays("2026-03-29 00:00", 48)
@@ -582,12 +558,12 @@ class TestAggregate:
         assert abs(result["tomorrow"] - 72.0) < 1e-3  # 24 × 3.0
 
     def test_ev_sensors_zero_when_no_actuals(self):
-        """ev_today and ev_yesterday must be 0.0 when full_actuals is None."""
+        """ev_today and ev_yesterday are unknown when full_actuals is None."""
         today = pd.Timestamp.now().normalize()
         preds = _pred_df(today, n=48, kwh=1.0)
         result = self._run(today, today, preds, actuals=None)
-        assert result["ev_today"] == 0.0
-        assert result["ev_yesterday"] == 0.0
+        assert result["ev_today"] is None
+        assert result["ev_yesterday"] is None
 
     def test_interval_keys_present_when_intervals_supplied(self):
         """When intervals DataFrame is provided, *_low/*_high keys appear in result."""
@@ -1027,7 +1003,7 @@ class TestRetrainCoversPreWallboxEvHistory:
 
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history", lambda *a, **kw: energy_df)
         monkeypatch.setattr(ha_data_mod, "fetch_sub_sensor_history", lambda *a, **kw: ev_kwh_df)
-        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _empty_weather())
+        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _full_weather())
         monkeypatch.setattr(weather_mod, "fetch_open_meteo", lambda *a, **kw: _empty_weather())
         monkeypatch.setattr(ha_data_mod, "fetch_boolean_entity_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
@@ -1136,7 +1112,35 @@ class TestRetrainSkipsPaddingForSensorDetectedEv:
 # ── Callback signature compatibility ─────────────────────────────────────────
 
 
-class _FakeSelf:
+class _RetrainParts:
+    """The real methods around _retrain(), for stand-ins that are not an EnergyForecast."""
+
+    _retrain_timer = _retrain_failed_since = _retrain_problem = None
+    _retrain_problem_sent: list = []
+    _retrain_success_seen = True  # no dismissal of an older notification
+    _rolled_back_at = None
+    _histories_pending = _retrain_first = False
+    for _name in (
+        "_retrain_cb",
+        "_retry_retrain_cb",
+        "_try_retrain",
+        "_run_retrain",
+        "_schedule_retry",
+        "_report_retrain_problem",
+        "_end_retrain_problem",
+        "_hold_after_rollback",
+        "_rollback_holds",
+    ):
+        locals()[_name] = EnergyForecast.__dict__[_name]
+
+    def _update_forecast_state(self, **changes):
+        pass
+
+    def _check_units(self):
+        return True
+
+
+class _FakeSelf(_RetrainParts):
     """Minimal stand-in for EnergyForecast used in callback / aggregate tests.
 
     EnergyForecast inherits from MagicMock (via the hassapi stub) so
@@ -1145,19 +1149,28 @@ class _FakeSelf:
     """
 
     def __init__(self):
+        self._forecast_available = False
         self._ml_model = MagicMock()
         self._ml_model.model = None  # prevents _update_sensors execution
         self._ml_model.retrain_reasons.return_value = []  # a bare MagicMock would be truthy
         self._ml_model.health_problems.return_value = []
         self._reported_health = None
-        self._forced_retrain_attempts = 0
+        self._unconfirmed_health = None
+        self._retrain_problem_sent = []
         self.scheduled = []  # (callback, delay) of every run_in
         self._band_history = {}
+        self._pred_trained = {}
         self._lock = MagicMock()
         self._lock.acquire.return_value = False  # always "busy" → immediate return
         self._timezone = "Europe/Zurich"
         self._baseline_mode = False
         self._sub_energy_sensors = []
+
+    def _report_damaged_files(self):
+        pass
+
+    def _ev_covered_until(self, now_ts, request_failed=False):
+        return None
 
     def log(self, msg, level="INFO"):  # AppDaemon log stub
         pass
@@ -1170,9 +1183,6 @@ class _FakeSelf:
 
     def _report_model_health(self):
         EnergyForecast._report_model_health(self)
-
-    def _forced_startup_retrain(self, kwargs=None):
-        EnergyForecast._forced_startup_retrain(self, kwargs)
 
     def _last_trained_local(self):
         # Fix C's _seed_adaptive_cooldown/_maybe_startup_retrain call self._last_trained_local()
@@ -1332,6 +1342,8 @@ class TestValidateConfig:
 
 class _FakeSensorTypeSelf:
     """Minimal stand-in for _validate_sensor_types with controllable get_state."""
+
+    _sensor_roles = EnergyForecast.__dict__["_sensor_roles"]
 
     def __init__(self):
         self._energy_sensor = "sensor.grid_import"
@@ -1548,6 +1560,10 @@ class _FakeCheckSetup:
         self._states: dict[str, dict] = {}
         self._warnings: list[str] = []
         self._mqtt_discovery: bool = False
+        self._unsupported_units: dict[str, str] = {}
+
+    _setup_status = EnergyForecast.__dict__["_setup_status"]
+    _publish_setup_status = EnergyForecast.__dict__["_publish_setup_status"]
 
     def set_state(self, entity_id: str, state: str, attributes: dict, replace: bool = False) -> None:
         self._states[entity_id] = {"state": state, "attributes": attributes}
@@ -1600,6 +1616,9 @@ class TestCheckSetup:
 class _FakeMqttSelf:
     """Minimal stand-in for EnergyForecast for MQTT-related method tests."""
 
+    def _mqtt_resend_soon(self):
+        pass
+
     def __init__(
         self,
         mqtt_discovery: bool = True,
@@ -1609,6 +1628,7 @@ class _FakeMqttSelf:
         self._mqtt_discovery = mqtt_discovery
         self._mqtt_namespace = mqtt_namespace
         self._mqtt_discovery_prefix = mqtt_discovery_prefix
+        self._mqtt_last: dict = {}
         self._mqtt_intervals_discovered = False
         self._physics_model = None
         self._heating_active_entity = None
@@ -1646,6 +1666,19 @@ class _FakeMqttSelf:
 
     def remove_entity(self, entity_id: str) -> None:
         self._removed_entities.append(entity_id)
+
+    def _mqtt_send(self, *args, **kwargs) -> None:
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        EnergyForecast._mqtt_send(self, *args, **kwargs)
+
+    def _mqtt_publish_band_discovery(self) -> None:
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        EnergyForecast._mqtt_publish_band_discovery(self)
+
+    def _update_forecast_state(self, **changes) -> None:
+        pass
 
     def log(self, msg: str, level: str = "INFO") -> None:
         if level == "WARNING":
@@ -1793,16 +1826,16 @@ class TestMqttSetSensor:
         assert len(fake._publishes) == 1
         assert fake._publishes[0]["topic"] == "homeassistant/energy_forecast/sensor/energy_forecast_today/state"
 
-    def test_nan_value_publishes_zero(self):
-        """NaN must be normalised to 0.0 before publishing."""
+    def test_missing_value_is_unknown(self):
+        """Home Assistant shows the text None as unknown."""
         fake = _FakeMqttSelf()
         fake._mqtt_set_sensor("energy_forecast_today", float("nan"))
-        assert fake._publishes[0]["payload"] == "0.0"
+        assert fake._publishes[0]["payload"] == "None"
 
     def test_retain_is_true(self):
-        """mqtt_publish must always be called with retain=True."""
+        """mqtt_publish must be called with retain=True for everything but forecasts."""
         fake = _FakeMqttSelf()
-        fake._mqtt_set_sensor("energy_forecast_today", 1.5)
+        fake._mqtt_set_sensor("energy_forecast_mae_7d", 1.5)
         assert fake._publishes[0]["retain"] is True
 
 
@@ -2050,14 +2083,6 @@ class TestMqttDiscoveryEnergyStateClassMismatch:
         payload = self._payload_for(fake, unique_id)
         assert "device_class" not in payload
         assert payload.get("state_class") == "measurement"
-
-    @pytest.mark.parametrize("unique_id", ["energy_forecast_ev_today", "energy_forecast_ev_yesterday"])
-    def test_ev_actual_sensors_use_total_state_class(self, unique_id):
-        fake = _FakeMqttSelf()
-        fake._mqtt_publish_all_discovery()
-        payload = self._payload_for(fake, unique_id)
-        assert payload.get("device_class") == "energy"
-        assert payload.get("state_class") == "total"
 
     def test_interval_low_high_sensors_have_no_device_class(self):
         from energy_forecast.energy_forecast import EnergyForecast
@@ -2669,11 +2694,11 @@ class TestRollingMaeSensors:
         assert d7["attributes"]["unit_of_measurement"] == "kWh"
 
         b30 = fake._states["sensor.energy_forecast_block_mae_30d"]
-        assert b30["state"] == "unavailable"
+        assert b30["state"] == "unknown"
         assert b30["attributes"]["naive_block_mae"] is None
         assert b30["attributes"]["n_blocks"] == 0
         d30 = fake._states["sensor.energy_forecast_daily_bias_30d"]
-        assert d30["state"] == "unavailable"
+        assert d30["state"] == "unknown"
         assert d30["attributes"]["bias_pct"] is None
         assert d30["attributes"]["n_days"] == 0
 
@@ -2696,17 +2721,12 @@ class TestRollingMaeSensors:
         assert "energy_forecast_block_mae_7d" in set_uids
         assert "energy_forecast_daily_bias_7d" in set_uids
         assert "energy_forecast_block_mae_7d" not in raw_calls
-        # NaN window -> raw "unavailable", never the NaN->0.0 path
-        for uid in ("energy_forecast_block_mae_30d", "energy_forecast_daily_bias_30d"):
-            assert raw_calls.get(uid) == "unavailable"
-            assert uid not in set_uids
-
         prefix = "homeassistant/energy_forecast/sensor"
         payloads = {p["topic"]: p["payload"] for p in fake._publishes}
         assert float(payloads[f"{prefix}/energy_forecast_block_mae_7d/state"]) == 0.6123
         assert float(payloads[f"{prefix}/energy_forecast_daily_bias_7d/state"]) in (-1.234, -1.235)
-        assert payloads[f"{prefix}/energy_forecast_block_mae_30d/state"] == "unavailable"
-        assert payloads[f"{prefix}/energy_forecast_daily_bias_30d/state"] == "unavailable"
+        assert payloads[f"{prefix}/energy_forecast_block_mae_30d/state"] == "None"
+        assert payloads[f"{prefix}/energy_forecast_daily_bias_30d/state"] == "None"
 
         import json
 
@@ -2755,11 +2775,11 @@ class TestRollingMaeSensors:
                     "energy_forecast_block_mae_30d",
                     "energy_forecast_daily_bias_30d",
                 ):
-                    assert payloads[f"homeassistant/energy_forecast/sensor/{uid}/state"] == "unavailable"
+                    assert payloads[f"homeassistant/energy_forecast/sensor/{uid}/state"] == "None"
             else:
                 for w in ("7d", "30d"):
-                    assert fake._states[f"sensor.energy_forecast_block_mae_{w}"]["state"] == "unavailable"
-                    assert fake._states[f"sensor.energy_forecast_daily_bias_{w}"]["state"] == "unavailable"
+                    assert fake._states[f"sensor.energy_forecast_block_mae_{w}"]["state"] == "unknown"
+                    assert fake._states[f"sensor.energy_forecast_daily_bias_{w}"]["state"] == "unknown"
 
 
 class TestPublishBlockIntervalSensors:
@@ -2818,6 +2838,7 @@ class TestPublishBlockIntervalSensors:
         from energy_forecast.energy_forecast import EnergyForecast
 
         fake = _FakeMqttSelf(mqtt_discovery=False)
+        fake.entity_exists = lambda entity_id: False
         EnergyForecast._publish(fake, self._make_data(with_intervals=False))
 
         for day in ("today", "tomorrow"):
@@ -3381,6 +3402,7 @@ class TestPredHistoryPersistence:
         app.log = MagicMock()
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # Prepare test data
@@ -3424,6 +3446,7 @@ class TestPredHistoryPersistence:
         app.log = MagicMock()
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # Create data with one old entry (35 days ago) and one recent (5 days ago)
@@ -3468,6 +3491,7 @@ class TestPredHistoryPersistence:
         # Pre-populate in-memory dict
         app._pred_history = {ts_key: 1.0}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # Write file with different value for the same key
@@ -3497,6 +3521,7 @@ class TestPredHistoryPersistence:
         app.log = MagicMock()
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # File doesn't exist
@@ -3523,6 +3548,7 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
 
         # Write invalid JSON
@@ -3535,7 +3561,7 @@ class TestPredHistoryPersistence:
         assert app._pred_history == {}
         assert app._actuals_history == {}
         # Warning should be logged
-        assert any("Failed to load" in r.message for r in caplog.records)
+        assert any("pred_history.json is damaged" in r.message for r in caplog.records)
 
     def test_save_creates_file_atomically(self, tmp_path, monkeypatch):
         """Verify that .tmp file is used (save is atomic)."""
@@ -3551,8 +3577,10 @@ class TestPredHistoryPersistence:
         now = pd.Timestamp.now().normalize()
         app._pred_history = {now - pd.Timedelta(days=1): 1.5}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {now - pd.Timedelta(days=2): 2.0}
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
 
         # Save
         EnergyForecast._save_pred_history(app)
@@ -3583,8 +3611,10 @@ class TestPredHistoryPersistence:
         app._timezone = "Europe/Zurich"
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
 
         # Mock open to raise OSError
         mock_open = MagicMock()
@@ -3606,6 +3636,7 @@ class TestPredHistoryPersistence:
         app.log = MagicMock()
         app._pred_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         app._actuals_history = {}
         return app, mock_path
 
@@ -3616,6 +3647,7 @@ class TestPredHistoryPersistence:
 
         app, path = self._basis_app(tmp_path, monkeypatch)
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
         EnergyForecast._save_pred_history(app)
         assert json.loads(path.read_text())["actuals_basis"] == "target"
         app._actuals_on_target_basis = False
@@ -3631,6 +3663,7 @@ class TestPredHistoryPersistence:
         recent = (pd.Timestamp.now().floor("1h") - pd.Timedelta(hours=5)).isoformat()
         path.write_text(json.dumps({"pred": {}, "actuals": {recent: 1.0}}))
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
         EnergyForecast._load_pred_history(app)
         assert app._actuals_on_target_basis is False
 
@@ -3648,6 +3681,7 @@ class TestPredHistoryPersistence:
 
         path.unlink()
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
         EnergyForecast._load_pred_history(app)
         assert app._actuals_on_target_basis is True
 
@@ -3660,9 +3694,11 @@ class TestPredHistoryPersistence:
         app._pred_history = {}
         app._actuals_history = {}
         app._actuals_on_target_basis = True
+        app._pred_history_unread = False
         now = pd.Timestamp.now().normalize()
         bands = {now - pd.Timedelta(days=1): (0.5, 1.5), now - pd.Timedelta(days=2): (0.0, 2.25)}
         app._band_history = dict(bands)
+        app._pred_trained = {}
         EnergyForecast._save_pred_history(app)
 
         app2 = MagicMock(spec=EnergyForecast)
@@ -3670,6 +3706,7 @@ class TestPredHistoryPersistence:
         app2._pred_history = {}
         app2._actuals_history = {}
         app2._band_history = {}
+        app2._pred_trained = {}
         EnergyForecast._load_pred_history(app2)
         assert app2._band_history == bands
         assert all(isinstance(v, tuple) for v in app2._band_history.values())
@@ -3689,6 +3726,7 @@ class TestPredHistoryPersistence:
         app._pred_history = {}
         app._actuals_history = {}
         app._band_history = {}
+        app._pred_trained = {}
         with caplog.at_level(logging.WARNING):
             EnergyForecast._load_pred_history(app)
         assert app._band_history == {}
@@ -4053,7 +4091,7 @@ class TestBuildShapNarrative:
         shap_features = {"hour_sin": 0.14}
         result = _build_shap_narrative(shap_features)
         assert "time-of-day (sine)" in result
-        assert "+0.14" in result
+        assert "(14 %)" in result
         assert "Mainly driven by:" in result
 
     def test_multiple_features(self):
@@ -4063,22 +4101,14 @@ class TestBuildShapNarrative:
         assert "time-of-day (sine)" in result
         assert "current outdoor temperature" in result
         assert "yesterday's same-hour consumption" in result
-        assert "+0.14" in result
-        assert "+0.09" in result
-        assert "+0.07" in result
+        assert "(14 %)" in result and "(9 %)" in result and "(7 %)" in result
 
     def test_unknown_feature_uses_feature_name(self):
         """Unknown feature name falls back to raw feature name."""
         shap_features = {"unknown_feature_xyz": 0.05}
         result = _build_shap_narrative(shap_features)
         assert "unknown_feature_xyz" in result
-        assert "+0.05" in result
-
-    def test_negative_shap_value_formatted_correctly(self):
-        """Negative SHAP values use proper +/- sign."""
-        shap_features = {"temp_c": -0.05}
-        result = _build_shap_narrative(shap_features)
-        assert "-0.05" in result
+        assert "(5 %)" in result
 
     def test_narrative_ends_with_period(self):
         """Narrative string ends with a period."""
@@ -4185,10 +4215,10 @@ class TestShapSubSensorLabels:
     def test_narrative_uses_labels_and_keeps_numbers(self):
         from energy_forecast.energy_forecast import _build_shap_narrative
 
-        feats = {f"{self.PREFIX}_lag_168h": 0.5, "hour": -0.25}
+        feats = {f"{self.PREFIX}_lag_168h": 0.5, "hour": 0.25}
         text = _build_shap_narrative(feats)
         assert text == (
-            "Mainly driven by: last week's kermi electricity heating consumption (+0.50 kWh); hour of day (-0.25 kWh)."
+            "Mainly driven by: last week's kermi electricity heating consumption (50 %); hour of day (25 %)."
         )
         assert "sub_" not in text
         assert list(feats) == [f"{self.PREFIX}_lag_168h", "hour"]  # input keys stay raw
@@ -4294,6 +4324,8 @@ class TestAdaptiveRetrainLock:
         fake._ml_model.last_cv_mae = 0.5
         fake._adaptive_retrain_threshold = 2.0
         fake._pred_history = {}
+        fake._pred_trained = {}
+        fake._rollback_holds = lambda: False
         fake._last_adaptive_retrain = pd.Timestamp("2024-01-01")  # > 24 h ago
         fake._timezone = "Europe/Zurich"
         return fake
@@ -4309,7 +4341,7 @@ class TestAdaptiveRetrainLock:
         fake._lock.acquire()  # simulate _retrain_cb holding the lock
 
         retrain_calls = []
-        fake._retrain = lambda: retrain_calls.append(1)
+        fake._retrain = lambda: retrain_calls.append(1) or (RetrainResult.OK, "")
 
         with patch("energy_forecast.energy_forecast._compute_live_mae", return_value=(999.0, 100)):
             EnergyForecast._maybe_adaptive_retrain(fake, pd.DataFrame(columns=["timestamp", "gross_kwh"]))
@@ -4326,7 +4358,7 @@ class TestAdaptiveRetrainLock:
 
         fake = self._make_fake()
         retrain_calls = []
-        fake._retrain = lambda: retrain_calls.append(1)
+        fake._retrain = lambda: retrain_calls.append(1) or (RetrainResult.OK, "")
 
         with patch("energy_forecast.energy_forecast._compute_live_mae", return_value=(999.0, 100)):
             EnergyForecast._maybe_adaptive_retrain(fake, pd.DataFrame(columns=["timestamp", "gross_kwh"]))
@@ -4341,7 +4373,7 @@ class TestAdaptiveRetrainLock:
         from energy_forecast.energy_forecast import EnergyForecast
 
         fake = self._make_fake()
-        fake._retrain = lambda: None  # no-op retrain
+        fake._retrain = lambda: (RetrainResult.OK, "")  # no-op retrain
 
         with patch("energy_forecast.energy_forecast._compute_live_mae", return_value=(999.0, 100)):
             EnergyForecast._maybe_adaptive_retrain(fake, pd.DataFrame(columns=["timestamp", "gross_kwh"]))
@@ -4387,7 +4419,7 @@ class TestAdaptiveRetrainLock:
         EnergyForecast._seed_adaptive_cooldown(fake)
 
         retrain_calls = []
-        fake._retrain = lambda: retrain_calls.append(1)
+        fake._retrain = lambda: retrain_calls.append(1) or (RetrainResult.OK, "")
 
         with patch("energy_forecast.energy_forecast._compute_live_mae", return_value=(999.0, 100)):
             EnergyForecast._maybe_adaptive_retrain(fake, pd.DataFrame(columns=["timestamp", "gross_kwh"]))
@@ -4541,7 +4573,7 @@ class TestMaybeStartupRetrain:
         fake._ml_model.last_trained = datetime.now() - pd.Timedelta(hours=2)
         fake._ml_model.retrain_reasons.return_value = [f"{part}: TypeError: x"]
         retrain_calls = []
-        fake._retrain_cb = lambda *a, **kw: retrain_calls.append(1)
+        fake._retry_retrain_cb = lambda *a, **kw: retrain_calls.append(1)
 
         EnergyForecast._maybe_startup_retrain(fake)
 
@@ -4550,7 +4582,7 @@ class TestMaybeStartupRetrain:
 
 
 class TestModelHealthReport:
-    """One HA notification follows the model's health; a failed forced retrain is retried, bounded."""
+    """One HA notification follows the model's health; a failed retrain is tried again (test_retrain_outage.py)."""
 
     @staticmethod
     def _fake(problems=(), result={"success": True}):  # noqa: B006 (never mutated)
@@ -4628,7 +4660,8 @@ class TestModelHealthReport:
     @pytest.mark.parametrize("callback", ["_retrain_cb", "_rollback_model_cb"])
     def test_model_callbacks_report_after_releasing_the_lock(self, callback):
         fake = self._fake(["a"])
-        fake._retrain = MagicMock()
+        fake._retrain = MagicMock(return_value=(RetrainResult.OK, ""))
+        fake._update_sensors = MagicMock()
         fake._ml_model.rollback_model.return_value = False
         fake.call_service.side_effect = lambda *a, **k: fake._lock.release.assert_called_once() or {"success": True}
         getattr(EnergyForecast, callback)(fake)
@@ -4642,33 +4675,16 @@ class TestModelHealthReport:
         getattr(EnergyForecast, callback)(fake)
         fake.call_service.assert_not_called()
 
-    def test_failed_forced_retrain_is_retried_three_times(self, caplog):
+    def test_forced_retrain_that_does_not_help_is_not_repeated(self, caplog):
+        """The training was fine, so another one would change nothing; a failed one is tried again."""
         fake = self._fake(["a"])
-        fake._ml_model.last_trained = datetime.now()
         fake._ml_model.retrain_reasons.return_value = ["a"]
-        fake._retrain = MagicMock(side_effect=RuntimeError("HA not ready"))
-        fake._retrain_cb = lambda *a, **kw: EnergyForecast._retrain_cb(fake, *a, **kw)
+        fake._retrain = MagicMock(return_value=(RetrainResult.OK, ""))
+        fake._update_sensors = MagicMock()
         EnergyForecast._maybe_startup_retrain(fake)
-        for callback, _delay in fake.scheduled:  # grows while the callbacks run
-            callback({})
-        assert fake._retrain.call_count == 3
-        assert [delay for _cb, delay in fake.scheduled] == [3600, 3600]
-        assert fake._reported_health == ("a",)
-        assert any(r.levelname == "ERROR" and "after 3 attempts" in r.getMessage() for r in caplog.records)
-
-    def test_no_retry_after_a_successful_forced_retrain(self):
-        fake = self._fake()
-        fake._ml_model.retrain_reasons.side_effect = [["x"], ["x"], []]  # startup check, before, after
-        fake._retrain_cb = MagicMock()
-        EnergyForecast._maybe_startup_retrain(fake)
-        fake._retrain_cb.assert_called_once()
+        fake._retrain.assert_called_once()
         assert fake.scheduled == []
-
-    def test_scheduled_retry_stops_if_healed_meanwhile(self):
-        fake = self._fake()
-        fake._retrain_cb = MagicMock()
-        fake._forced_startup_retrain({})
-        fake._retrain_cb.assert_not_called()
+        assert any(r.levelname == "ERROR" and "did not help: a" in r.getMessage() for r in caplog.records)
 
 
 class TestUpdateCheckScheduling:
@@ -4837,108 +4853,6 @@ class TestSubtractOnlyDict:
         assert len(result) == 1
 
 
-# ── _latest_thermal_pressure_net ─────────────────────────────────────────────
-
-
-@pytest.fixture
-def trained_model_fixture(tmp_path):
-    """Return an EnergyForecastModel that has been trained and had predict() called."""
-    rng = np.random.default_rng(0)
-    n = 600
-    ts = pd.date_range("2024-01-01", periods=n, freq="1h")
-    energy = pd.DataFrame({"timestamp": ts, "gross_kwh": rng.uniform(0.5, 5.0, size=n)})
-    weather = pd.DataFrame(
-        {
-            "timestamp": ts,
-            "temp_c": rng.uniform(-5, 25, size=n),
-            "precipitation_mm": [0.0] * n,
-            "sunshine_min": [30.0] * n,
-            "wind_kmh": [10.0] * n,
-            "cloud_cover_pct": [50.0] * n,
-            "direct_radiation_wm2": [100.0] * n,
-        }
-    )
-    m = EnergyForecastModel(tmp_path)
-    m.train(energy, weather, outdoor_df=None, weight_halflife_days=0)
-    future_ts = pd.date_range(pd.Timestamp.now().floor("1h"), periods=48, freq="1h")
-    forecast = pd.DataFrame(
-        {
-            "timestamp": future_ts,
-            "temp_c": [10.0] * 48,
-            "precipitation_mm": [0.0] * 48,
-            "sunshine_min": [30.0] * 48,
-            "wind_kmh": [10.0] * 48,
-            "cloud_cover_pct": [50.0] * 48,
-            "direct_radiation_wm2": [100.0] * 48,
-        }
-    )
-    m.predict(forecast, live_temp=10.0)
-    return m
-
-
-def test_latest_thermal_pressure_net_set_after_predict(trained_model_fixture):
-    """After predict(), _latest_thermal_pressure_net is a non-negative float."""
-    model = trained_model_fixture
-    assert isinstance(model._latest_thermal_pressure_net, float)
-    assert model._latest_thermal_pressure_net >= 0.0
-
-
-def test_thermal_pressure_sensor_published():
-    """_publish_thermal_pressure() calls set_state with a float >= 0 and tau_hours attr."""
-    from energy_forecast.energy_forecast import EnergyForecast
-
-    class _AppStub:
-        def __init__(self):
-            self._ml_model = MagicMock()
-            self._ml_model._latest_thermal_pressure_net = 3.7
-            self._ml_model._tau_hours = 18.5
-            self._mqtt_discovery = False
-            self._calls = []
-
-        def set_state(self, eid, **kw):
-            self._calls.append({"entity_id": eid, **kw})
-
-    stub = _AppStub()
-    EnergyForecast._publish_thermal_pressure(stub)
-    assert len(stub._calls) == 1
-    c = stub._calls[0]
-    assert c["entity_id"] == "sensor.energy_forecast_thermal_pressure_net"
-    assert float(c["state"]) >= 0.0
-    assert c["attributes"]["tau_hours"] == 18.5
-
-
-def test_publish_thermal_pressure_uses_mqtt_in_mqtt_mode():
-    """In MQTT mode, _publish_thermal_pressure must call _mqtt_set_sensor, not set_state."""
-    from unittest import mock
-
-    from energy_forecast.energy_forecast import EnergyForecast
-
-    class _AppStub:
-        def __init__(self):
-            self._ml_model = mock.MagicMock()
-            self._ml_model._latest_thermal_pressure_net = 3.5
-            self._ml_model._tau_hours = 12.0
-            self._mqtt_discovery = True
-
-        def set_state(self, *a, **kw):
-            raise AssertionError("set_state must not be called in MQTT mode")
-
-        def _mqtt_set_sensor(self, unique_id, value):
-            self._mqtt_set_sensor_calls = getattr(self, "_mqtt_set_sensor_calls", [])
-            self._mqtt_set_sensor_calls.append((unique_id, value))
-
-        def _mqtt_publish_sensor_attributes(self, unique_id, attrs):
-            self._attr_calls = getattr(self, "_attr_calls", [])
-            self._attr_calls.append((unique_id, attrs))
-
-    stub = _AppStub()
-    EnergyForecast._publish_thermal_pressure(stub)
-
-    assert hasattr(stub, "_mqtt_set_sensor_calls"), "_mqtt_set_sensor was not called"
-    assert len(stub._mqtt_set_sensor_calls) == 1
-    assert stub._mqtt_set_sensor_calls[0][0] == "energy_forecast_thermal_pressure_net"
-
-
 class TestStitchRecentWeather:
     """M2: _stitch_recent_weather must extend archive with recent tail, archive wins on overlap."""
 
@@ -5008,33 +4922,10 @@ class TestStitchRecentWeather:
         assert len(result) == len(archive)
 
 
-def test_publish_thermal_pressure_tau_none_not_coerced_to_zero():
-    """tau_hours=None (uncalibrated) must be published as None, not 0.0."""
-    from energy_forecast.energy_forecast import EnergyForecast
-
-    class _AppStub:
-        def __init__(self):
-            self._ml_model = MagicMock()
-            self._ml_model._latest_thermal_pressure_net = 1.0
-            self._ml_model._tau_hours = None
-            self._mqtt_discovery = False
-            self._calls = []
-
-        def set_state(self, eid, **kw):
-            self._calls.append({"entity_id": eid, **kw})
-
-    stub = _AppStub()
-    EnergyForecast._publish_thermal_pressure(stub)
-
-    assert len(stub._calls) == 1, "set_state should have been called once"
-    tau = stub._calls[0]["attributes"]["tau_hours"]
-    assert tau is None, f"tau_hours must be None when uncalibrated, got {tau!r}"
-
-
 # ── #85 — 15m cache wiring ────────────────────────────────────────────────────
 
 
-class _FakeRetrain:
+class _FakeRetrain(_RetrainParts):
     """Minimal stub for EnergyForecast._retrain() tests."""
 
     def __init__(self, cache_path):
@@ -5045,6 +4936,7 @@ class _FakeRetrain:
         self._ev_threshold = 7.0
         self._ev_charger_kw = 9.0
         self._ev_charging_sensor = None
+        self._ev_covered_until = lambda *args, **kwargs: None
         self._solar_sensor = None
         self._grid_export_sensor = None
         self._battery_charge_sensor = None
@@ -5063,13 +4955,15 @@ class _FakeRetrain:
         self._heating_active_entity = None
         self._ml_model = MagicMock()
         self._ml_model.last_trained = datetime.min  # matches EnergyForecastModel's real default
+        self._ml_model.clone_for_training.return_value = self._ml_model
+        self._ml_model.train.return_value = True
         self._weight_halflife = 90.0
         self._holiday_canton = None
         self._holiday_country = "CH"
         self._enable_regimes = False
         self._regime_count = 3
         self._climate_room_areas = None
-        self._unit_multiplier = 1.0
+        self._energy_unit = None
         self._physics_model = None
         self._physics_heating_buffer_df = None
         self._physics_config: dict = {}
@@ -5079,6 +4973,7 @@ class _FakeRetrain:
         self._heating_temp_off_cfg = None
         self._heating_thresholds_path = Path(cache_path).parent / "heating_thresholds.json"
         self._capture_inputs = False
+        self._retrain_problem_sent = []
         self._retrain_running = False
 
     def log(self, msg, level="INFO"):
@@ -5104,6 +4999,14 @@ def _make_energy_df(n=100):
     return pd.DataFrame({"timestamp": ts, "gross_kwh": [1.0] * n})
 
 
+def _full_weather():
+    """Weather for the hours of _make_energy_df(): without it, _retrain() keeps the old model."""
+    n = 24 * 90
+    values = {"temp_c": 5.0, "precipitation_mm": 0.0, "sunshine_min": 0.0, "wind_kmh": 5.0}
+    values |= {"cloud_cover_pct": 50.0, "direct_radiation_wm2": 0.0, "humidity": 70.0}
+    return pd.DataFrame({"timestamp": pd.date_range("2024-01-01", periods=n, freq="1h"), **values})
+
+
 def _empty_weather():
     return pd.DataFrame(columns=["timestamp"])
 
@@ -5120,7 +5023,7 @@ class TestFifteenMinCache:
 
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history", lambda *a, **kw: energy_df)
         monkeypatch.setattr(ha_data_mod, "split_ev_charging", lambda df, *a, **kw: (df, empty_df))
-        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _empty_weather())
+        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _full_weather())
         monkeypatch.setattr(weather_mod, "fetch_open_meteo", lambda *a, **kw: _empty_weather())
         monkeypatch.setattr(ha_data_mod, "fetch_boolean_entity_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
@@ -5167,7 +5070,7 @@ class TestRetrainExcludedRanges:
 
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history", lambda *a, **kw: energy_df)
         monkeypatch.setattr(ha_data_mod, "split_ev_charging", lambda df, *a, **kw: (df, empty_df))
-        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _empty_weather())
+        monkeypatch.setattr(weather_mod, "fetch_historical_weather", lambda *a, **kw: _full_weather())
         monkeypatch.setattr(weather_mod, "fetch_open_meteo", lambda *a, **kw: _empty_weather())
         monkeypatch.setattr(ha_data_mod, "fetch_boolean_entity_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
@@ -5257,9 +5160,8 @@ _EXCLUDED_RANGES_TEST_LOGGER = _logging_for_excluded_ranges_tests.getLogger("ene
 
 class TestRetrainWeatherFetchRetryExhaustion:
     """#97 — after fetch_historical_weather() exhausts its retries and re-raises,
-    _retrain()'s existing except (OSError, KeyError, ValueError) fallback must
-    still catch it and let the retrain proceed on median-imputed weather
-    features, exactly as it does today for any other archive-fetch failure.
+    _retrain() must still catch it, and must keep the current model: one trained
+    without weather would be worse (02.2).
     Spec §7 finding Test-3: this was previously asserted only as prose about
     requests.RequestException subclassing OSError, never actually tested."""
 
@@ -5280,7 +5182,7 @@ class TestRetrainWeatherFetchRetryExhaustion:
         monkeypatch.setattr(ha_data_mod, "fetch_presence_history", lambda *a, **kw: empty_df)
         monkeypatch.setattr(ha_data_mod, "fetch_energy_history_15m", lambda *a, **kw: None)
 
-    def test_http_error_after_retry_exhaustion_falls_back_to_median_imputation(self, tmp_path, monkeypatch, caplog):
+    def test_http_error_after_retry_exhaustion_keeps_the_model(self, tmp_path, monkeypatch, caplog):
         import logging
 
         import requests
@@ -5292,14 +5194,13 @@ class TestRetrainWeatherFetchRetryExhaustion:
 
         stub = _FakeRetrain(tmp_path / "energy_history.csv")
         with caplog.at_level(logging.WARNING, logger="energy_forecast"):
-            EnergyForecast._retrain(stub)  # must not raise
+            result, _ = EnergyForecast._retrain(stub)  # must not raise
 
         assert any("historical weather fetch failed" in r.message.lower() for r in caplog.records)
-        stub._ml_model.train.assert_called_once()
+        assert result is RetrainResult.NO_WEATHER
+        stub._ml_model.train.assert_not_called()
 
-    def test_connection_error_after_retry_exhaustion_falls_back_to_median_imputation(
-        self, tmp_path, monkeypatch, caplog
-    ):
+    def test_connection_error_after_retry_exhaustion_keeps_the_model(self, tmp_path, monkeypatch, caplog):
         """Same as above but for the other retried-then-exhausted exception type
         (ConnectionError/Timeout branch, not the HTTPError branch)."""
         import logging
@@ -5313,10 +5214,11 @@ class TestRetrainWeatherFetchRetryExhaustion:
 
         stub = _FakeRetrain(tmp_path / "energy_history.csv")
         with caplog.at_level(logging.WARNING, logger="energy_forecast"):
-            EnergyForecast._retrain(stub)  # must not raise
+            result, _ = EnergyForecast._retrain(stub)  # must not raise
 
         assert any("historical weather fetch failed" in r.message.lower() for r in caplog.records)
-        stub._ml_model.train.assert_called_once()
+        assert result is RetrainResult.NO_WEATHER
+        stub._ml_model.train.assert_not_called()
 
 
 class _FakeMLModelForUpdateSensors:
@@ -5338,7 +5240,6 @@ class _FakeMLModelForUpdateSensors:
     engine = "fake-engine"
     last_mae = None
     last_cv_mae = None  # short-circuits _maybe_adaptive_retrain() at the top (line 2267-2268)
-    _latest_thermal_pressure_net = 0.0
     _tau_hours = None
 
     def _prepare_prediction_X(self, *args, **kwargs):
@@ -5391,10 +5292,11 @@ class _FakeUpdateSensors:
         self._cache_path = cache_path
         self._cache_path_15m = cache_path.parent / "energy_history_15m.csv"
         self._timezone = "Europe/Zurich"
-        self._unit_multiplier = 1.0
+        self._energy_unit = None
         self._ev_threshold = 7.0
         self._ev_charger_kw = 9.0
         self._ev_charging_sensor = None
+        self._ev_covered_until = lambda *args, **kwargs: None
         self._solar_sensor = None
         self._grid_export_sensor = None
         self._battery_charge_sensor = None
@@ -5418,14 +5320,22 @@ class _FakeUpdateSensors:
         self._mqtt_discovery = False
         self._pred_history = {}
         self._band_history = {}
+        self._pred_trained = {}
         self._actuals_history = {}
         self._actuals_on_target_basis = True
+        self._pred_history_unread = False
         self._last_band_log_key = None
         self._actuals_migration_warned = frozenset()
         self._baseline_included_sensors = []
         self._ml_model = _FakeMLModelForUpdateSensors()
         self.set_state_calls = []
         self._excluded_range_warned = set()
+
+    def _forecast_published(self):
+        pass
+
+    def entity_exists(self, entity_id):
+        return False
 
     def log(self, msg, level="INFO"):
         pass
@@ -5484,10 +5394,8 @@ class _FakeUpdateSensors:
     # (energy_forecast.py:2267-2268) before touching self._lock/_retrain, and
     # _save_pred_history() writes through the PRED_HISTORY_PATH module global
     # that _patch_update_sensors_deps() redirects into tmp_path.
-    def _publish_thermal_pressure(self):
-        from energy_forecast.energy_forecast import EnergyForecast
-
-        return EnergyForecast._publish_thermal_pressure(self)
+    _publish_thermal_pressure = EnergyForecast.__dict__["_publish_thermal_pressure"]
+    _read_live_rooms = EnergyForecast.__dict__["_read_live_rooms"]
 
     # _fetch_physics_sensor_histories / _publish_physics_sensors are likewise
     # real instance methods with no module-level equivalent to monkeypatch —
@@ -5510,7 +5418,7 @@ class _FakeUpdateSensors:
 
         return EnergyForecast._aggregate(self, *args, **kwargs)
 
-    def _publish(self, data):
+    def _publish(self, data, model=None):
         from energy_forecast.energy_forecast import EnergyForecast
 
         return EnergyForecast._publish(self, data)
@@ -6508,7 +6416,7 @@ class TestUpdateSensorsWeatherOutage:
 
         stub = self._setup(tmp_path, monkeypatch, self._good_frame())
 
-        def boom(data):
+        def boom(data, model=None):
             raise RuntimeError("publish failed")
 
         stub._publish = boom

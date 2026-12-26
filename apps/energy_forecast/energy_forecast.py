@@ -23,30 +23,49 @@ import functools
 import json
 import logging
 import math
-import os
 import re
 import threading
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import hassapi as hass
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import pandas as pd
 
-from . import __version__, accuracy, capture, ha_data, heating_season, weather
+from . import (
+    __version__,
+    accuracy,
+    capture,
+    clustering,
+    ha_data,
+    heating_season,
+    history_units,
+    model,
+    physics,
+    settings,
+    storage,
+    units,
+    weather,
+)
 from .const import (
     CACHE_PATH,
     CAPTURE_DIR,
     EV_CHARGING_THRESHOLD_KWH,
+    EV_MIN_CHARGE_KWH,
+    FORECAST_MAX_AGE_H,
     GITHUB_RELEASES_URL,
     INTERVAL_CAL_Q_WARN,
     INTERVAL_CALIBRATION_LIVE,
+    MAX_15MIN_KWH,
+    MAX_HOURLY_KWH,
     PRED_HISTORY_PATH,
     PRESENCE_STATE_HOME,
     REGIME_LOG_PATH,
-    UNIT_TO_KWH,
     WEATHER_CACHE_MAX_H,
     drop_dst_duplicates,
     resolve_feature_groups,
@@ -54,7 +73,7 @@ from .const import (
 )
 from .const import strip_tz as _strip_tz_util
 from .interval_calibration import BlockCalibration, calibrated_band, fit_block_calibration, rss_band
-from .model import EnergyForecastModel
+from .model import EnergyForecastModel, RoomNow, current_thermal_pressure
 from .physics import _VALID_OVERRIDE_KINDS, ThermalPhysicsModel
 
 # Placeholder replaced in initialize() with AppDaemon's per-app logger.
@@ -66,11 +85,80 @@ _LOGGER = logging.getLogger("energy_forecast")
 RETRAIN_INTERVAL_S = 168 * 3600  # weekly
 STARTUP_RETRAIN_MIN_GAP_HOURS = 6  # skip the unconditional startup retrain if one already
 # happened this recently (e.g. a crash-loop restart)
-FORCED_RETRAIN_MAX_ATTEMPTS = 3  # per start, when a model part is missing or library versions changed;
-FORCED_RETRAIN_RETRY_S = 3600  # bounded, because every retrain also moves τ
+RETRAIN_RETRY_S = 6 * 3600  # after a failed retrain while the last model still serves
+RETRAIN_RETRY_NO_MODEL_S = 3600
+RETRAIN_BUSY_RETRY_S = 600  # another retrain or a rollback was running at the time of the retry
+RETRAIN_PROBLEM_AFTER_S = 24 * 3600  # with a model, HA is told only after this long without a success
+ROLLBACK_HOLD_H = 24  # after a rollback, no early or startup retrain brings the rejected model back
+ANOMALY_MAX_AGE_H = 3  # start of the newest hour with an actual; the sensor is off after that
+LIVE_TEMP_RANGE = (-60.0, 60.0)  # °C; a sensor outside of it is broken
+RETRAIN_PROBLEM_NOTIFICATION_ID = "hef_retrain_problem"
+MIN_WEATHER_SHARE = 0.9  # of the training hours that need a temperature; the archive was down otherwise
 MODEL_HEALTH_NOTIFICATION_ID = "hef_model_health"
+DAMAGED_FILES_NOTIFICATION_ID = "hef_damaged_files"
+UNITS_NOTIFICATION_ID = "hef_units_converted"
 MIN_HISTORY_HOURS = 48
 BLOCK_SLOTS = [f"{h:02d}_{h + 3:02d}" for h in range(0, 24, 3)]
+
+# Unique ids of the entities that show the forecast. They become unavailable when it is too old; all other
+# entities (accuracy, status, charging) stay available as long as the app runs.
+BAND_ENTITIES = tuple(
+    [f"energy_forecast_{key}_{side}" for key in ("next_3h", "today", "tomorrow") for side in ("low", "high")]
+    + [
+        f"energy_forecast_{day}_{slot}_{side}"
+        for day in ("today", "tomorrow")
+        for slot in BLOCK_SLOTS
+        for side in ("10th_pct", "90th_pct")
+    ]
+)
+FORECAST_ENTITIES = (
+    *(f"energy_forecast_{key}" for key in ("next_1h", "next_3h", "today", "tomorrow", "hourly")),
+    *(f"energy_forecast_{day}_{slot}" for day in ("today", "tomorrow") for slot in BLOCK_SLOTS),
+    *BAND_ENTITIES,
+    "energy_forecast_thermal_pressure_net",
+    *(f"energy_forecast_scenario_{key}" for key in ("today", "tomorrow", "delta_today")),
+    *(f"energy_forecast_scenario_today_{slot}" for slot in BLOCK_SLOTS),
+)
+
+
+def _entity_ids() -> dict[str, str]:
+    """Entity id that a new entity gets with MQTT, by unique id. ha-energy-manager reads these ids."""
+    names = ["setup_status", "next_1h", "next_3h", "today", "tomorrow", "ev_today", "ev_yesterday", "model_mae"]
+    names += [f"{name}_{w}" for name in ("mae", "relative_mae", "block_mae", "daily_bias") for w in ("7d", "30d")]
+    names += ["scenario_today", "scenario_tomorrow", "scenario_delta_today"]
+    names += [f"scenario_today_{slot}" for slot in BLOCK_SLOTS]
+    suffixes = {name: name for name in names}
+    for key in ("next_3h", "today", "tomorrow"):
+        suffixes |= {f"{key}_low": f"{key}_low_10th_pct", f"{key}_high": f"{key}_high_90th_pct"}
+    for day in ("today", "tomorrow"):
+        for slot in BLOCK_SLOTS:
+            start, end = slot.split("_")
+            clock = f"{day}_{start}_00_{end}_00"
+            suffixes |= {f"{day}_{slot}": clock, f"{day}_{slot}_10th_pct": f"{clock}_p10"}
+            suffixes[f"{day}_{slot}_90th_pct"] = f"{clock}_p90"
+    ids = {f"energy_forecast_{n}": f"sensor.ha_energy_forecast_energy_forecast_{s}" for n, s in suffixes.items()}
+    for name in ("hourly", "thermal_pressure_net"):
+        ids[f"energy_forecast_{name}"] = f"sensor.ha_energy_forecast_{name}"
+    ids["energy_forecast_unusual_consumption"] = "binary_sensor.ha_energy_forecast_unusual_consumption"
+    return ids
+
+
+ENTITY_IDS = _entity_ids()
+
+
+def _default_id(unique_id: str) -> dict[str, str]:
+    """Discovery keys for the entity id of a new entity; one that is registered keeps its own.
+
+    Home Assistant reads default_entity_id from 2025.10 on, and only that from 2026.4 on; older versions object_id.
+    """
+    entity_id = ENTITY_IDS.get(unique_id)
+    return {} if entity_id is None else {"default_entity_id": entity_id, "object_id": entity_id.split(".")[1]}
+
+
+_FORECAST_MAX_AGE_S = FORECAST_MAX_AGE_H * 3600
+# For a killed AppDaemon. A little later than the timer of the app, which acts first while it runs.
+_FORECAST_EXPIRE_AFTER_S = _FORECAST_MAX_AGE_S + 300
+
 ATTRIBUTION = "HA Energy Forecast — LightGBM + MeteoSwiss/Open-Meteo"
 
 # SHAP feature labels for narrative generation (#53)
@@ -200,6 +288,17 @@ def _select_forecast_frame(
     return new_df, "degraded"
 
 
+def _radiation_of_hour(forecast_df: Any, now_ts: Any) -> float | None:
+    """Direct radiation of the current hour as the weather service gave it; None if it is missing."""
+    import pandas as pd
+
+    if forecast_df is None or not {"timestamp", "direct_radiation_wm2"} <= set(forecast_df.columns):
+        return None
+    rows = forecast_df.loc[pd.to_datetime(forecast_df["timestamp"]) == now_ts.floor("1h"), "direct_radiation_wm2"]
+    value = float(rows.iloc[0]) if len(rows) and rows.iloc[0] is not None else math.nan
+    return value if math.isfinite(value) else None
+
+
 def _humanize_sub_slug(slug: str) -> str:
     """Entity slug -> readable name: drop the EM-publisher prefixes (em_, kermi_bridge_), underscores to spaces."""
     name = slug
@@ -221,19 +320,18 @@ def _shap_label(feat: str) -> str:
 
 
 def _build_shap_narrative(shap_features: dict[str, float]) -> str:
-    """Build a human-readable narrative from top SHAP features (#53)."""
+    """Build a human-readable narrative from the shares of the top features (#53)."""
     if not shap_features:
         return ""
     parts = []
     for feat, val in shap_features.items():
         label = _shap_label(feat)
-        parts.append(f"{label} ({val:+.2f} kWh)")
+        percent = max(1, round(100 * val)) if val >= 0.005 else "<1"
+        parts.append(f"{label} ({percent} %)")
     return "Mainly driven by: " + "; ".join(parts) + "."
 
 
-_ENERGY_SENSOR_UNITS = {"kwh", "wh", "mwh"}
 _ENERGY_SENSOR_STATE_CLASSES = {"total_increasing", "total"}
-_TEMPERATURE_SENSOR_UNITS = {"°c", "°f"}
 _POWER_UNITS = {"kw", "w"}
 
 
@@ -249,8 +347,10 @@ def _describe_energy_mismatch(unit: str | None, state_class: str | None) -> str 
             "if your integration only exposes power)"
         )
     problems = []
-    if unit_l and unit_l not in _ENERGY_SENSOR_UNITS:
-        problems.append(f"unit_of_measurement={unit!r} (expected kWh/Wh/MWh)")
+    try:
+        units.energy_factor(unit)
+    except units.UnsupportedUnit:
+        problems.append(f"unit_of_measurement={unit!r} (expected {'/'.join(units.ENERGY_TO_KWH)})")
     if state_class_l and state_class_l not in _ENERGY_SENSOR_STATE_CLASSES:
         problems.append(f"state_class={state_class!r} (expected total_increasing/total)")
     return "; ".join(problems) if problems else None
@@ -258,10 +358,9 @@ def _describe_energy_mismatch(unit: str | None, state_class: str | None) -> str 
 
 def _describe_temperature_mismatch(unit: str | None, state_class: str | None = None) -> str | None:
     """Return a human-readable mismatch reason, or None if this looks like a valid temperature sensor."""
-    unit_l = (unit or "").strip().lower()
-    if unit_l and unit_l not in _TEMPERATURE_SENSOR_UNITS:
-        return f"unit_of_measurement={unit!r} (expected °C/°F)"
-    return None
+    if units.clean(unit) in ("", *units.TEMPERATURE_UNITS):
+        return None
+    return f"unit_of_measurement={unit!r} (expected {'/'.join(units.TEMPERATURE_UNITS)})"
 
 
 def _tracks_retrain(fn):
@@ -311,7 +410,7 @@ def _capture_retrain_inputs(app, train_kwargs: dict) -> str | None:
         return None
 
 
-def _snapshot_predict_inputs(app, predict_kwargs: dict, now_local) -> dict | None:
+def _snapshot_predict_inputs(app, predict_kwargs: dict, now_local, model=None) -> dict | None:
     """Deep-copy the raw predict inputs before the model touches them (flag-gated; never raises)."""
     if not app._capture_inputs:
         return None
@@ -322,7 +421,7 @@ def _snapshot_predict_inputs(app, predict_kwargs: dict, now_local) -> dict | Non
             "physics_model": copy.deepcopy(physics) if physics is not None else None,
             "now_local": now_local,
             # Bookkeeping only: stripped in _write_predict_capture, never part of the pickled payload.
-            "_served_last_trained": str(app._ml_model.last_trained),
+            "_served_last_trained": str((app._ml_model if model is None else model).last_trained),
             "_retrain_running_at_snapshot": bool(app._retrain_running),
         }
     except Exception as exc:
@@ -382,6 +481,115 @@ def _finish_retrain_capture(app, capture_id: str) -> None:
         _LOGGER.warning("capture: retrain reference failed: %s", exc)
 
 
+def _coordinate(args: dict, name: str) -> float:
+    """Return args[name] as a number; the error does not repeat the value, it ends up in the log."""
+    try:
+        return float(args[name])
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number with a decimal point") from None
+
+
+def _room_area_m2(item: dict, default: float = 20.0) -> float:
+    """Return the area of a room_thermostats entry; the default if it is blank or not a usable number."""
+    raw = item.get("area_m2")
+    if raw is None or raw == "":
+        return default
+    try:
+        area = float(raw)
+    except (TypeError, ValueError):
+        area = math.nan
+    if math.isfinite(area) and area > 0:
+        return area
+    _LOGGER.warning(
+        "room_thermostats: area_m2 %r of %s is not a positive number — using %.0f m²",
+        raw,
+        item["climate_entity"],
+        default,
+    )
+    return default
+
+
+class RetrainResult(Enum):
+    """How a retrain ended; the text is shown in Home Assistant."""
+
+    OK = "done"
+    NO_WEATHER = "past weather data is missing"
+    NO_HISTORY = "there is not enough energy history yet"
+    UNSUPPORTED_UNIT = "a meter reports a unit that cannot be converted to kWh"
+    FAILED = "the training failed"
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _saved_time(saved: dict, key: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(saved[key]).astimezone(UTC)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _notification_outcome(result: Any) -> str:
+    """Return "sent", "failed" or "unknown" for the result of a notification service call.
+
+    Current AppDaemon versions return a dict with "success", and None while Home Assistant
+    is disconnected. Older versions always return None, so the caller sends such a message
+    a second time and then treats it as sent.
+    """
+    if result is None:
+        return "unknown"
+    if isinstance(result, dict) and result.get("success") is False:
+        return "failed"
+    return "sent"
+
+
+_REQUIRED_PACKAGES = (
+    ("pandas", "pandas"),
+    ("numpy", "numpy"),
+    ("sklearn", "scikit-learn"),
+    ("requests", "requests"),
+    ("holidays", "holidays"),
+)
+
+
+def _missing_packages() -> list[str]:
+    """The pip names of the required packages that cannot be imported."""
+    missing: list[str] = []
+    for module, pip_name in _REQUIRED_PACKAGES:
+        try:
+            __import__(module)
+        except ImportError as exc:
+            _LOGGER.debug("Import of %s failed: %s", module, exc)
+            missing.append(pip_name)
+    return missing
+
+
+def _listen_mqtt(app: Any) -> None:
+    """Send the messages again when Home Assistant or the broker connection comes back (_mqtt_event_cb)."""
+    app.listen_event(
+        app._mqtt_event_cb,
+        "MQTT_MESSAGE",
+        topic=f"{app._mqtt_discovery_prefix}/status",
+        namespace=app._mqtt_namespace,
+    )
+    # The plugin reports its connection as the same event, with the topic None.
+    app.listen_event(app._mqtt_event_cb, "MQTT_MESSAGE", topic=None, namespace=app._mqtt_namespace)
+    app._mqtt_subscribe_status()
+
+
+def _start_without_pandas(app: Any) -> None:
+    """Show that pandas or numpy is missing and take the forecast away; no timer or service is started."""
+    app._set_forecast_available(False)  # before the app goes online, so that no old forecast is shown in between
+    if app._mqtt_discovery:
+        app._mqtt_publish_all_discovery()
+        app._mqtt_publish_availability("online")
+        _listen_mqtt(app)
+    app._check_setup()
+    app._publish_unavailable()
+    _LOGGER.error("No forecast without pandas and numpy. Install them and restart AppDaemon.")
+
+
 class EnergyForecast(hass.Hass):
     """AppDaemon app that forecasts household energy consumption."""
 
@@ -390,22 +598,41 @@ class EnergyForecast(hass.Hass):
         # appears under "energy_forecast" in HA logs, not the generic "AppDaemon" category.
         global _LOGGER
         _LOGGER = self.logger
-        from . import ha_data as _hd
-        from . import model as _mdl
-        from . import weather as _wth
-
-        _hd._LOGGER = self.logger
-        _mdl._LOGGER = self.logger
-        _wth._LOGGER = self.logger
-        capture._LOGGER = self.logger
+        for module in (
+            capture,
+            clustering,
+            ha_data,
+            heating_season,
+            history_units,
+            model,
+            physics,
+            settings,
+            storage,
+            weather,
+        ):
+            module._LOGGER = self.logger
 
         _LOGGER.info("HA Energy Forecast initialising…")
+
+        # MQTT Discovery (opt-in)
+        self._mqtt_discovery: bool = bool(self.args.get("mqtt_discovery", False))
+        self._mqtt_namespace: str = str(self.args.get("mqtt_namespace", "mqtt"))
+        self._mqtt_discovery_prefix: str = str(self.args.get("mqtt_discovery_prefix", "homeassistant"))
+        self._mqtt_intervals_discovered: bool = False
+        self._mqtt_last: dict[str, tuple[str, bool]] = {}  # topic -> last payload and retain flag
+        self._mqtt_resent_at: datetime | None = None
+        self._mqtt_resend_timer: Any = None
+        self._unsupported_units: dict[str, str] = {}  # entity -> unit, as last shown in the setup status
+        self._missing_packages: list[str] = _missing_packages()
+        if {"pandas", "numpy"} & set(self._missing_packages):
+            _start_without_pandas(self)
+            return
 
         self._energy_sensor: str = self.args["energy_sensor"]
         self._outdoor_sensor: str | None = self.args.get("outdoor_temp_sensor")
         self._plz: str = str(self.args.get("plz", ""))
-        self._lat: float = float(self.args["latitude"])
-        self._lon: float = float(self.args["longitude"])
+        self._lat: float = _coordinate(self.args, "latitude")
+        self._lon: float = _coordinate(self.args, "longitude")
         self._weight_halflife: float = float(self.args.get("weight_halflife_days", 90))
         self._ev_threshold: float = float(self.args.get("ev_charging_threshold_kwh", EV_CHARGING_THRESHOLD_KWH))
         # Fixed charger power in kW — subtracted from charging hours so the
@@ -414,27 +641,16 @@ class EnergyForecast(hass.Hass):
         self._ev_charging_sensor: str | None = self.args.get("ev_charging_sensor") or None
         self._baseline_mode: bool = bool(self.args.get("baseline_mode", False))
         # Feature groups left out of training (#120). An unknown group name raises, stopping startup.
-        self._drop_feature_groups: list[str] = list(self.args.get("drop_feature_groups") or [])
+        self._drop_feature_groups: list[str] = settings.as_list(self.args.get("drop_feature_groups"))
         self._drop_features: tuple[str, ...] = resolve_feature_groups(self._drop_feature_groups)
         self._cache_path: Path = Path(self.args.get("cache_path", str(CACHE_PATH)))
         self._cache_path_15m: Path = self._cache_path.parent / "energy_history_15m.csv"
-        _energy_unit: str = str(self.args.get("energy_unit", "kWh"))
-        if _energy_unit not in UNIT_TO_KWH:
-            _LOGGER.warning(
-                "energy_unit %r not recognised (valid: %s) — defaulting to kWh",
-                _energy_unit,
-                ", ".join(UNIT_TO_KWH),
-            )
-            _energy_unit = "kWh"
-        self._unit_multiplier: float = UNIT_TO_KWH[_energy_unit]
-        if self._unit_multiplier != 1.0:
-            _LOGGER.warning(
-                "energy_unit=%s: fetched values will be multiplied by %.4g. "
-                "If energy_history.csv was built without this setting, delete it "
-                "so it rebuilds with correct kWh values.",
-                _energy_unit,
-                self._unit_multiplier,
-            )
+        # Only a given setting counts: it is used for the main meter, whatever Home Assistant says about its unit.
+        self._energy_unit: str | None = units.clean(self.args.get("energy_unit")) or None
+        try:
+            units.energy_factor(self._energy_unit)
+        except units.UnsupportedUnit as exc:
+            raise units.UnsupportedUnit(f"energy_unit: {exc}") from None
         self._timezone: str = resolve_timezone(self.args.get("timezone") or None, self.get_timezone(), _LOGGER)
         self._holiday_canton: str | None = self.args.get("holiday_canton") or None
         self._holiday_country: str = str(self.args.get("holiday_country", "CH")).upper()
@@ -443,7 +659,7 @@ class EnergyForecast(hass.Hass):
         # whose consumption is tracked as lag features to improve forecast accuracy.
         # Each item may be a plain entity_id string or a dict with "entity_id" and
         # optionally "program_sensor" for per-program energy profile learning.
-        _raw_sub = list(self.args.get("sub_energy_sensors") or [])
+        _raw_sub = settings.as_list(self.args.get("sub_energy_sensors"))
         self._sub_energy_sensors: list[str] = []
         self._program_sensors: dict[str, str] = {}  # energy_entity → program_entity
         for _item in _raw_sub:
@@ -456,7 +672,11 @@ class EnergyForecast(hass.Hass):
                     self._program_sensors[_eid] = str(_item["program_sensor"])
             else:
                 _LOGGER.warning("sub_energy_sensors: unrecognized item %r — skipping", _item)
-        self._baseline_included_sensors: list[str] = list(self.args.get("baseline_included_sensors") or [])
+        self._baseline_included_sensors: list[str] = settings.entity_ids(self.args, "baseline_included_sensors")
+        _sub_prefixes = {self._sub_sensor_prefix(e) for e in self._sub_energy_sensors}
+        for _eid in self._baseline_included_sensors:
+            if self._sub_sensor_prefix(_eid) not in _sub_prefixes:
+                _LOGGER.warning("baseline_included_sensors: %s is not in sub_energy_sensors, so it has no effect", _eid)
         # Optional away / vacation mode entities:
         # away_mode_entity    — input_boolean whose "on" state marks a vacation period
         # away_return_entity  — input_datetime holding the expected return (for prediction only)
@@ -465,7 +685,7 @@ class EnergyForecast(hass.Hass):
         # Optional presence sensors for occupancy feature:
         # presence_sensors    — list of HA person entities (e.g. person.alice, person.bob)
         #                       to count how many are home at each hour
-        self._presence_sensors: list[str] = list(self.args.get("presence_sensors") or [])
+        self._presence_sensors: list[str] = settings.entity_ids(self.args, "presence_sensors")
         # Optional solar PV + battery target correction sensors.
         # When configured, gross_kwh (grid import) is corrected to true household
         # consumption before training:
@@ -497,7 +717,7 @@ class EnergyForecast(hass.Hass):
         # dhw_buffer_sensor: entity ID for DHW temperature sensor
         # heating_system_active_entity: binary sensor to verify "heating off" periods for Tau
         # climate_room_areas: optional {entity_id: m²} map for area-weighted thermal pressure
-        self._climate_entities: list[str] = list(self.args.get("climate_entities") or [])
+        self._climate_entities: list[str] = settings.entity_ids(self.args, "climate_entities")
         self._dhw_buffer_sensor: str | None = self.args.get("dhw_buffer_sensor") or None
         self._heating_active_entity: str | None = self.args.get("heating_system_active_entity") or None
         self._climate_room_areas: dict[str, float] = self._parse_room_areas(self.args.get("climate_room_areas") or {})
@@ -514,19 +734,28 @@ class EnergyForecast(hass.Hass):
             _temp_on = _temp_off = None
         self._heating_temp_on_cfg: float | None = float(_temp_on) if _temp_on is not None else None
         self._heating_temp_off_cfg: float | None = float(_temp_off) if _temp_off is not None else None
+        if _temp_on is not None and self._heating_temp_on_cfg > self._heating_temp_off_cfg:
+            raise ValueError(
+                f"heating_temp_on ({self._heating_temp_on_cfg}) must not be above "
+                f"heating_temp_off ({self._heating_temp_off_cfg})"
+            )
         self._heating_thresholds_path = Path(__file__).parent / "models" / "heating_thresholds.json"
+        _saved = heating_season.load_thresholds(self._heating_thresholds_path)
+        if _saved is not None and _saved.source == "config":
+            # Saved while an override was set; the override counts only while it is in apps.yaml.
+            _saved = heating_season.default_thresholds(_saved.label_source)
         self._heating_thresholds = heating_season.resolve_thresholds(
             self._heating_temp_on_cfg,
             self._heating_temp_off_cfg,
-            heating_season.load_thresholds(self._heating_thresholds_path) or heating_season.default_thresholds(),
+            _saved or heating_season.default_thresholds(),
         )
         self._heating_setpoint_on: float = float(self.args.get("heating_setpoint_on", 20.0))
         self._heating_setpoint_off: float = float(self.args.get("heating_setpoint_off", 12.0))
 
         # ── Physics model config (physics-ml-hybrid) ──────────────────────────
-        physics_raw = self.args.get("physics") or {}
+        physics_enabled = settings.physics_enabled(self.args)
+        physics_raw = self.args.get("physics")
         if not isinstance(physics_raw, dict):
-            _LOGGER.warning("physics: config block must be a dict — ignoring")
             physics_raw = {}
 
         default_physics_config = {
@@ -539,9 +768,18 @@ class EnergyForecast(hass.Hass):
             "heating_curve_points": [[-20, 55.5], [-5, 46.0], [5, 39.5], [20, 25.0]],
             "room_thermostats": [],
         }
-        self._physics_config: dict = {**default_physics_config, **physics_raw}
+        # A key left blank in YAML arrives as None and keeps its default.
+        self._physics_config: dict = {
+            **default_physics_config,
+            **{k: v for k, v in physics_raw.items() if v is not None},
+        }
+        if isinstance(self._physics_config["cop_formula"], dict):
+            self._physics_config["cop_formula"] = {
+                **default_physics_config["cop_formula"],
+                **{k: v for k, v in self._physics_config["cop_formula"].items() if v is not None},
+            }
 
-        room_therm_raw = self._physics_config.get("room_thermostats") or []
+        room_therm_raw = settings.as_list(self._physics_config.get("room_thermostats"))
         self._room_thermostats: list[dict] = []
         for item in room_therm_raw:
             if not isinstance(item, dict) or "climate_entity" not in item or "temp_sensor" not in item:
@@ -553,12 +791,11 @@ class EnergyForecast(hass.Hass):
                 {
                     "climate_entity": str(item["climate_entity"]),
                     "temp_sensor": str(item["temp_sensor"]),
-                    "area_m2": float(item.get("area_m2", 20.0)),
+                    "area_m2": _room_area_m2(item),
                 }
             )
         self._physics_config["room_thermostats"] = self._room_thermostats
 
-        physics_enabled = "physics" in self.args  # any physics: block present, even empty dict, enables the model
         self._physics_model: ThermalPhysicsModel | None = None
         if physics_enabled:
             physics_model_dir = Path(__file__).parent / "models"
@@ -573,9 +810,12 @@ class EnergyForecast(hass.Hass):
         # Prediction history for adaptive retrain: {target_timestamp: predicted_kwh}.
         # Keep-first semantics so we track h≈24+ ahead predictions, not h=1.
         self._pred_history: dict[Any, float] = {}
+        # Training time of the model behind each stored forecast: an early retrain judges only the current one.
+        self._pred_trained: dict[Any, str] = {}
         # Served P10/P90 per target hour, kept alongside _pred_history (keep-first, 30d): {ts: (low, high)}
         self._band_history: dict[Any, tuple[float, float]] = {}
         self._actuals_history: dict[Any, float] = {}  # key: pd.Timestamp (floored 1h), rolling 30d actuals
+        self._pred_history_unread: bool = False  # the saved file could not be read yet
         self._actuals_on_target_basis: bool = True  # False until legacy gross actuals are migrated (#117)
         self._last_band_log_key: tuple | None = None  # dedupe: (status, n_days) last logged at INFO
         self._actuals_migration_warned: frozenset = frozenset()  # dedupe: missing-prefix set already warned about
@@ -612,31 +852,44 @@ class EnergyForecast(hass.Hass):
         self._cached_away_df: Any = None
         self._cached_heating_sub_meter_df: Any = None
 
-        # MQTT Discovery (opt-in)
-        self._mqtt_discovery: bool = bool(self.args.get("mqtt_discovery", False))
-        self._mqtt_namespace: str = str(self.args.get("mqtt_namespace", "mqtt"))
-        self._mqtt_discovery_prefix: str = str(self.args.get("mqtt_discovery_prefix", "homeassistant"))
-        self._mqtt_intervals_discovered: bool = False
         self._scenario_mqtt_discovered: bool = False
 
+        self._histories_pending = False  # some wait for the unit of their sensor
+        self._retrain_first = False  # a history was converted: the model learned the old values
         self._validate_config()
         self._validate_sensor_types()
-
-        if self._mqtt_discovery:
-            self._cleanup_legacy_states()  # remove ghost set_state entities
-            self._mqtt_publish_all_discovery()
-            self._retire_physics_sensors()
-            self._mqtt_publish_availability("online")
 
         model_dir = Path(__file__).parent / "models"
         self._ml_model = EnergyForecastModel(
             model_dir, model_archive_count=self._model_archive_count, timezone=self._timezone
         )
+        self._forecast_available: bool | None = None  # what HA was last told
+        self._forecast_timer: Any = None  # ends the forecast FORECAST_MAX_AGE_H after the last successful update
+        self._last_publish: datetime | None = None
+        self._retrain_failed_since: datetime | None = None  # first failure since the last success
+        self._rolled_back_at: datetime | None = None
+        # Before discovery and before the app goes online, so that no old forecast is shown in between.
+        self._settle_histories()
+        self._restore_forecast_state()
+        if self._mqtt_discovery:
+            self._cleanup_legacy_states()  # remove ghost set_state entities
+            self._mqtt_publish_all_discovery()
+            self._retire_physics_sensors()
+            self._mqtt_publish_availability("online")
         self._seed_adaptive_cooldown()
         self._lock = threading.Lock()
+        self._ev_last_known_hour: Any = None  # last hour with a numeric wallbox state (_ev_covered_until)
+        self._unconfirmed_health: tuple[str, ...] | None = None  # sent once without a result from AppDaemon
         self._reported_health: tuple[str, ...] | None = None  # problems HA was last told about; None = never
-        self._forced_retrain_attempts = 0
+        self._damaged_files: list[str] = []  # since the start of the app
+        self._damage_sends_left: int = 0
+        self._retrain_timer: Any = None  # the next try after a failed retrain
+        self._retrain_problem: tuple[RetrainResult, str] | None = None
+        self._retrain_problem_sent: list[RetrainResult] = []  # HA was told; at most one update
+        self._retrain_success_seen = False  # since the start of the app
 
+        if self._mqtt_discovery:
+            _listen_mqtt(self)
         self.listen_event(self._retrain_cb, "RELOAD_ENERGY_MODEL")
         self.listen_event(self._rollback_model_cb, "energy_forecast_rollback_model")
         self.register_service("energy_forecast/get_scenario", self._get_scenario_cb)
@@ -645,7 +898,9 @@ class EnergyForecast(hass.Hass):
             self.register_service("energy_forecast/set_dhw_schedule", self._set_dhw_schedule_cb)
 
         self._check_setup()
-        self._publish_unavailable()
+        self._check_units()
+        if not self._forecast_available:
+            self._publish_unavailable()
         self.run_in(self._maybe_startup_retrain, 10)
         self.run_every(self._retrain_cb, f"now+{RETRAIN_INTERVAL_S + 10}", RETRAIN_INTERVAL_S)
         self.run_in(self._update_cb, 130)
@@ -666,11 +921,11 @@ class EnergyForecast(hass.Hass):
     def _validate_config(self) -> None:
         """Validate configuration values at startup; raises ValueError on bad input."""
         if not (-90 <= self._lat <= 90):
-            raise ValueError(f"latitude must be between -90 and 90, got {self._lat}")
+            raise ValueError("latitude must be between -90 and 90")
         if not (-180 <= self._lon <= 180):
-            raise ValueError(f"longitude must be between -180 and 180, got {self._lon}")
-        if self._weight_halflife <= 0:
-            raise ValueError(f"weight_halflife_days must be positive, got {self._weight_halflife}")
+            raise ValueError("longitude must be between -180 and 180")
+        if not self._weight_halflife >= 0:  # 0 turns the weighting off
+            raise ValueError(f"weight_halflife_days must be 0 or more, got {self._weight_halflife}")
         if self._ev_threshold <= 0:
             raise ValueError(f"ev_charging_threshold_kwh must be positive, got {self._ev_threshold}")
         if self._ev_charger_kw <= 0:
@@ -703,13 +958,10 @@ class EnergyForecast(hass.Hass):
             if not self._mqtt_discovery_prefix:
                 raise ValueError("mqtt_discovery_prefix must be a non-empty string when mqtt_discovery is True")
         _LOGGER.info(
-            "Config validated — lat=%s, lon=%s, plz=%s, timezone=%s, "
+            "Config validated — timezone=%s, "
             "holiday_country=%s, weight_halflife=%sd, baseline_mode=%s, "
             "drop_feature_groups=%s, ev_threshold=%s kWh/h, ev_charger=%s kW, sub_energy_sensors=%s, "
             "anomaly_sigma_threshold=%s, shap_top_n=%s, mqtt_discovery=%s",
-            self._lat,
-            self._lon,
-            self._plz,
             self._timezone,
             self._holiday_country,
             self._weight_halflife,
@@ -723,17 +975,8 @@ class EnergyForecast(hass.Hass):
             self._mqtt_discovery,
         )
 
-    def _validate_sensor_types(self) -> None:
-        """Warn at startup if configured sensors look like the wrong HA sensor type.
-
-        Compares each entity's live unit_of_measurement/state_class attributes
-        against what its role expects (e.g. energy_sensor must be a cumulative
-        kWh meter, not an instantaneous power sensor). Catches the "power sensor
-        configured where an energy sensor is required" mistake reported in
-        GitHub discussion #15, which silently corrupts training data via diff().
-        Warnings only — never blocks startup, since HA attributes may be
-        temporarily unavailable at boot.
-        """
+    def _sensor_roles(self) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+        """(entity, setting) of every energy meter and of every temperature sensor the app reads."""
         energy_roles: list[tuple[str, str]] = [(self._energy_sensor, "energy_sensor")]
         if self._ev_charging_sensor:
             energy_roles.append((self._ev_charging_sensor, "ev_charging_sensor"))
@@ -759,6 +1002,143 @@ class EnergyForecast(hass.Hass):
             temperature_roles.append(
                 (self._physics_config["heating_buffer_temp_sensor"], "physics.heating_buffer_temp_sensor")
             )
+        return energy_roles, temperature_roles
+
+    def _check_units(self) -> bool:
+        """Look for units that cannot be converted, and show them in the setup status.
+
+        False if the energy meter, solar, grid export or battery is affected: consumption is calculated from
+        them, so there is no training and no forecast. Any other such sensor is left out by its reader.
+        """
+        energy_roles, temperature_roles = self._sensor_roles()
+        checks = [(entity_id, units.energy_factor) for entity_id, _ in energy_roles]
+        checks += [(entity_id, lambda unit: units.to_celsius(0.0, unit)) for entity_id, _ in temperature_roles]
+        found: dict[str, str] = {}
+        for entity_id, check in checks:
+            if entity_id == self._energy_sensor and self._energy_unit:
+                continue  # the setting is used instead
+            try:
+                unit = self.get_state(entity_id, attribute="unit_of_measurement")
+            except Exception as exc:  # noqa: BLE001 — not a statement about the unit
+                _LOGGER.debug("Unit of %s not checked: %s", entity_id, exc)
+                continue
+            try:
+                check(unit)
+            except units.UnsupportedUnit:
+                found[entity_id] = units.clean(unit)
+        if found != self._unsupported_units:
+            self._unsupported_units = found
+            if found:
+                _LOGGER.warning("Units that cannot be converted: %s", self._unsupported_text())
+            self._publish_setup_status()
+        main = {
+            self._energy_sensor,
+            self._solar_sensor,
+            self._grid_export_sensor,
+            self._battery_charge_sensor,
+            self._battery_discharge_sensor,
+        }
+        if not main & found.keys():
+            return True
+        if self._forecast_available is not False:
+            self._set_forecast_available(False)
+        return False
+
+    def _units_path(self) -> Path:
+        return self._cache_path.parent / "units.json"
+
+    def _histories(self) -> list[history_units.History]:
+        """Every stored history with a unit, and the sensor it comes from."""
+        folder, energy = self._cache_path.parent, []
+        if not self._energy_unit:  # with the setting, older versions converted the main meter too
+            energy += [
+                (self._energy_sensor, self._cache_path, "gross_kwh", MAX_HOURLY_KWH),
+                (self._energy_sensor, self._cache_path_15m, "gross_kwh", MAX_15MIN_KWH),
+            ]
+        for sensor, name in (
+            (self._solar_sensor, "solar_production.csv"),
+            (self._grid_export_sensor, "grid_export.csv"),
+            (self._battery_charge_sensor, "battery_charge.csv"),
+            (self._battery_discharge_sensor, "battery_discharge.csv"),
+        ):
+            energy.append((sensor, folder / name, "kwh", MAX_HOURLY_KWH))
+        if self._ev_charging_sensor:
+            energy.append((self._ev_charging_sensor, self._ev_charging_cache_path(), "kwh", MAX_HOURLY_KWH))
+        energy += [(s, self._sub_sensor_cache_path(s), "kwh", MAX_HOURLY_KWH) for s in self._sub_energy_sensors]
+        found = [
+            history_units.History(
+                path, sensor, "energy", (column,), limit, text_cols=("program",) if column == "kwh" else ()
+            )
+            for sensor, path, column, limit in energy
+            if sensor
+        ]
+        for sensor, prefix, column in (
+            (self._dhw_buffer_sensor, "dhw", "buffer_temp"),
+            (self._physics_config.get("dhw_tank_temp_sensor"), "physics_dhw_tank", "buffer_temp"),
+            (self._physics_config.get("heating_buffer_temp_sensor"), "physics_heating_buffer", "heating_buffer_temp"),
+        ):
+            if sensor:
+                path = self._generic_sensor_cache_path(sensor, prefix=prefix)
+                found.append(history_units.History(path, sensor, "temperature", (column,)))
+        for entity_id in self._climate_entities:
+            path, columns = self._climate_cache_path(entity_id), ("current_temp", "setpoint")
+            extra = ("heating_power_request",)
+            found.append(history_units.History(path, entity_id, "temperature", columns, optional_cols=extra))
+        return found
+
+    def _unit_of_history(self, history: history_units.History) -> str | None:
+        """The unit its sensor reports, "" if it has none, None if Home Assistant does not say (yet)."""
+        if history.entity_id in self._climate_entities:
+            return ha_data.climate_unit(self) or None
+        try:
+            full = self.get_state(history.entity_id, attribute="all")
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(full, dict):
+            return None
+        unit = units.clean((full.get("attributes") or {}).get("unit_of_measurement"))
+        return unit or (None if full.get("state") in (None, "unavailable", "unknown") else "")
+
+    def _settle_histories(self, *, plan_retrain: bool = False) -> None:
+        """Convert histories that an older version stored in another unit; a new model must follow. Never raises."""
+        path = self._units_path()
+        try:
+            changed, self._histories_pending = history_units.settle(
+                self._histories(), path, self._unit_of_history, self._timezone, datetime.now(UTC)
+            )
+            self._retrain_first = bool(changed) or history_units.retrain_needed(path)
+            if not changed:
+                return
+            if plan_retrain:
+                if self._retrain_timer is not None:
+                    self.cancel_timer(self._retrain_timer)
+                self._retrain_timer = self.run_in(self._retry_retrain_cb, 1)
+            self.call_service(
+                "persistent_notification/create",
+                title="HA Energy Forecast: histories converted",
+                message="Older versions did not convert the units of all sensors. Changed now:\n"
+                + "\n".join(f"- {line}" for line in changed)
+                + "\nThe forecast comes back after a new model is trained.",
+                notification_id=UNITS_NOTIFICATION_ID,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Units of the stored histories not checked: %s", exc, exc_info=True)
+
+    def _unsupported_text(self) -> str:
+        return ", ".join(f"{entity_id} ({unit})" for entity_id, unit in self._unsupported_units.items())
+
+    def _validate_sensor_types(self) -> None:
+        """Warn at startup if configured sensors look like the wrong HA sensor type.
+
+        Compares each entity's live unit_of_measurement/state_class attributes
+        against what its role expects (e.g. energy_sensor must be a cumulative
+        kWh meter, not an instantaneous power sensor). Catches the "power sensor
+        configured where an energy sensor is required" mistake reported in
+        GitHub discussion #15, which silently corrupts training data via diff().
+        Warnings only — never blocks startup, since HA attributes may be
+        temporarily unavailable at boot.
+        """
+        energy_roles, temperature_roles = self._sensor_roles()
         for rt in self._room_thermostats:
             temperature_roles.append((rt["temp_sensor"], "room_thermostats[].temp_sensor"))
 
@@ -790,38 +1170,33 @@ class EnergyForecast(hass.Hass):
     def _check_setup(self) -> None:
         """Publish sensor.energy_forecast_setup_status with import diagnostics.
 
-        State is "ok" when all required packages are importable.  If a package
-        is missing the state is "missing_packages" and the attributes list which
-        ones failed, so users can diagnose install issues from HA dev tools
-        without reading AppDaemon logs.
+        State is "ok" when all required packages are importable and all units can be
+        converted.  If a package is missing the state is "missing_packages" and the
+        attributes list which ones failed, so users can diagnose install issues from
+        HA dev tools without reading AppDaemon logs.
         """
-        _REQUIRED = [
-            ("pandas", "pandas"),
-            ("numpy", "numpy"),
-            ("sklearn", "scikit-learn"),
-            ("requests", "requests"),
-            ("holidays", "holidays"),
-        ]
-        missing: list[str] = []
-        for module, pip_name in _REQUIRED:
-            try:
-                __import__(module)
-            except ImportError as exc:
-                _LOGGER.debug("Import of %s failed: %s", module, exc)
-                missing.append(pip_name)
-
+        missing = _missing_packages()
         if missing:
-            state = "missing_packages"
             _LOGGER.warning(
                 "Setup check: missing packages — %s. Install them via AppDaemon add-on configuration.",
                 missing,
             )
-        else:
-            state = "ok"
+        self._missing_packages = missing
+        self._publish_setup_status()
 
+    def _setup_status(self) -> tuple[str, dict[str, str]]:
+        """State of the setup sensor and the unsupported units; a missing package comes first."""
+        if self._missing_packages:
+            return "missing_packages", self._unsupported_units
+        return ("unsupported_unit" if self._unsupported_units else "ok"), self._unsupported_units
+
+    def _publish_setup_status(self) -> None:
+        state, unsupported = self._setup_status()
+        details = {"missing_packages": self._missing_packages, "unsupported_units": unsupported}
         try:
             if self._mqtt_discovery:
                 self._mqtt_set_sensor_raw("energy_forecast_setup_status", state)
+                self._mqtt_publish_sensor_attributes("energy_forecast_setup_status", details)
             else:
                 self.set_state(
                     "sensor.energy_forecast_setup_status",
@@ -829,7 +1204,7 @@ class EnergyForecast(hass.Hass):
                     attributes={
                         "friendly_name": "Energy Forecast Setup Status",
                         "unique_id": "energy_forecast_setup_status",
-                        "missing_packages": missing,
+                        **details,
                         "icon": "mdi:check-circle" if state == "ok" else "mdi:alert-circle",
                     },
                     replace=True,
@@ -877,6 +1252,62 @@ class EnergyForecast(hass.Hass):
 
     # ── MQTT Discovery ────────────────────────────────────────────────────────
 
+    def _mqtt_send(self, topic: str, payload: str, retain: bool = True) -> bool:
+        """Publish one message and remember the last one of each topic for _mqtt_resend().
+
+        True if AppDaemon confirms that the broker connection took it; not every version tells.
+        """
+        if payload:
+            self._mqtt_last[topic] = (payload, retain)
+        result = self.call_service(
+            "mqtt/publish", topic=topic, payload=payload, retain=retain, namespace=self._mqtt_namespace
+        )
+        try:
+            return bool(result[0] == 0)  # the MQTT library's (result code, message number)
+        except (TypeError, LookupError):
+            return False
+
+    def _mqtt_subscribe_status(self) -> None:
+        try:
+            self.call_service(
+                "mqtt/subscribe", topic=f"{self._mqtt_discovery_prefix}/status", namespace=self._mqtt_namespace
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("MQTT subscription to the Home Assistant status failed: %s", exc)
+
+    def _mqtt_event_cb(self, event_name: Any = None, data: Any = None, *args: Any, **kwargs: Any) -> None:
+        """Home Assistant came online, or AppDaemon reconnected to the broker: both may have lost our messages."""
+        data = data or {}
+        if data.get("state") == "Connected":
+            self._mqtt_subscribe_status()  # not kept by the plugin if the broker was down at that time
+        elif data.get("topic") != f"{self._mqtt_discovery_prefix}/status" or data.get("payload") != "online":
+            return
+        if self._mqtt_resend_timer is not None:
+            return
+        now = _utc_now()
+        wait = 0.0 if self._mqtt_resent_at is None else 60 - (now - self._mqtt_resent_at).total_seconds()
+        if 0 < wait <= 60:
+            self._mqtt_resend_timer = self.run_in(self._mqtt_resend, wait)
+        else:
+            self._mqtt_resend()
+
+    def _mqtt_resend_soon(self) -> None:
+        """Send all again after a discovery: Home Assistant listens to a new entity only a moment later."""
+        if self._mqtt_resend_timer is None:
+            self._mqtt_resend_timer = self.run_in(self._mqtt_resend, 10)
+
+    def _mqtt_resend(self, kwargs: dict | None = None) -> None:
+        """Send discovery, availability, and the last values again; an expired forecast stays away."""
+        self._mqtt_resend_timer = None
+        self._mqtt_resent_at = _utc_now()
+        for topic, (payload, retain) in list(self._mqtt_last.items()):
+            if not retain and not self._forecast_available:
+                continue  # only forecast values are not retained
+            try:
+                self._mqtt_send(topic, payload, retain)
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("MQTT publish failed for %s: %s", topic, exc)
+
     def _build_sensor_discovery_payload(
         self,
         unique_id: str,
@@ -891,6 +1322,7 @@ class EnergyForecast(hass.Hass):
         payload: dict = {
             "name": friendly_name,
             "unique_id": unique_id,
+            **_default_id(unique_id),
             "state_topic": f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state",
             "availability_topic": f"{self._mqtt_discovery_prefix}/energy_forecast/availability",
             "unit_of_measurement": unit,
@@ -910,6 +1342,13 @@ class EnergyForecast(hass.Hass):
             payload["state_class"] = state_class
         if json_attributes_topic is not None:
             payload["json_attributes_topic"] = json_attributes_topic
+        if unique_id in FORECAST_ENTITIES:
+            payload["availability"] = [
+                {"topic": payload.pop("availability_topic")},
+                {"topic": f"{self._mqtt_discovery_prefix}/energy_forecast/forecast/availability"},
+            ]
+            payload["availability_mode"] = "all"
+            payload["expire_after"] = _FORECAST_EXPIRE_AFTER_S
         return payload
 
     def _build_binary_sensor_discovery_payload(
@@ -924,6 +1363,7 @@ class EnergyForecast(hass.Hass):
         payload: dict = {
             "name": friendly_name,
             "unique_id": unique_id,
+            **_default_id(unique_id),
             "state_topic": f"{self._mqtt_discovery_prefix}/energy_forecast/binary_sensor/{unique_id}/state",
             "availability_topic": f"{self._mqtt_discovery_prefix}/energy_forecast/availability",
             "payload_on": "ON",
@@ -960,13 +1400,7 @@ class EnergyForecast(hass.Hass):
                 json_attributes_topic=json_attributes_topic,
             )
             topic = f"{self._mqtt_discovery_prefix}/binary_sensor/{unique_id}/config"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=json.dumps(payload),
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, json.dumps(payload))
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT binary sensor discovery publish failed for %s: %s", unique_id, exc)
 
@@ -992,13 +1426,7 @@ class EnergyForecast(hass.Hass):
                 json_attributes_topic=json_attributes_topic,
             )
             topic = f"{self._mqtt_discovery_prefix}/sensor/{unique_id}/config"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=json.dumps(payload),
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, json.dumps(payload))
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT discovery publish failed for %s: %s", unique_id, exc)
 
@@ -1010,30 +1438,20 @@ class EnergyForecast(hass.Hass):
         """
         for unique_id in ("energy_forecast_physics_base_today", "energy_forecast_ml_adjustment_today"):
             try:
-                self.call_service(
-                    "mqtt/publish",
-                    topic=f"{self._mqtt_discovery_prefix}/sensor/{unique_id}/config",
-                    payload="",
-                    retain=True,
-                    namespace=self._mqtt_namespace,
-                )
+                self._mqtt_send(f"{self._mqtt_discovery_prefix}/sensor/{unique_id}/config", "")
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("MQTT retire publish failed for %s: %s", unique_id, exc)
 
     def _mqtt_set_sensor(self, unique_id: str, value: Any) -> None:
-        """Publish a numeric sensor state (NaN/Inf → 0.0) to the MQTT state topic."""
+        """Publish a numeric sensor state to the MQTT state topic; a missing value as "None" (HA: unknown).
+
+        Forecasts are not retained: Home Assistant would restart expire_after with every retained message
+        it receives again after a restart, and show an old forecast as current.
+        """
         try:
-            val = float(value)
-            if math.isnan(val) or math.isinf(val):
-                val = 0.0
+            val = _num_or_none(value)
             topic = f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=str(val),
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, str(val), retain=unique_id not in FORECAST_ENTITIES)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT state publish failed for %s: %s", unique_id, exc)
 
@@ -1041,13 +1459,7 @@ class EnergyForecast(hass.Hass):
         """Publish a verbatim string payload to the MQTT state topic."""
         try:
             topic = f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=value_str,
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, value_str, retain=unique_id not in FORECAST_ENTITIES)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT raw state publish failed for %s: %s", unique_id, exc)
 
@@ -1055,27 +1467,15 @@ class EnergyForecast(hass.Hass):
         """Publish a JSON attributes dict to the sensor's json_attributes_topic (retained)."""
         try:
             topic = f"{self._mqtt_discovery_prefix}/energy_forecast/{category}/{unique_id}/attributes"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=json.dumps(attrs),
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            self._mqtt_send(topic, json.dumps(attrs))
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT attributes publish failed for %s: %s", unique_id, exc)
 
-    def _mqtt_publish_availability(self, payload: str) -> None:
-        """Publish 'online' or 'offline' to the shared availability topic."""
+    def _mqtt_publish_availability(self, payload: str, scope: str = "") -> None:
+        """Publish 'online' or 'offline' for the app, or with scope "forecast/" for the forecast entities."""
         try:
-            topic = f"{self._mqtt_discovery_prefix}/energy_forecast/availability"
-            self.call_service(
-                "mqtt/publish",
-                topic=topic,
-                payload=payload,
-                retain=True,
-                namespace=self._mqtt_namespace,
-            )
+            topic = f"{self._mqtt_discovery_prefix}/energy_forecast/{scope}availability"
+            self._mqtt_send(topic, payload)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("MQTT availability publish failed: %s", exc)
 
@@ -1089,6 +1489,9 @@ class EnergyForecast(hass.Hass):
             "mdi:check-circle",
             None,
             None,
+            json_attributes_topic=(
+                f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/energy_forecast_setup_status/attributes"
+            ),
         )
         # Forecast totals
         for key, label in [
@@ -1111,8 +1514,7 @@ class EnergyForecast(hass.Hass):
                 "measurement",
                 json_attributes_topic=attrs_topic,
             )
-        # Hourly forecast: timestamp state, records in attributes. Name must stay "Hourly" so HA derives
-        # sensor.ha_energy_forecast_hourly, which ha-energy-manager reads via its block_pct_prefix.
+        # Hourly forecast: timestamp state, records in attributes.
         self._mqtt_publish_discovery(
             "energy_forecast_hourly",
             "Hourly",
@@ -1135,15 +1537,15 @@ class EnergyForecast(hass.Hass):
                     None,
                     "measurement",
                 )
-        # EV actuals — accumulate actual detected kWh through the day, reset at midnight
-        for day in ("today", "yesterday"):
+        # EV actuals — today's sum starts again at midnight; yesterday's is not a counter, so it has no state class
+        for day, state_class in (("today", "total_increasing"), ("yesterday", None)):
             self._mqtt_publish_discovery(
                 f"energy_forecast_ev_{day}",
                 f"EV Charging Detected {day.title()}",
                 "kWh",
                 "mdi:car-electric",
                 "energy",
-                "total",
+                state_class,
             )
         # Model MAE
         self._mqtt_publish_discovery(
@@ -1200,12 +1602,158 @@ class EnergyForecast(hass.Hass):
         self._mqtt_publish_discovery(
             "energy_forecast_thermal_pressure_net",
             "Thermal Pressure (net)",
-            "°C·m²",
+            "°C",
             "mdi:thermometer",
             None,
             "measurement",
             json_attributes_topic=_tp_attrs_topic,
         )
+        if self._mqtt_intervals_discovered:  # seen in an earlier run
+            self._mqtt_publish_band_discovery()
+
+    def _mqtt_publish_band_discovery(self) -> None:
+        """Publish discovery configs for the P10/P90 entities."""
+        for key, label in [("next_3h", "Next 3h"), ("today", "Today"), ("tomorrow", "Tomorrow")]:
+            self._mqtt_publish_discovery(
+                f"energy_forecast_{key}_low",
+                f"{label} Low (10th pct)",
+                "kWh",
+                "mdi:arrow-down-bold",
+                None,
+                "measurement",
+            )
+            self._mqtt_publish_discovery(
+                f"energy_forecast_{key}_high",
+                f"{label} High (90th pct)",
+                "kWh",
+                "mdi:arrow-up-bold",
+                None,
+                "measurement",
+            )
+        for day in ("today", "tomorrow"):
+            for h in range(0, 24, 3):
+                slot = f"{h:02d}_{h + 3:02d}"
+                h_start, h_end = f"{h:02d}", f"{h + 3:02d}"
+                self._mqtt_publish_discovery(
+                    f"energy_forecast_{day}_{slot}_10th_pct",
+                    f"{day.title()} {h_start}:00–{h_end}:00 P10",
+                    "kWh",
+                    "mdi:calendar-clock",
+                    None,
+                    "measurement",
+                )
+                self._mqtt_publish_discovery(
+                    f"energy_forecast_{day}_{slot}_90th_pct",
+                    f"{day.title()} {h_start}:00–{h_end}:00 P90",
+                    "kWh",
+                    "mdi:calendar-clock",
+                    None,
+                    "measurement",
+                )
+
+    # ── Availability of the forecast ──────────────────────────────────────────
+
+    def _forecast_state_path(self) -> Path:
+        return self._cache_path.parent / "forecast_state.json"
+
+    def _update_forecast_state(self, **changes: Any) -> None:
+        """Save what the next start needs to know; a failure is logged and costs at most one alert."""
+        path = self._forecast_state_path()
+        try:
+            with storage.file_lock(path):
+                storage.write_json({**storage.read_json(path, {}), **changes}, path)
+        except (OSError, storage.StorageUnreadable, storage.StorageLocked) as exc:
+            _LOGGER.warning("Forecast state not saved: %s", exc)
+
+    def _restore_forecast_state(self) -> None:
+        """At a start, keep the forecast of the last run for the rest of its 3 h, or make it unavailable."""
+        try:
+            saved = storage.read_json(self._forecast_state_path(), {})
+        except storage.StorageUnreadable as exc:
+            _LOGGER.warning("Forecast state not loaded: %s", exc)
+            saved = {}
+        self._last_publish = _saved_time(saved, "last_publish")
+        self._retrain_failed_since = _saved_time(saved, "retrain_failed_since")
+        self._rolled_back_at = _saved_time(saved, "rolled_back_at")
+        self._mqtt_intervals_discovered = saved.get("bands") is True
+        age = self._forecast_age_s()
+        current = (
+            self._ml_model.model is not None
+            and not self._retrain_first
+            and age is not None
+            and 0 <= age < _FORECAST_MAX_AGE_S
+        )
+        self._set_forecast_available(current)
+        if self._mqtt_discovery and saved.get("retained_cleared") is not True:
+            self._mqtt_clear_retained_forecasts()
+        if current:
+            self._start_forecast_timer(_FORECAST_MAX_AGE_S - age)
+
+    def _mqtt_clear_retained_forecasts(self) -> None:
+        """Remove the states that older versions retained: the broker would send them as if they were new.
+
+        Done once, because an empty message also makes a sensor lose its value until the next update.
+        """
+        done = True
+        for unique_id in FORECAST_ENTITIES:
+            try:
+                done &= self._mqtt_send(f"{self._mqtt_discovery_prefix}/energy_forecast/sensor/{unique_id}/state", "")
+            except Exception as exc:  # noqa: BLE001
+                done = False
+                _LOGGER.warning("MQTT clear publish failed for %s: %s", unique_id, exc)
+        if done:
+            self._update_forecast_state(retained_cleared=True)
+
+    def _forecast_age_s(self) -> float | None:
+        """Seconds since the last successful update; None if there was none."""
+        return None if self._last_publish is None else (_utc_now() - self._last_publish).total_seconds()
+
+    def _forecast_published(self) -> None:
+        """After a successful update: the forecast is available, and ends in 3 h if no other one follows."""
+        self._last_publish = _utc_now()
+        self._set_forecast_available(True)
+        self._start_forecast_timer(_FORECAST_MAX_AGE_S)
+        self._update_forecast_state(last_publish=self._last_publish.isoformat())
+
+    def _start_forecast_timer(self, delay_s: float) -> None:
+        if self._forecast_timer is not None:
+            self.cancel_timer(self._forecast_timer)
+        self._forecast_timer = self.run_in(self._forecast_expired_cb, delay_s)
+
+    def _forecast_expired_cb(self, kwargs: dict) -> None:
+        age = self._forecast_age_s()
+        if age is not None and age < _FORECAST_MAX_AGE_S - 60:
+            return  # an update succeeded while this call was waiting
+        self._forecast_timer = None
+        _LOGGER.warning("No successful update for %d h — the forecast entities are unavailable.", FORECAST_MAX_AGE_H)
+        self._set_forecast_available(False)
+
+    def _set_forecast_available(self, ok: bool) -> None:
+        """Tell HA whether the forecast entities may be used. Without MQTT, an update writes their values itself."""
+        self._forecast_available = ok
+        if self._mqtt_discovery:
+            self._mqtt_publish_availability("online" if ok else "offline", scope="forecast/")
+        elif not ok:
+            for unique_id in FORECAST_ENTITIES:
+                entity = f"sensor.{unique_id}"
+                try:
+                    if self.entity_exists(entity):
+                        self.set_state(entity, state="unavailable")
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.warning("Could not make %s unavailable: %s", entity, exc)
+        if not ok:
+            self._end_unusual_consumption()
+
+    def _end_unusual_consumption(self) -> None:
+        """Without updates nobody would switch the sensor off again."""
+        name = "energy_forecast_unusual_consumption"
+        try:
+            if self._mqtt_discovery:
+                self._mqtt_send(f"{self._mqtt_discovery_prefix}/energy_forecast/binary_sensor/{name}/state", "OFF")
+            elif self.entity_exists(f"binary_sensor.{name}"):
+                self.set_state(f"binary_sensor.{name}", state="off")
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Could not switch off the unusual-consumption sensor: %s", exc)
 
     def terminate(self) -> None:
         """AppDaemon lifecycle hook — publish offline availability on shutdown."""
@@ -1217,28 +1765,127 @@ class EnergyForecast(hass.Hass):
     def _retrain_cb(self, event_name=None, data=None, kwargs=None) -> None:
         # Accepts both timer callbacks (single positional arg) and
         # listen_event callbacks (event_name, data, kwargs).
-        if not self._lock.acquire(blocking=False):
+        if not self._try_retrain():
             _LOGGER.debug("Retrain skipped — another operation is running.")
-            return
+
+    def _retry_retrain_cb(self, kwargs=None) -> None:
+        """Retrain now; if another operation is running, try again a little later."""
+        self._retrain_timer = None
+        if not self._try_retrain():
+            self._retrain_timer = self.run_in(self._retry_retrain_cb, RETRAIN_BUSY_RETRY_S)
+
+    def _try_retrain(self) -> bool:
+        """Retrain and refresh the forecast; False if another operation is running."""
+        if not self._lock.acquire(blocking=False):
+            return False
         try:
-            self._retrain()
-            if self._ml_model.model is not None:
+            if self._run_retrain():
                 self._update_sensors(after_retrain=True)
         except Exception as exc:  # noqa: BLE001
             import traceback
 
-            _LOGGER.error("Retraining failed: %s\n%s", exc, traceback.format_exc())
+            _LOGGER.error("Update after the retrain failed: %s\n%s", exc, traceback.format_exc())
         finally:
             self._lock.release()
         self._report_model_health()
+        self._report_damaged_files()
+        return True
+
+    def _run_retrain(self) -> bool:
+        """Retrain while the caller holds the lock, and plan another try if it failed. Returns the success."""
+        if self._retrain_timer is not None:
+            self.cancel_timer(self._retrain_timer)
+            self._retrain_timer = None
+        try:
+            if self._histories_pending:
+                self._settle_histories()
+            if self._check_units():
+                result, detail = self._retrain()
+            else:
+                result, detail = RetrainResult.UNSUPPORTED_UNIT, self._unsupported_text()
+        except Exception as exc:  # noqa: BLE001
+            import traceback
+
+            _LOGGER.error("Retraining failed: %s\n%s", weather.describe_error(exc), traceback.format_exc())
+            result, detail = RetrainResult.FAILED, weather.describe_error(exc)
+        if result is RetrainResult.OK:
+            self._end_retrain_problem()
+            if self._retrain_first:
+                self._retrain_first = False
+                history_units.retrain_done(self._units_path())
+        else:
+            self._schedule_retry(result, detail)
+        return result is RetrainResult.OK
+
+    def _schedule_retry(self, result: RetrainResult, detail: str = "") -> None:
+        """After a failed retrain: try again later, and tell HA if that matters by now."""
+        no_model = self._ml_model.model is None
+        delay = RETRAIN_RETRY_NO_MODEL_S if no_model else RETRAIN_RETRY_S
+        self._retrain_timer = self.run_in(self._retry_retrain_cb, delay)
+        reason = f"{result.value}: {detail}" if detail else result.value
+        _LOGGER.warning("No new model, %s. Trying again in %d h.", reason, delay // 3600)
+        if self._retrain_problem is None or self._retrain_problem[0] is not result:
+            self._retrain_problem = (result, reason)
+        now = _utc_now()
+        if self._retrain_failed_since is None:
+            self._retrain_failed_since = now
+            self._update_forecast_state(retrain_failed_since=now.isoformat())
+        if no_model or (now - self._retrain_failed_since).total_seconds() >= RETRAIN_PROBLEM_AFTER_S:
+            self._report_retrain_problem(result, reason)
+
+    def _report_retrain_problem(self, result: RetrainResult, reason: str) -> None:
+        """Show one HA notification, and update it once if the reason changes. Never raises."""
+        try:
+            if result in self._retrain_problem_sent or len(self._retrain_problem_sent) >= 2:
+                return
+            if self._ml_model.model is None:
+                if self._ml_model.health_problems():
+                    return  # part of the notification of _report_model_health()
+                lead = "There is no forecast, because no model could be trained yet"
+            else:
+                lead = "The model could not be trained again for more than 24 hours. The last model is still used"
+            outcome = _notification_outcome(
+                self.call_service(
+                    "persistent_notification/create",
+                    title="HA Energy Forecast: no new model",
+                    message=f"{lead}. Reason: {reason}. The app keeps trying and removes this message afterwards.",
+                    notification_id=RETRAIN_PROBLEM_NOTIFICATION_ID,
+                )
+            )
+            if outcome != "failed":
+                self._retrain_problem_sent.append(result)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Retrain problem report failed: %s", exc)
+
+    def _end_retrain_problem(self) -> None:
+        """After a successful retrain; the first one after a start also ends a report from before it."""
+        self._retrain_problem = None
+        if self._retrain_failed_since is not None:
+            self._retrain_failed_since = None
+            self._update_forecast_state(retrain_failed_since=None)
+        if self._retrain_success_seen and not self._retrain_problem_sent:
+            return
+        try:
+            result = self.call_service(
+                "persistent_notification/dismiss", notification_id=RETRAIN_PROBLEM_NOTIFICATION_ID
+            )
+            self._retrain_success_seen = _notification_outcome(result) != "failed"
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Retrain problem report failed: %s", exc)
+        self._retrain_problem_sent = []
 
     def _rollback_model_cb(self, event_name=None, data=None, kwargs=None) -> None:
         """Restore the previous model snapshot and refresh sensors."""
+        if self._retrain_first:
+            _LOGGER.warning("Rollback refused — the histories were converted, and older models learned the old values.")
+            return
         if not self._lock.acquire(blocking=False):
             _LOGGER.debug("Rollback skipped — another operation is running.")
             return
         try:
             success = self._ml_model.rollback_model()
+            if success:
+                self._hold_after_rollback()
             if success and self._ml_model.model is not None:
                 self._update_sensors()
         except Exception as exc:  # noqa: BLE001
@@ -1246,13 +1893,30 @@ class EnergyForecast(hass.Hass):
         finally:
             self._lock.release()
         self._report_model_health()
+        self._report_damaged_files()
+
+    def _hold_after_rollback(self) -> None:
+        """Keep the restored model: remember the time, and drop a retry planned for the rejected one."""
+        self._rolled_back_at = _utc_now()
+        self._update_forecast_state(rolled_back_at=self._rolled_back_at.isoformat())
+        if self._retrain_timer is not None:
+            self.cancel_timer(self._retrain_timer)
+            self._retrain_timer = None
+        self._end_retrain_problem()
+
+    def _rollback_holds(self) -> bool:
+        if self._rolled_back_at is None:
+            return False
+        return 0 <= (_utc_now() - self._rolled_back_at).total_seconds() < ROLLBACK_HOLD_H * 3600
 
     def _report_model_health(self) -> None:
         """Keep one HA notification in step with what the forecast is missing. Never raises."""
         try:
             problems = tuple(self._ml_model.health_problems())
-            if problems == self._reported_health:
-                return
+            if problems and self._ml_model.model is None and self._retrain_problem is not None:
+                problems += (f"last training: {self._retrain_problem[1]}",)
+            if problems == self._reported_health and self._unconfirmed_health is None:
+                return  # an unconfirmed send may have changed what HA shows, so the old state is sent again
             if problems:
                 lead = "There is no forecast" if self._ml_model.model is None else "The forecast is running without"
                 result = self.call_service(
@@ -1265,14 +1929,42 @@ class EnergyForecast(hass.Hass):
                 result = self.call_service(
                     "persistent_notification/dismiss", notification_id=MODEL_HEALTH_NOTIFICATION_ID
                 )
-            # AppDaemon logs most errors instead of raising them, and returns None while HA is disconnected.
             # Not sent: keep the old state, so the next report sends again (harmless, the id is fixed).
-            if result is None or (isinstance(result, dict) and result.get("success") is False):
-                _LOGGER.debug("Model health notification not sent: %s", result)
+            outcome = _notification_outcome(result)
+            if outcome == "failed" or (outcome == "unknown" and self._unconfirmed_health != problems):
+                _LOGGER.debug("Model health notification not confirmed: %s", result)
+                if outcome == "unknown":
+                    self._unconfirmed_health = problems
                 return
             self._reported_health = problems
+            self._unconfirmed_health = None
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("Model health report failed: %s", exc)
+
+    def _report_damaged_files(self) -> None:
+        """Tell HA once which saved files were damaged, and where their copies are. Never raises."""
+        try:
+            found = storage.take_damage_reports()
+            if found:
+                self._damaged_files += found
+                self._damage_sends_left = 2  # the second only if AppDaemon gives no result
+            if not self._damage_sends_left:
+                return
+            files = "\n".join(f"- {name}" for name in self._damaged_files)
+            result = self.call_service(
+                "persistent_notification/create",
+                title="HA Energy Forecast: damaged files",
+                message="These files were damaged. What could be read is still used, and a copy of each file "
+                f'was kept next to it:\n{files}\nSee "Damaged files" in the README.',
+                notification_id=DAMAGED_FILES_NOTIFICATION_ID,
+            )
+            outcome = _notification_outcome(result)
+            if outcome == "sent":
+                self._damage_sends_left = 0
+            elif outcome == "unknown":
+                self._damage_sends_left -= 1
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Damaged files report failed: %s", exc)
 
     def _last_trained_local(self) -> datetime:
         """self._ml_model.last_trained as naive wall-clock time in the app's time zone.
@@ -1315,14 +2007,24 @@ class EnergyForecast(hass.Hass):
         scheduled/adaptive retrain — an acceptable trade-off given the model changes slowly
         week to week, and RELOAD_ENERGY_MODEL remains available for an explicit forced reload.
 
-        The gap does not apply when a model part could not be loaded or the library versions changed.
+        The gap does not apply when a model part could not be loaded, the library versions changed, or the
+        last retrain failed.
         """
         import pandas as pd
 
         reasons = self._ml_model.retrain_reasons()
         if reasons:
             _LOGGER.warning("Startup retrain forced: %s", "; ".join(reasons))
-            self._forced_startup_retrain()
+            self._retry_retrain_cb()
+            left = "; ".join(self._ml_model.retrain_reasons())
+            if left and self._retrain_problem is None:
+                _LOGGER.error("The retrain did not help: %s", left)
+            return
+        if self._retrain_failed_since is not None or self._retrain_first:
+            self._retry_retrain_cb()
+            return
+        if self._rollback_holds():
+            _LOGGER.info("Startup retrain skipped — the model was rolled back less than %d h ago.", ROLLBACK_HOLD_H)
             return
 
         last_local = self._last_trained_local()
@@ -1338,26 +2040,6 @@ class EnergyForecast(hass.Hass):
                 return
         self._retrain_cb(event_name, data, kwargs)
 
-    def _forced_startup_retrain(self, kwargs=None) -> None:
-        """Retrain until nothing calls for it any more, at most FORCED_RETRAIN_MAX_ATTEMPTS times per start.
-
-        An attempt can fail, be skipped for missing history (HA not ready after a host reboot) or find the lock busy.
-        """
-        if not self._ml_model.retrain_reasons():
-            return
-        self._forced_retrain_attempts += 1
-        self._retrain_cb()
-        left = "; ".join(self._ml_model.retrain_reasons())
-        if not left:
-            return
-        if self._forced_retrain_attempts < FORCED_RETRAIN_MAX_ATTEMPTS:
-            _LOGGER.warning(
-                "Forced retrain did not help yet (%s) — trying again in %d s.", left, FORCED_RETRAIN_RETRY_S
-            )
-            self.run_in(self._forced_startup_retrain, FORCED_RETRAIN_RETRY_S)
-        else:
-            _LOGGER.error("Forced retrain gave up after %d attempts: %s", self._forced_retrain_attempts, left)
-
     def _get_scenario_cb(self, namespace: str, domain: str, service: str, kwargs: dict) -> None:
         """AppDaemon service callback: energy_forecast/get_scenario.
 
@@ -1372,6 +2054,9 @@ class EnergyForecast(hass.Hass):
         try:
             if self._cached_forecast_df is None:
                 _LOGGER.warning("get_scenario called before first forecast cycle")
+                return
+            if self._forecast_available is False:
+                _LOGGER.warning("get_scenario: no current forecast, its inputs are too old")
                 return
 
             schedule = kwargs.get("schedule", {})
@@ -1446,9 +2131,8 @@ class EnergyForecast(hass.Hass):
             (00_03, 03_06, 06_09, 09_12, 12_15, 15_18, 18_21, 21_24)
 
         All sensors carry ``unit_of_measurement: kWh`` and ``attribution`` attributes.
-        Values are rounded to 3 decimal places; NaN/Inf are coerced to 0.
+        Values are rounded to 3 decimal places; a missing value is unknown.
         """
-        import math as _math
 
         import numpy as np
         import pandas as pd
@@ -1515,6 +2199,7 @@ class EnergyForecast(hass.Hass):
                         "measurement",
                     )
                 self._scenario_mqtt_discovered = True
+                self._mqtt_resend_soon()
             self._mqtt_set_sensor("energy_forecast_scenario_today", scenario_today)
             self._mqtt_set_sensor("energy_forecast_scenario_tomorrow", scenario_tomorrow)
             self._mqtt_set_sensor("energy_forecast_scenario_delta_today", delta_today)
@@ -1523,15 +2208,10 @@ class EnergyForecast(hass.Hass):
         else:
 
             def _safe(entity_id: str, value: Any, friendly_name: str) -> None:
-                try:
-                    val = float(value)
-                    if _math.isnan(val) or _math.isinf(val):
-                        val = 0.0
-                except (TypeError, ValueError):
-                    val = 0.0
+                val = _num_or_none(value)
                 self.set_state(
                     entity_id,
-                    state=str(round(val, 3)),
+                    state="unknown" if val is None else str(round(val, 3)),
                     attributes={
                         "unit_of_measurement": "kWh",
                         "friendly_name": friendly_name,
@@ -1561,8 +2241,17 @@ class EnergyForecast(hass.Hass):
                 )
 
     def _update_cb(self, event_name=None, data=None, kwargs=None) -> None:
-        if self._ml_model.model is None:
+        usable = self._check_units()
+        if self._histories_pending and self._lock.acquire(blocking=False):  # not while a retrain reads them
+            try:
+                self._settle_histories(plan_retrain=True)
+            finally:
+                self._lock.release()
+        if self._ml_model.model is None or not usable or self._retrain_first:
+            if self._forecast_available is not False:
+                self._set_forecast_available(False)
             self._report_model_health()
+            self._report_damaged_files()
             return
         # No lock: prediction reads self._ml_model.model via atomic Python attribute
         # access (GIL). _retrain_cb replaces it atomically at the end of train().
@@ -1572,6 +2261,7 @@ class EnergyForecast(hass.Hass):
         except Exception as exc:  # noqa: BLE001
             _LOGGER.error("Sensor update failed: %s", exc, exc_info=True)
         self._report_model_health()
+        self._report_damaged_files()
 
     # ── Physics sensor history fetch (physics-ml-hybrid) ─────────────────────
 
@@ -1719,7 +2409,8 @@ class EnergyForecast(hass.Hass):
     # ── Core logic ────────────────────────────────────────────────────────────
 
     @_tracks_retrain
-    def _retrain(self) -> None:
+    def _retrain(self) -> tuple[RetrainResult, str]:
+        """Fetch the history, train a copy of the model, and switch to it. Returns the result and a detail."""
         import pandas as pd
 
         _LOGGER.info("Starting model retraining…")
@@ -1728,12 +2419,12 @@ class EnergyForecast(hass.Hass):
             self._energy_sensor,
             cache_path=self._cache_path,
             timezone=self._timezone,
-            unit_multiplier=self._unit_multiplier,
+            energy_unit=self._energy_unit,
         )
 
         if len(energy_df) < MIN_HISTORY_HOURS:
             _LOGGER.warning("Insufficient history (%d h). Skipping.", len(energy_df))
-            return
+            return RetrainResult.NO_HISTORY, f"{MIN_HISTORY_HOURS - len(energy_df)} more hours are needed"
 
         energy_df = _strip_tz(energy_df, self._timezone)
 
@@ -1758,7 +2449,8 @@ class EnergyForecast(hass.Hass):
                 len(energy_df),
                 MIN_HISTORY_HOURS,
             )
-            return
+            missing = MIN_HISTORY_HOURS - len(energy_df)
+            return RetrainResult.NO_HISTORY, f"{missing} more hours are needed outside excluded_ranges.csv"
 
         now_ts = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
         gap_hours = (now_ts - energy_df["timestamp"].max()).total_seconds() / 3600
@@ -1815,6 +2507,7 @@ class EnergyForecast(hass.Hass):
                 _ev_hist = ha_data.fetch_sub_sensor_history(
                     self, self._ev_charging_sensor, self._ev_charging_cache_path(), timezone=self._timezone
                 )
+                _ev_covered_until = self._ev_covered_until(now_ts, _ev_hist.attrs.get("request_failed", False))
                 _ev_hist_stripped = _strip_tz(_ev_hist, self._timezone)
                 if _ev_hist_stripped.empty:
                     _LOGGER.warning(
@@ -1826,9 +2519,13 @@ class EnergyForecast(hass.Hass):
                     )
                 else:
                     baseline_df, ev_df = ha_data.split_ev_charging_hybrid(
-                        energy_df, _ev_hist_stripped, self._ev_threshold, charger_kw=self._ev_charger_kw
+                        energy_df,
+                        _ev_hist_stripped,
+                        self._ev_threshold,
+                        charger_kw=self._ev_charger_kw,
+                        covered_until=_ev_covered_until,
                     )
-                    _ev_sensor_coverage = ha_data.ev_sensor_coverage(_ev_hist_stripped)
+                    _ev_sensor_coverage = ha_data.ev_sensor_coverage(_ev_hist_stripped, _ev_covered_until)
             except (OSError, ValueError, KeyError) as exc:
                 _LOGGER.warning(
                     "EV sensor %s fetch failed (%s) — falling back to threshold detection",
@@ -1843,11 +2540,12 @@ class EnergyForecast(hass.Hass):
                 energy_df, self._ev_threshold, charger_kw=self._ev_charger_kw
             )
         if len(ev_df):
+            charging = ev_df[ev_df["gross_kwh"] > EV_MIN_CHARGE_KWH]
             _LOGGER.info(
                 "EV filter: %d charging hours detected (%.1f kWh gross). Sessions on: %s",
-                len(ev_df),
-                ev_df["gross_kwh"].sum(),
-                sorted(ev_df["timestamp"].dt.date.unique().tolist()),
+                len(charging),
+                charging["gross_kwh"].sum(),
+                sorted(charging["timestamp"].dt.date.unique().tolist()),
             )
             # Drop ±1h adjacent hours (ramp-up/down) — but only for threshold-detected
             # EV hours. split_ev_charging()'s flat charger_kw subtraction can't tell
@@ -1907,19 +2605,18 @@ class EnergyForecast(hass.Hass):
         start_date = baseline_df["timestamp"].min().date()
         end_date = min(baseline_df["timestamp"].max().date(), date.today() - timedelta(days=5))
 
-        try:
-            weather_df = weather.fetch_historical_weather(
-                self._lat, self._lon, start_date, end_date, timezone=self._timezone
-            )
-            weather_df = _strip_tz(weather_df, self._timezone)
-        except (OSError, KeyError, ValueError) as exc:
-            _LOGGER.warning(
-                "Historical weather fetch failed: %s — "
-                "temp_c, heating_degree, cooling_degree and temp_rolling_3d will be "
-                "imputed from training-set medians; forecast quality will be reduced.",
-                exc,
-            )
-            weather_df = _empty_weather_df()
+        weather_df = _empty_weather_df()
+        archive_error = ""
+        if start_date <= end_date:  # not with a few days of history: the archive lags behind
+            try:
+                weather_df = weather.fetch_historical_weather(
+                    self._lat, self._lon, start_date, end_date, timezone=self._timezone
+                )
+                weather_df = _strip_tz(weather_df, self._timezone)
+            except (OSError, KeyError, ValueError) as exc:
+                archive_error = f", {weather.describe_error(exc)}"
+                _LOGGER.warning("Historical weather fetch failed: %s", weather.describe_error(exc))
+                weather_df = _empty_weather_df()
 
         # Cover the 5-day archive lag: Open-Meteo forecast API with past_days=7
         # includes measured (not forecast) data for recent hours.
@@ -1927,6 +2624,12 @@ class EnergyForecast(hass.Hass):
         recent_weather = _strip_tz(recent_weather, self._timezone)
         now_local = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
         weather_df = _stitch_recent_weather(weather_df, recent_weather, now_local)
+
+        # Checked before anything of the app changes. A model trained without weather would replace a good one.
+        hours = pd.to_datetime(baseline_df["timestamp"]).dt.floor("1h")
+        with_temp = int(hours.isin(weather_df.loc[weather_df["temp_c"].notna(), "timestamp"]).sum())
+        if with_temp < MIN_WEATHER_SHARE * len(hours):
+            return RetrainResult.NO_WEATHER, f"{with_temp} of {len(hours)} hours have a temperature{archive_error}"
 
         away_df = ha_data.fetch_boolean_entity_history(self, self._away_mode_entity, days=30, timezone=self._timezone)
         if not away_df.empty:
@@ -2018,18 +2721,17 @@ class EnergyForecast(hass.Hass):
         learned_thresholds = heating_season.learn_thresholds(
             heating_label, heating_season.daily_mean_temp(weather_df), heating_label_source
         )
-        self._heating_thresholds = heating_season.resolve_thresholds(
+        new_thresholds = heating_season.resolve_thresholds(
             self._heating_temp_on_cfg, self._heating_temp_off_cfg, learned_thresholds
         )
-        heating_season.save_thresholds(self._heating_thresholds, self._heating_thresholds_path)
         _LOGGER.info(
             "Heating season: on < %.1f °C, off > %.1f °C daily mean (%s, label=%s, %d days, mismatch=%s)",
-            self._heating_thresholds.on_below,
-            self._heating_thresholds.off_above,
-            self._heating_thresholds.source,
-            self._heating_thresholds.label_source,
-            self._heating_thresholds.n_days,
-            self._heating_thresholds.mismatch_rate,
+            new_thresholds.on_below,
+            new_thresholds.off_above,
+            new_thresholds.source,
+            new_thresholds.label_source,
+            new_thresholds.n_days,
+            new_thresholds.mismatch_rate,
         )
         heating_feature_df = (
             heating_season.heating_feature_df(
@@ -2044,6 +2746,9 @@ class EnergyForecast(hass.Hass):
         # ── Physics: fetch DHW tank / heating buffer histories ──
         self._fetch_physics_sensor_histories(dhw_df=dhw_df)
 
+        # Work on copies: an update in the meantime, or after a failure, sees the old model complete.
+        new_model = self._ml_model.clone_for_training()
+        new_physics = self._physics_model.clone_for_training() if self._physics_model is not None else None
         train_kwargs = dict(
             energy_df=baseline_df,
             weather_df=weather_df,
@@ -2062,17 +2767,26 @@ class EnergyForecast(hass.Hass):
             room_areas=self._climate_room_areas or None,
             enable_regimes=self._enable_regimes,
             regime_count=self._regime_count,
-            physics_model=self._physics_model,
+            physics_model=new_physics,
             heating_buffer_temp_df=self._physics_heating_buffer_df,
             heating_feature_df=heating_feature_df,
             drop_features=self._drop_features,
         )
         capture_id = _capture_retrain_inputs(self, train_kwargs)
-        self._ml_model.train(**train_kwargs)
+        trained = new_model.train(**train_kwargs)
+        if trained:
+            self._ml_model = new_model
+            if new_physics is not None:
+                self._physics_model.adopt_calibration(new_physics)
         if capture_id is not None:
             _finish_retrain_capture(self, capture_id)
-        _LOGGER.info("Retrained. MAE: %s", self._ml_model.last_mae)
-        self._last_adaptive_retrain = self._last_trained_local()
+        if trained:
+            _LOGGER.info("Retrained. MAE: %s", self._ml_model.last_mae)
+            self._last_adaptive_retrain = self._last_trained_local()
+            self._heating_thresholds = new_thresholds
+            heating_season.save_thresholds(new_thresholds, self._heating_thresholds_path)
+        else:  # train() skipped (too few clean rows): keep the cooldown the caller set
+            _LOGGER.info("Training skipped, the previous model stays in use.")
 
         try:
             ha_data.fetch_energy_history_15m(
@@ -2080,10 +2794,13 @@ class EnergyForecast(hass.Hass):
                 self._energy_sensor,
                 cache_path=self._cache_path_15m,
                 timezone=self._timezone,
-                unit_multiplier=self._unit_multiplier,
+                energy_unit=self._energy_unit,
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("15m cache update failed (non-fatal): %s", exc)
+        if not trained:
+            return RetrainResult.FAILED, "too few complete hours"
+        return RetrainResult.OK, ""
 
     def _update_sensors(self, *, after_retrain: bool = False) -> None:
         import numpy as np
@@ -2104,7 +2821,10 @@ class EnergyForecast(hass.Hass):
 
         # ── Weather-provider outage: reuse the last good frame, else median imputation ──
         # (plan 2026-12-03-empty-weather-hold). getattr defaults keep plain test stubs working.
+        # The one time of this update, read before the actuals: an update that crosses a full hour
+        # must not lose the hour between the last actual and the first prediction.
         _now_aware = pd.Timestamp.now(tz=self._timezone)
+        now_ts = _now_aware.tz_localize(None)
         _fetched_df = forecast_df
         _last_at = getattr(self, "_last_good_weather_at", None)
         forecast_df, _weather_mode = _select_forecast_frame(
@@ -2112,7 +2832,7 @@ class EnergyForecast(hass.Hass):
             getattr(self, "_last_good_weather_df", None),
             _last_at,
             _now_aware,
-            _now_aware.tz_localize(None),
+            now_ts,
         )
         if _weather_mode != "fresh":
             # WARNING when an outage starts and when it worsens (cached -> degraded), INFO while it stays the same.
@@ -2138,13 +2858,14 @@ class EnergyForecast(hass.Hass):
         # Uses the lightweight fetch (last 2 days only) to stay well within
         # AppDaemon's 10s callback limit. Full 30-day resync happens in _retrain().
         _ev_actuals_df: pd.DataFrame | None = None
+        _ev_covered_until = None
         try:
             full_actuals = ha_data.fetch_recent_energy(
                 self,
                 self._energy_sensor,
                 cache_path=self._cache_path,
                 timezone=self._timezone,
-                unit_multiplier=self._unit_multiplier,
+                energy_unit=self._energy_unit,
             )
             full_actuals = _strip_tz(full_actuals, self._timezone)
 
@@ -2185,12 +2906,30 @@ class EnergyForecast(hass.Hass):
             # Subtract EV from actuals so lag_24h pointing at a charging hour
             # doesn't inflate tomorrow's baseline prediction.
             if self._ev_charging_sensor:
-                _ev_recent = ha_data.fetch_recent_sub_sensor(
-                    self, self._ev_charging_sensor, self._ev_charging_cache_path(), timezone=self._timezone
-                )
-                _ev_actuals_df = _strip_tz(_ev_recent, self._timezone)
+                try:
+                    _ev_recent = ha_data.fetch_recent_sub_sensor(
+                        self, self._ev_charging_sensor, self._ev_charging_cache_path(), timezone=self._timezone
+                    )
+                    _ev_covered_until = self._ev_covered_until(
+                        now_ts,
+                        _ev_recent.attrs.get("request_failed", False),
+                    )
+                    _ev_actuals_df = _strip_tz(_ev_recent, self._timezone)
+                except (OSError, ValueError, KeyError) as exc:
+                    _LOGGER.warning(
+                        "EV sensor %s recent fetch failed (%s) — falling back to threshold detection",
+                        self._ev_charging_sensor,
+                        exc,
+                    )
+                    _ev_actuals_df = pd.DataFrame()
                 if not _ev_actuals_df.empty:
-                    recent_actuals, ev_detected = ha_data.split_ev_charging_from_sensor(full_actuals, _ev_actuals_df)
+                    recent_actuals, ev_detected = ha_data.split_ev_charging_hybrid(
+                        full_actuals,
+                        _ev_actuals_df,
+                        self._ev_threshold,
+                        charger_kw=self._ev_charger_kw,
+                        covered_until=_ev_covered_until,
+                    )
                 else:
                     _ev_actuals_df = None
                     recent_actuals, ev_detected = ha_data.split_ev_charging(
@@ -2200,6 +2939,8 @@ class EnergyForecast(hass.Hass):
                 recent_actuals, ev_detected = ha_data.split_ev_charging(
                     full_actuals, self._ev_threshold, charger_kw=self._ev_charger_kw
                 )
+        except units.UnsupportedUnit:
+            raise  # without the main meters there is no forecast
         except (OSError, ValueError, KeyError, AttributeError) as exc:
             _LOGGER.warning("Could not fetch recent actuals for lag features: %s", exc)
             recent_actuals = None
@@ -2232,7 +2973,6 @@ class EnergyForecast(hass.Hass):
                 recent_actuals, _ = _subtract_sub_sensors(recent_actuals, self._subtract_only_dict(sub_sensors_recent))
 
         live_temp = self._read_live_temp()
-        now_ts = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
         away_series = self._build_away_prediction_series(now_ts)
         people_home_series = self._build_people_home_prediction_series(now_ts)
 
@@ -2276,18 +3016,6 @@ class EnergyForecast(hass.Hass):
         # fresh every hourly cycle, independent of the weekly/adaptive retrain ──
         self._fetch_physics_sensor_histories(recent_only=True, dhw_df=dhw_recent)
 
-        # ── Heating active projection (setpoint hysteresis) ──────────────────
-        heating_active_series = None
-        heating_setpoint_on = None
-        heating_setpoint_off = None
-        if self._heating_active_entity or self._heating_thresholds.label_source == "meter":
-            try:
-                heating_active_series, heating_setpoint_on, heating_setpoint_off = (
-                    self._build_heating_active_projection(forecast_df, climate_recent, sub_sensors_recent)
-                )
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.warning("Heating active projection failed: %s", exc)
-
         # ── Hand-configured known-bad date ranges (hardware faults, etc.) ────
         # Applied to recent_actuals (feeds lag/rolling features for live
         # prediction) so an active fault doesn't feed the model corrupted
@@ -2303,6 +3031,28 @@ class EnergyForecast(hass.Hass):
             recent_actuals = ha_data.filter_excluded_ranges(
                 recent_actuals, excluded_ranges, _LOGGER, warned=self._excluded_range_warned
             )
+
+        # An early retrain comes before the prediction, so that the update uses one model.
+        if _weather_mode == "fresh":  # with a weather outage the retrain would fail as well
+            _actuals_for_retrain = (
+                recent_actuals[~pd.to_datetime(recent_actuals["timestamp"]).dt.floor("1h").isin(ev_mae_excluded)]
+                if (recent_actuals is not None and not recent_actuals.empty and ev_mae_excluded)
+                else recent_actuals
+            )
+            self._maybe_adaptive_retrain(_actuals_for_retrain)
+        model = self._ml_model  # one model for the whole update; a retrain may replace it meanwhile
+
+        # ── Heating active projection (after an early retrain, which learns new thresholds) ──────────────────
+        heating_active_series = None
+        heating_setpoint_on = None
+        heating_setpoint_off = None
+        if self._heating_active_entity or self._heating_thresholds.label_source == "meter":
+            try:
+                heating_active_series, heating_setpoint_on, heating_setpoint_off = (
+                    self._build_heating_active_projection(forecast_df, climate_recent, sub_sensors_recent, now_ts)
+                )
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("Heating active projection failed: %s", exc)
 
         # Cache inputs for scenario/what-if API (Stage 4)
         self._cached_forecast_df = forecast_df
@@ -2333,13 +3083,14 @@ class EnergyForecast(hass.Hass):
             "setpoint_off": heating_setpoint_off,
             "heating_buffer_temp_recent": self._physics_heating_buffer_df,
         }
-        _capture_snapshot = _snapshot_predict_inputs(self, predict_kwargs, now_ts)
-        _prepared = self._ml_model._prepare_prediction_X(
+        _capture_snapshot = _snapshot_predict_inputs(self, predict_kwargs, now_ts, model)
+        _prepared = model._prepare_prediction_X(
+            now=now_ts,
             **predict_kwargs,
         )
-        _regime_info = dict(getattr(self._ml_model, "_last_regime_info", None) or {})
+        _regime_info = dict(getattr(model, "_last_regime_info", None) or {})
 
-        predictions = self._ml_model.predict(
+        predictions = model.predict(
             **predict_kwargs,
             _prepared=_prepared,
         )
@@ -2394,9 +3145,12 @@ class EnergyForecast(hass.Hass):
                     + _override_delta.reindex(pd.DatetimeIndex(predictions["timestamp"])).fillna(0.0).to_numpy(),
                 )
 
-        self._publish_thermal_pressure()
+        try:
+            self._publish_thermal_pressure(model, forecast_df, now_ts)
+        except Exception as exc:  # noqa: BLE001 — a side value must not stop the forecast
+            _LOGGER.warning("Thermal pressure not published: %s", exc)
 
-        intervals = self._ml_model.predict_intervals(
+        intervals = model.predict_intervals(
             forecast_df,
             live_temp,
             recent_actuals,
@@ -2422,6 +3176,8 @@ class EnergyForecast(hass.Hass):
         if _weather_mode != "degraded":
             _old_pred_keys = set(self._pred_history)
             self._pred_history = _accumulate_pred_history(self._pred_history, predictions, now_ts)
+            self._pred_trained = {ts: mark for ts, mark in self._pred_trained.items() if ts in self._pred_history}
+            self._pred_trained |= dict.fromkeys(set(self._pred_history) - _old_pred_keys, str(model.last_trained))
             try:
                 self._band_history = _accumulate_band_history(
                     self._band_history, intervals, set(self._pred_history) - _old_pred_keys, now_ts
@@ -2490,13 +3246,6 @@ class EnergyForecast(hass.Hass):
 
         self._save_pred_history()
 
-        _actuals_for_retrain = (
-            recent_actuals[~pd.to_datetime(recent_actuals["timestamp"]).dt.floor("1h").isin(ev_mae_excluded)]
-            if (recent_actuals is not None and not recent_actuals.empty and ev_mae_excluded)
-            else recent_actuals
-        )
-        self._maybe_adaptive_retrain(_actuals_for_retrain)
-
         # ── Compute rolling MAE sensors (#41) ────────────────────────────────
         actuals_hist_df = None
         if self._actuals_history:
@@ -2522,13 +3271,14 @@ class EnergyForecast(hass.Hass):
             self._pred_history,
             self._actuals_history,
             self._anomaly_sigma_threshold,
+            now_ts=now_ts,
         )
 
         # ── SHAP feature importance (#42) ─────────────────────────────────────
         shap_data: dict = {}
         if self._shap_top_n > 0:
             try:
-                shap_data = self._ml_model.shap_summary(
+                shap_data = model.shap_summary(
                     forecast_df,
                     live_temp,
                     recent_actuals,
@@ -2560,6 +3310,8 @@ class EnergyForecast(hass.Hass):
             ev_actuals_df=_ev_actuals_df,
             band_cal=band_cal,
             band_status=band_status,
+            ev_covered_until=_ev_covered_until,
+            now_aware=_now_aware,
         )
         _bands = aggregated["bands"]
         self._last_band_log_key = _log_band_status(_bands, self._last_band_log_key)
@@ -2571,13 +3323,12 @@ class EnergyForecast(hass.Hass):
                 _bands["q_dn_pool"],
             )
         try:
-            _now_local = pd.Timestamp.now(self._timezone).tz_localize(None)
             _append_regime_log(
                 REGIME_LOG_PATH,
                 _build_regime_log_record(
-                    pd.Timestamp.now(self._timezone).isoformat(),  # tz-aware: DST fall-back safe
-                    self._ml_model.last_trained,
-                    _tomorrow_local_date(_now_local),
+                    _now_aware.isoformat(),  # tz-aware: DST fall-back safe
+                    model.last_trained,
+                    _tomorrow_local_date(now_ts),
                     round(float(aggregated["tomorrow"]), 3),
                     _regime_info,
                 ),
@@ -2615,7 +3366,8 @@ class EnergyForecast(hass.Hass):
         aggregated["anomaly_residual"] = anomaly_residual
         aggregated["anomaly_std"] = anomaly_std
         aggregated["anomaly_n"] = anomaly_n
-        self._publish(aggregated)
+        self._publish(aggregated, model)
+        self._forecast_published()
         if _weather_mode == "fresh":  # only after a successful publish (an exception above leaves it unset)
             self._last_good_weather_df = _fetched_df
             self._last_good_weather_at = _now_aware
@@ -2627,10 +3379,28 @@ class EnergyForecast(hass.Hass):
                 self._energy_sensor,
                 cache_path=self._cache_path_15m,
                 timezone=self._timezone,
-                unit_multiplier=self._unit_multiplier,
+                energy_unit=self._energy_unit,
             )
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("15m cache hourly update failed (non-fatal): %s", exc)
+
+    def _ev_covered_until(self, now_ts: Any, request_failed: bool = False) -> Any:
+        """Return the last hour for which the wallbox counter is known, or None.
+
+        An idle wallbox writes no new values. While its state is a number, every
+        hour without a row was an hour without charging, unless the history request
+        failed. During a dropout the last known hour still counts, so days of known
+        idle time are not judged again.
+        """
+        import pandas as pd
+
+        try:
+            known = math.isfinite(float(self.get_state(self._ev_charging_sensor)))
+        except (TypeError, ValueError):
+            known = False
+        if known and not request_failed:
+            self._ev_last_known_hour = pd.Timestamp(now_ts).floor("1h")
+        return self._ev_last_known_hour
 
     def _read_live_temp(self) -> float | None:
         if not self._outdoor_sensor:
@@ -2639,9 +3409,11 @@ class EnergyForecast(hass.Hass):
         if state in (None, "unavailable", "unknown"):
             return None
         try:
-            return float(state)
+            unit = self.get_state(self._outdoor_sensor, attribute="unit_of_measurement")
+            value = units.to_celsius(float(state), unit)
         except (ValueError, TypeError):
             return None
+        return value if LIVE_TEMP_RANGE[0] <= value <= LIVE_TEMP_RANGE[1] else None  # also excludes nan
 
     @staticmethod
     def _parse_room_areas(raw: Any) -> dict[str, float]:
@@ -2763,6 +3535,7 @@ class EnergyForecast(hass.Hass):
         forecast_df: Any,
         climate_recent: dict[str, Any],
         sub_sensors_recent: dict | None = None,
+        now_ts: Any = None,
     ) -> tuple[Any, float, float]:
         """Return (heating_active_series, setpoint_on, setpoint_off) for 48-hour window.
 
@@ -2774,7 +3547,7 @@ class EnergyForecast(hass.Hass):
         import numpy as np
         import pandas as pd
 
-        now_naive = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
+        now_naive = pd.Timestamp.now(tz=self._timezone).tz_localize(None) if now_ts is None else now_ts
 
         prior_state, today_state = self._heating_prior_and_today(sub_sensors_recent)
         active = bool(today_state if today_state is not None else prior_state)
@@ -2813,7 +3586,7 @@ class EnergyForecast(hass.Hass):
         import pandas as pd
 
         cv_mae = self._ml_model.last_cv_mae
-        if cv_mae is None:
+        if cv_mae is None or self._adaptive_retrain_threshold == 0:  # 0 = disabled
             return
         # Use configured local time (tz-naive) consistent with pipeline timestamps.
         # datetime.now() would use system time, which is UTC in Docker/HA and
@@ -2822,7 +3595,11 @@ class EnergyForecast(hass.Hass):
         hours_since = (_now - self._last_adaptive_retrain).total_seconds() / 3600
         if hours_since < 24:
             return
-        live_mae, n_pairs = _compute_live_mae(self._pred_history, actuals_df)
+        if self._rollback_holds():
+            return
+        current = str(self._ml_model.last_trained)
+        own = {ts: kwh for ts, kwh in self._pred_history.items() if self._pred_trained.get(ts) == current}
+        live_mae, n_pairs = _compute_live_mae(own, actuals_df)
         if n_pairs < 24:
             return
         if live_mae > self._adaptive_retrain_threshold * cv_mae:
@@ -2838,11 +3615,7 @@ class EnergyForecast(hass.Hass):
                     n_pairs,
                 )
                 self._last_adaptive_retrain = pd.Timestamp.now(self._timezone).tz_localize(None)
-                self._retrain()
-            except Exception as exc:  # noqa: BLE001
-                import traceback
-
-                _LOGGER.error("Adaptive retraining failed: %s\n%s", exc, traceback.format_exc())
+                self._run_retrain()
             finally:
                 self._lock.release()
 
@@ -2898,6 +3671,8 @@ class EnergyForecast(hass.Hass):
         for day in ("today", "tomorrow"):
             for slot in BLOCK_SLOTS:
                 legacy_ids.append(f"sensor.energy_forecast_{day}_{slot}")
+                legacy_ids.append(f"sensor.energy_forecast_{day}_{slot}_10th_pct")
+                legacy_ids.append(f"sensor.energy_forecast_{day}_{slot}_90th_pct")
         # Scenario block sensors
         for slot in BLOCK_SLOTS:
             legacy_ids.append(f"sensor.energy_forecast_scenario_today_{slot}")
@@ -2909,24 +3684,61 @@ class EnergyForecast(hass.Hass):
             except Exception:  # noqa: BLE001
                 pass
 
-    def _publish_thermal_pressure(self) -> None:
-        """Publish current-hour thermal_pressure_net for the HP optimiser."""
-        value = self._ml_model._latest_thermal_pressure_net or 0.0
-        tau = self._ml_model._tau_hours  # pass None as-is; consumer distinguishes None vs 0.0
+    def _read_live_rooms(self) -> dict[str, RoomNow | None]:
+        """Temperature and setpoint of each room as Home Assistant shows them; None without a usable reading.
+
+        A room whose thermostat is switched off is not in the result: it wants no heat, whatever its old target is.
+        """
+        rooms: dict[str, RoomNow | None] = {}
+        unit = ha_data.climate_unit(self) if self._climate_entities else ""
+        for entity_id in self._climate_entities:
+            rooms[entity_id] = None
+            try:
+                full = self.get_state(entity_id, attribute="all") or {}
+                if full.get("state") == "off":
+                    del rooms[entity_id]
+                    continue
+                if full.get("state") in (None, "unavailable", "unknown"):
+                    continue
+                attributes = full.get("attributes") or {}
+                current, setpoint = float(attributes["current_temperature"]), float(attributes["temperature"])
+                room = RoomNow(units.to_celsius(current, unit), units.to_celsius(setpoint, unit))
+                if math.isfinite(room.current_temp) and math.isfinite(room.setpoint):
+                    rooms[entity_id] = room
+            except (KeyError, TypeError, ValueError):
+                pass  # no usable numbers
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.warning("Climate %s could not be read: %s", entity_id, exc)
+        return rooms
+
+    def _publish_thermal_pressure(self, model: EnergyForecastModel | None, forecast_df: Any, now_ts: Any) -> None:
+        """Publish the current heating demand of the rooms, minus the gain from the sun."""
+        model = self._ml_model if model is None else model
+        now = current_thermal_pressure(
+            self._read_live_rooms(),
+            self._climate_room_areas or None,
+            _radiation_of_hour(forecast_df, now_ts),
+            now_ts.hour,
+        )
         attrs = {
-            "tau_hours": tau,
-            "unit_of_measurement": "°C·m²",
+            "tau_hours": model._tau_hours,  # None as it is; consumers distinguish None from 0.0
+            "unit_of_measurement": "°C",
             "friendly_name": "Thermal Pressure (net)",
+            "gross": None if now is None else round(now.gross, 3),
+            "solar_known": None if now is None else now.solar_known,
+            "rooms_used": 0 if now is None else now.rooms_used,
+            "rooms_total": len(self._climate_entities),
         }
-        if self._mqtt_discovery:
-            self._mqtt_set_sensor("energy_forecast_thermal_pressure_net", value)
-            self._mqtt_publish_sensor_attributes("energy_forecast_thermal_pressure_net", attrs)
+        unique_id = "energy_forecast_thermal_pressure_net"
+        if not self._mqtt_discovery:
+            state = "unavailable" if now is None else str(round(now.net, 3))
+            self.set_state(f"sensor.{unique_id}", state=state, attributes=attrs)
+            return
+        if now is None:
+            self._mqtt_set_sensor_raw(unique_id, "None")  # Home Assistant shows this text as "unknown"
         else:
-            self.set_state(
-                "sensor.energy_forecast_thermal_pressure_net",
-                state=str(round(float(value), 3)),
-                attributes=attrs,
-            )
+            self._mqtt_set_sensor(unique_id, now.net)
+        self._mqtt_publish_sensor_attributes(unique_id, attrs)
 
     def _publish_unavailable(self) -> None:
         if self._mqtt_discovery:
@@ -2962,8 +3774,8 @@ class EnergyForecast(hass.Hass):
                 replace=True,
             )
 
-    def _publish(self, data: dict) -> None:
-        model = self._ml_model
+    def _publish(self, data: dict, model: EnergyForecastModel | None = None) -> None:
+        model = self._ml_model if model is None else model
         trained_str = model.last_trained.strftime("%Y-%m-%d %H:%M") if model.last_trained != datetime.min else "never"
         base_attrs = {
             "unit_of_measurement": "kWh",
@@ -2975,12 +3787,7 @@ class EnergyForecast(hass.Hass):
         def safe_set(
             entity_id: str, value: Any, friendly_name: str, extra_attrs: dict | None = None, icon: str | None = None
         ) -> None:
-            try:
-                val = float(value)
-                if math.isnan(val) or math.isinf(val):
-                    val = 0.0
-            except (TypeError, ValueError):
-                val = 0.0
+            val = _num_or_none(value)
             if self._mqtt_discovery:
                 self._mqtt_set_sensor(entity_id.split(".", 1)[-1], val)
             else:
@@ -2995,7 +3802,7 @@ class EnergyForecast(hass.Hass):
                     attrs.update(extra_attrs)
                 self.set_state(
                     entity_id,
-                    state=str(round(val, 3)),
+                    state="unknown" if val is None else str(round(val, 3)),
                     attributes=attrs,
                     replace=True,
                 )
@@ -3023,7 +3830,7 @@ class EnergyForecast(hass.Hass):
                     extra = None
             safe_set(
                 f"sensor.energy_forecast_{key}",
-                data.get(key, 0),
+                data.get(key),
                 f"Energy Forecast {label}",
                 extra_attrs=extra,
                 icon="mdi:lightning-bolt",
@@ -3059,8 +3866,9 @@ class EnergyForecast(hass.Hass):
                 hourly_attrs["history"] = forecast_history["records"]
                 hourly_attrs["history_basis"] = forecast_history["basis"]
             if self._mqtt_discovery:
-                self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
+                # Records first: automations trigger on the state and read the records at once.
                 self._mqtt_publish_sensor_attributes("energy_forecast_hourly", hourly_attrs)
+                self._mqtt_set_sensor_raw("energy_forecast_hourly", generated_at)
             else:
                 self.set_state(
                     "sensor.energy_forecast_hourly",
@@ -3075,44 +3883,10 @@ class EnergyForecast(hass.Hass):
             for key in ("next_3h", "today", "tomorrow")
         )
         if _any_intervals and self._mqtt_discovery and not self._mqtt_intervals_discovered:
-            for key, label in [("next_3h", "Next 3h"), ("today", "Today"), ("tomorrow", "Tomorrow")]:
-                self._mqtt_publish_discovery(
-                    f"energy_forecast_{key}_low",
-                    f"{label} Low (10th pct)",
-                    "kWh",
-                    "mdi:arrow-down-bold",
-                    None,
-                    "measurement",
-                )
-                self._mqtt_publish_discovery(
-                    f"energy_forecast_{key}_high",
-                    f"{label} High (90th pct)",
-                    "kWh",
-                    "mdi:arrow-up-bold",
-                    None,
-                    "measurement",
-                )
-            for day in ("today", "tomorrow"):
-                for h in range(0, 24, 3):
-                    slot = f"{h:02d}_{h + 3:02d}"
-                    h_start, h_end = f"{h:02d}", f"{h + 3:02d}"
-                    self._mqtt_publish_discovery(
-                        f"energy_forecast_{day}_{slot}_10th_pct",
-                        f"{day.title()} {h_start}:00–{h_end}:00 P10",
-                        "kWh",
-                        "mdi:calendar-clock",
-                        None,
-                        "measurement",
-                    )
-                    self._mqtt_publish_discovery(
-                        f"energy_forecast_{day}_{slot}_90th_pct",
-                        f"{day.title()} {h_start}:00–{h_end}:00 P90",
-                        "kWh",
-                        "mdi:calendar-clock",
-                        None,
-                        "measurement",
-                    )
+            self._mqtt_publish_band_discovery()
             self._mqtt_intervals_discovered = True
+            self._mqtt_resend_soon()
+            self._update_forecast_state(bands=True)  # discovered again at the next start
         for key, label in [("next_3h", "Next 3h"), ("today", "Today"), ("tomorrow", "Tomorrow")]:
             low = data.get(f"{key}_low")
             high = data.get(f"{key}_high")
@@ -3130,6 +3904,13 @@ class EnergyForecast(hass.Hass):
                     icon="mdi:arrow-up-bold",
                 )
 
+        if not _any_intervals:  # the forecast has no bands (now): the last ones do not belong to it
+            for unique_id in BAND_ENTITIES:
+                if self._mqtt_discovery and self._mqtt_intervals_discovered:
+                    self._mqtt_set_sensor_raw(unique_id, "None")  # Home Assistant shows this as unknown
+                elif not self._mqtt_discovery and self.entity_exists(f"sensor.{unique_id}"):
+                    self.set_state(f"sensor.{unique_id}", state="unknown")
+
         # ── Forecast 3-hour blocks ────────────────────────────────────────────
         for day in ("today", "tomorrow"):
             blocks = data.get(f"blocks_{day}", {})
@@ -3139,7 +3920,7 @@ class EnergyForecast(hass.Hass):
                 h_start, h_end = slot.split("_")
                 safe_set(
                     f"sensor.energy_forecast_{day}_{slot}",
-                    blocks.get(slot, 0),
+                    blocks.get(slot),
                     f"Energy Forecast {day.title()} {h_start}:00–{h_end}:00",
                     icon="mdi:calendar-clock",
                 )
@@ -3167,27 +3948,27 @@ class EnergyForecast(hass.Hass):
         }
         safe_set(
             "sensor.energy_forecast_ev_today",
-            data.get("ev_today", 0),
+            data.get("ev_today"),
             "EV Charging Detected Today",
             extra_attrs=ev_attrs,
             icon="mdi:car-electric",
         )
         safe_set(
             "sensor.energy_forecast_ev_yesterday",
-            data.get("ev_yesterday", 0),
+            data.get("ev_yesterday"),
             "EV Charging Detected Yesterday",
             extra_attrs=ev_attrs,
             icon="mdi:car-electric",
         )
 
         # ── Model MAE sensor ──────────────────────────────────────────────────
-        mae_val = model.last_mae if model.last_mae is not None else 0
+        mae_val = _num_or_none(model.last_mae)
         if self._mqtt_discovery:
             self._mqtt_set_sensor("energy_forecast_model_mae", mae_val)
         else:
             self.set_state(
                 "sensor.energy_forecast_model_mae",
-                state=str(round(float(mae_val), 4)),
+                state="unknown" if mae_val is None else str(round(mae_val, 4)),
                 attributes={
                     "unit_of_measurement": "kWh",
                     "friendly_name": "Energy Forecast Model MAE",
@@ -3203,13 +3984,13 @@ class EnergyForecast(hass.Hass):
 
         # ── Rolling MAE sensors (#41) ─────────────────────────────────────────
         for key, label in [("mae_7d", "7-day MAE"), ("mae_30d", "30-day MAE")]:
-            val = data.get(key, float("nan"))
+            val = _num_or_none(data.get(key))
             if self._mqtt_discovery:
                 self._mqtt_set_sensor(f"energy_forecast_{key}", val)
             else:
                 self.set_state(
                     f"sensor.energy_forecast_{key}",
-                    state=str(round(float(val), 4)) if not math.isnan(float(val)) else "0.0",
+                    state="unknown" if val is None else str(round(val, 4)),
                     attributes={
                         "unit_of_measurement": "kWh",
                         "friendly_name": f"Energy Forecast {label}",
@@ -3224,17 +4005,14 @@ class EnergyForecast(hass.Hass):
 
         # ── Relative MAE sensors (#54) ──────────────────────────────────────────
         for key, label in [("mae_7d_pct", "7-day Rel. MAE"), ("mae_30d_pct", "30-day Rel. MAE")]:
-            val = data.get(key, float("nan"))
+            val = _num_or_none(data.get(key))
             uid = key.removesuffix("_pct")  # convert "mae_7d_pct" → "mae_7d"
             if self._mqtt_discovery:
-                if math.isnan(float(val)):
-                    self._mqtt_set_sensor_raw(f"energy_forecast_relative_{uid}", "unavailable")
-                else:
-                    self._mqtt_set_sensor(f"energy_forecast_relative_{uid}", val)
+                self._mqtt_set_sensor(f"energy_forecast_relative_{uid}", val)
             else:
                 self.set_state(
                     f"sensor.energy_forecast_relative_{uid}",
-                    state=str(val) if not math.isnan(float(val)) else "unavailable",
+                    state="unknown" if val is None else str(val),
                     attributes={
                         "unit_of_measurement": "%",
                         "friendly_name": f"Energy Forecast {label}",
@@ -3247,15 +4025,9 @@ class EnergyForecast(hass.Hass):
                 )
 
         # ── Block / daily accuracy sensors (#114) ───────────────────────────────
-        def _acc_num(v: Any) -> float:
-            try:
-                return float(v)
-            except (TypeError, ValueError):
-                return float("nan")
-
         def _acc_attr(v: Any) -> Any:
-            f = _acc_num(v)
-            return round(f, 3) if math.isfinite(f) else None
+            f = _num_or_none(v)
+            return None if f is None else round(f, 3)
 
         for _w in ("7d", "30d"):
             acc = data.get(f"accuracy_{_w}") or {}
@@ -3278,7 +4050,7 @@ class EnergyForecast(hass.Hass):
                     f"energy_forecast_block_mae_{_w}",
                     f"Block MAE {_w}",
                     "mdi:chart-timeline-variant",
-                    _acc_num(acc.get("block_mae")),
+                    _num_or_none(acc.get("block_mae")),
                     4,
                     block_attrs,
                 ),
@@ -3286,22 +4058,18 @@ class EnergyForecast(hass.Hass):
                     f"energy_forecast_daily_bias_{_w}",
                     f"Daily Bias {_w}",
                     "mdi:scale-unbalanced",
-                    _acc_num(acc.get("daily_bias")),
+                    _num_or_none(acc.get("daily_bias")),
                     3,
                     bias_attrs,
                 ),
             ]:
-                invalid = math.isnan(val) or math.isinf(val)
                 if self._mqtt_discovery:
-                    if invalid:
-                        self._mqtt_set_sensor_raw(uid, "unavailable")
-                    else:
-                        self._mqtt_set_sensor(uid, round(val, decimals))
+                    self._mqtt_set_sensor(uid, None if val is None else round(val, decimals))
                     self._mqtt_publish_sensor_attributes(uid, attrs)
                 else:
                     self.set_state(
                         f"sensor.{uid}",
-                        state="unavailable" if invalid else f"{val:.{decimals}f}",
+                        state="unknown" if val is None else f"{val:.{decimals}f}",
                         attributes={
                             "unit_of_measurement": "kWh",
                             "friendly_name": f"Energy Forecast {label}",
@@ -3325,24 +4093,12 @@ class EnergyForecast(hass.Hass):
             _anomaly_uid = "energy_forecast_unusual_consumption"
             _state_topic = f"{self._mqtt_discovery_prefix}/energy_forecast/binary_sensor/{_anomaly_uid}/state"
             try:
-                self.call_service(
-                    "mqtt/publish",
-                    topic=_state_topic,
-                    payload="ON" if is_anomaly else "OFF",
-                    retain=True,
-                    namespace=self._mqtt_namespace,
-                )
+                self._mqtt_send(_state_topic, "ON" if is_anomaly else "OFF")
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("MQTT anomaly state publish failed: %s", exc)
             _attr_topic = f"{self._mqtt_discovery_prefix}/energy_forecast/binary_sensor/{_anomaly_uid}/attributes"
             try:
-                self.call_service(
-                    "mqtt/publish",
-                    topic=_attr_topic,
-                    payload=json.dumps(anomaly_attrs),
-                    retain=True,
-                    namespace=self._mqtt_namespace,
-                )
+                self._mqtt_send(_attr_topic, json.dumps(anomaly_attrs))
             except Exception as exc:  # noqa: BLE001
                 _LOGGER.warning("MQTT anomaly attributes publish failed: %s", exc)
         else:
@@ -3372,11 +4128,14 @@ class EnergyForecast(hass.Hass):
         ev_actuals_df: Any = None,
         band_cal: BlockCalibration | None = None,
         band_status: str | None = None,
+        ev_covered_until: Any = None,
+        now_aware: Any = None,
     ) -> dict:
         import numpy as np
         import pandas as pd
 
-        now_aware = pd.Timestamp.now(tz=self._timezone)
+        if now_aware is None:
+            now_aware = pd.Timestamp.now(tz=self._timezone)
         if now_aware.tzinfo is None:  # tests patch Timestamp.now with naive values
             now_aware = now_aware.tz_localize(self._timezone)
         else:
@@ -3410,7 +4169,13 @@ class EnergyForecast(hass.Hass):
         blended_actuals = full_actuals
         if full_actuals is not None and not full_actuals.empty:
             if ev_actuals_df is not None and not ev_actuals_df.empty:
-                blended_actuals, _ = ha_data.split_ev_charging_from_sensor(full_actuals, ev_actuals_df)
+                blended_actuals, ev_detected = ha_data.split_ev_charging_hybrid(
+                    full_actuals,
+                    ev_actuals_df,
+                    self._ev_threshold,
+                    charger_kw=self._ev_charger_kw,
+                    covered_until=ev_covered_until,
+                )
             else:
                 blended_actuals, _ = ha_data.split_ev_charging(
                     full_actuals, self._ev_threshold, charger_kw=self._ev_charger_kw
@@ -3423,15 +4188,15 @@ class EnergyForecast(hass.Hass):
         today_total, blocks_today = _blend_today_totals(p_times, p_vals, blended_actuals, today_np, tomorrow_np, now_np)
 
         result = {
-            "next_1h": _sum(now_np, now_np + np.timedelta64(1, "h")),
-            "next_3h": _sum(now_np, now_np + np.timedelta64(3, "h")),
+            "next_1h": _sum(now_np, _end_of_hours(p_times, now_np, 1)),
+            "next_3h": _sum(now_np, _end_of_hours(p_times, now_np, 3)),
             "today": today_total,
             "tomorrow": _sum(tomorrow_np, tomorrow_np + np.timedelta64(1, "D")),
             "blocks_today": blocks_today,
             "blocks_tomorrow": _blocks(tomorrow_np),
             "live_temp": live_temp,
-            "ev_today": 0.0,
-            "ev_yesterday": 0.0,
+            "ev_today": None,  # not known without actuals
+            "ev_yesterday": None,
             "hourly_records": _hourly_records(p_times, p_vals, self._timezone),
             # replace(), not floor("s"): floor re-localizes and raises in the DST fall-back hour
             "forecast_generated_at": now_aware.replace(microsecond=0).isoformat(),
@@ -3463,8 +4228,8 @@ class EnergyForecast(hass.Hass):
 
             result.update(
                 {
-                    "next_3h_low": _isum(iv_low, now_np, now_np + np.timedelta64(3, "h")),
-                    "next_3h_high": _isum(iv_high, now_np, now_np + np.timedelta64(3, "h")),
+                    "next_3h_low": _isum(iv_low, now_np, _end_of_hours(iv_times, now_np, 3)),
+                    "next_3h_high": _isum(iv_high, now_np, _end_of_hours(iv_times, now_np, 3)),
                     "today_low": today_low,
                     "today_high": today_high,
                     "tomorrow_low": _isum(iv_low, tomorrow_np, tomorrow_np + np.timedelta64(1, "D")),
@@ -3526,10 +4291,25 @@ class EnergyForecast(hass.Hass):
 
         # ── EV kWh from actuals ───────────────────────────────────────────────
         if full_actuals is not None and not full_actuals.empty:
+            # 0 only for a day with actuals; for today also while the newest ones are from just before midnight.
+            hours = pd.to_datetime(full_actuals["timestamp"]).values.astype("datetime64[ns]")
+            if hours.max() >= today_np or now_np - hours.max() <= np.timedelta64(ANOMALY_MAX_AGE_H, "h"):
+                result["ev_today"] = 0.0
+            if ((hours >= yesterday_np) & (hours < today_np)).any():
+                result["ev_yesterday"] = 0.0
             if ev_actuals_df is not None and not ev_actuals_df.empty:
                 ev_rows = ev_actuals_df[ev_actuals_df["kwh"] > 0].copy()
-                ev_times = pd.to_datetime(ev_rows["timestamp"]).values.astype("datetime64[ns]")
-                ev_vals = np.minimum(ev_rows["kwh"].values, self._ev_charger_kw).astype(float)
+                # Hours outside the wallbox history come from threshold detection (charger power, not gross).
+                inferred = ev_detected[ev_detected["ev_source"] == "threshold"]
+                ev_times = pd.to_datetime(pd.concat([ev_rows["timestamp"], inferred["timestamp"]])).values.astype(
+                    "datetime64[ns]"
+                )
+                ev_vals = np.concatenate(
+                    [
+                        ev_rows["kwh"].values,
+                        np.minimum(inferred["gross_kwh"].values, self._ev_charger_kw),
+                    ]
+                ).astype(float)
             else:
                 ev_mask = full_actuals["gross_kwh"] > self._ev_threshold
                 ev_rows = full_actuals[ev_mask].copy()
@@ -3537,12 +4317,10 @@ class EnergyForecast(hass.Hass):
                 ev_vals = np.minimum(ev_rows["gross_kwh"].values, self._ev_charger_kw).astype(float)
 
             if len(ev_vals):
-
-                def _ev_sum(s, e):
-                    return round(float(np.sum(ev_vals[(ev_times >= s) & (ev_times < e)])), 3)
-
-                result["ev_today"] = _ev_sum(today_np, tomorrow_np)
-                result["ev_yesterday"] = _ev_sum(yesterday_np, today_np)
+                for key, s, e in (("ev_today", today_np, tomorrow_np), ("ev_yesterday", yesterday_np, today_np)):
+                    in_day = (ev_times >= s) & (ev_times < e)
+                    if in_day.any():
+                        result[key] = round(float(np.sum(ev_vals[in_day])), 3)
 
         return result
 
@@ -3573,88 +4351,106 @@ class EnergyForecast(hass.Hass):
 
         tag = str(raw_tag).removeprefix("v")
 
-        if tag == __version__:
+        if not _is_newer_release(tag, __version__):
             return  # already up to date — no dedup check, no state read/write
 
         state = self._load_update_check_state()
         if state.get("last_notified_tag") == tag:
             return  # already notified about this version
 
-        self.call_service(
+        result = self.call_service(
             "persistent_notification/create",
             title=f"HA Energy Forecast {tag} available",
             message=f"A new version ({tag}) is available. You are running {__version__}.",
             notification_id="hef_update_available",
         )
+        # See _notification_outcome: not sent → again at the next daily check; no result → once more.
+        outcome = _notification_outcome(result)
+        if outcome == "failed":
+            return
+        if outcome == "unknown" and state.get("unconfirmed_tag") != tag:
+            self._save_update_check_state({**state, "unconfirmed_tag": tag})
+            return
         self._save_update_check_state({"last_notified_tag": tag})
 
     def _load_pred_history(self) -> None:
-        """Load prediction and actuals history from JSON file.
+        """Merge the saved accuracy history of the last 30 days into memory; values in memory win.
 
-        Format: {"pred": {"<ISO ts>": float, ...}, "actuals": {"<ISO ts>": float, ...}}
-        Applies 30-day pruning immediately and uses keep-first semantics (loaded entries
-        do not overwrite anything already in memory). On startup, memory dicts are empty,
-        so all loaded entries are accepted. Handles missing or corrupt files gracefully.
+        Format: {"pred": {"<ISO ts>": float}, "actuals": {...}, "bands": {"<ISO ts>": [lo, hi]}}.
+        Entries that cannot be used are skipped and a copy of the file is kept. If the file cannot be
+        read at all, _save_pred_history() tries again before it writes.
         """
         import pandas as pd
 
-        if not PRED_HISTORY_PATH.exists():
-            return  # No saved history yet, start fresh
         try:
-            with open(PRED_HISTORY_PATH) as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, KeyError, ValueError, OSError) as exc:
-            _LOGGER.warning("Failed to load pred_history: %s", exc)
+            data = storage.read_json(PRED_HISTORY_PATH, {})
+        except storage.StorageUnreadable as exc:
+            self._pred_history_unread = True
+            _LOGGER.warning("Accuracy history not loaded, trying again with the next update: %s", exc)
+            return
+        self._pred_history_unread = False
+        if not data:
             return
 
-        self._actuals_on_target_basis = data.get("actuals_basis") == "target"
+        on_target_basis = data.get("actuals_basis") == "target"
+        if not self._actuals_history:
+            self._actuals_on_target_basis = on_target_basis
+        # Gross and target-corrected actuals must not share one history; those in memory are current.
+        same_basis = on_target_basis == self._actuals_on_target_basis
 
-        try:
-            now = pd.Timestamp.now(tz=self._timezone).tz_localize(None)
-            cutoff = now.floor("1h") - pd.Timedelta(days=30)
+        cutoff = pd.Timestamp.now(tz=self._timezone).tz_localize(None).floor("1h") - pd.Timedelta(days=30)
+        skipped = 0
 
-            # Load and prune prediction history
-            for ts_str, kwh in data.get("pred", {}).items():
-                ts = pd.Timestamp(ts_str)
-                if ts >= cutoff and ts not in self._pred_history:
-                    self._pred_history[ts] = float(kwh)
+        def merge(key: str, history: dict, convert: Callable[[Any], Any]) -> None:
+            nonlocal skipped
+            saved = data.get(key) or {}
+            if not isinstance(saved, dict):
+                skipped += 1
+                return
+            for ts_str, value in saved.items():
+                try:
+                    ts, converted = pd.Timestamp(ts_str), convert(value)
+                    if ts >= cutoff and ts not in history:
+                        history[ts] = converted
+                except (ValueError, TypeError, IndexError, KeyError):
+                    skipped += 1
 
-            # Load and prune actuals history
-            for ts_str, kwh in data.get("actuals", {}).items():
-                ts = pd.Timestamp(ts_str)
-                if ts >= cutoff and ts not in self._actuals_history:
-                    self._actuals_history[ts] = float(kwh)
-
-            # Band history (absent in files written before #121)
-            for ts_str, band in (data.get("bands") or {}).items():
-                ts = pd.Timestamp(ts_str)
-                if ts >= cutoff and ts not in self._band_history:
-                    self._band_history[ts] = (float(band[0]), float(band[1]))
-
-            n_pred = len(self._pred_history)
-            n_actuals = len(self._actuals_history)
-            _LOGGER.info("Loaded pred_history: %d predictions, %d actuals", n_pred, n_actuals)
-        except (ValueError, TypeError, IndexError) as exc:
-            _LOGGER.warning("Failed to parse pred_history data: %s", exc)
+        in_memory = set(self._pred_history)
+        merge("pred", self._pred_history, float)
+        if same_basis:
+            merge("actuals", self._actuals_history, float)
+        saved_marks: dict = {}
+        merge("trained", saved_marks, str)
+        # A mark belongs to its forecast: one made in the meantime keeps its own.
+        self._pred_trained |= {
+            ts: mark for ts, mark in saved_marks.items() if ts in self._pred_history and ts not in in_memory
+        }
+        merge("bands", self._band_history, lambda band: (float(band[0]), float(band[1])))
+        if skipped:
+            _LOGGER.warning("Accuracy history: %d unusable entries skipped", skipped)
+            try:
+                storage.keep_damaged_copy(PRED_HISTORY_PATH)
+            except OSError as exc:
+                _LOGGER.warning("No copy of the damaged accuracy history could be kept: %s", exc)
+        _LOGGER.info(
+            "Loaded pred_history: %d predictions, %d actuals", len(self._pred_history), len(self._actuals_history)
+        )
 
     def _save_pred_history(self) -> None:
-        """Serialize prediction and actuals history to JSON file.
-
-        Writes atomically (to .tmp, then os.replace) to avoid corruption on crash.
-        Catches OSError and logs warning — save failure should never break forecast cycle.
-        """
-
+        """Save prediction and actuals history; a failure is logged and never breaks the forecast cycle."""
+        if self._pred_history_unread:
+            self._load_pred_history()
+            if self._pred_history_unread:
+                return  # do not replace a file whose content is unknown
         try:
             data = {
                 "pred": {ts.isoformat(): float(kwh) for ts, kwh in self._pred_history.items()},
+                "trained": {ts.isoformat(): m for ts, m in self._pred_trained.items() if ts in self._pred_history},
                 "actuals": {ts.isoformat(): float(kwh) for ts, kwh in self._actuals_history.items()},
                 "bands": {ts.isoformat(): [float(lo), float(hi)] for ts, (lo, hi) in self._band_history.items()},
                 "actuals_basis": "target" if self._actuals_on_target_basis else "gross",
             }
-            tmp_path = PRED_HISTORY_PATH.with_suffix(".json.tmp")
-            with open(tmp_path, "w") as f:
-                json.dump(data, f, default=str)
-            os.replace(tmp_path, PRED_HISTORY_PATH)
+            storage.write_json(data, PRED_HISTORY_PATH)
         except OSError as exc:
             _LOGGER.warning("Failed to save pred_history: %s", exc)
 
@@ -3662,33 +4458,17 @@ class EnergyForecast(hass.Hass):
         return self._cache_path.parent / "update_check_state.json"
 
     def _load_update_check_state(self) -> dict[str, str]:
-        """Load the update-check dedup state (`{"last_notified_tag": ...}`).
-
-        Missing or corrupt file is treated as "no prior notification" — logged
-        at WARNING, never raises.
-        """
-        path = self._update_check_state_path()
-        if not path.exists():
-            return {}
+        """Load the update-check state (`{"last_notified_tag": ...}`); empty if it cannot be used."""
         try:
-            with open(path) as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            return storage.read_json(self._update_check_state_path(), {})
+        except storage.StorageUnreadable as exc:
             _LOGGER.warning("Failed to load update_check_state: %s", exc)
             return {}
 
     def _save_update_check_state(self, state: dict[str, str]) -> None:
-        """Serialize update-check dedup state atomically (tmp file + os.replace).
-
-        Save failure is logged at WARNING and never raises — worst case, the
-        same version is re-notified on the next daily run.
-        """
-        path = self._update_check_state_path()
+        """Save the update-check state. On failure the same version is announced again the next day."""
         try:
-            tmp_path = path.with_suffix(".json.tmp")
-            with open(tmp_path, "w") as f:
-                json.dump(state, f)
-            os.replace(tmp_path, path)
+            storage.write_json(state, self._update_check_state_path())
         except OSError as exc:
             _LOGGER.warning("Failed to save update_check_state: %s", exc)
 
@@ -3905,6 +4685,8 @@ def _fetch_correction_dfs(
             try:
                 cdf = fetch_fn(app, sensor, cache, timezone=timezone)
                 correction_dfs[cache_name] = _strip_tz(cdf, timezone)
+            except units.UnsupportedUnit:
+                raise  # consumption cannot be calculated without this meter
             except (OSError, KeyError, ValueError) as exc:
                 _LOGGER.warning("Target correction fetch failed (%s): %s", cache_name, exc)
                 correction_dfs[cache_name] = None
@@ -4023,11 +4805,21 @@ _HOURLY_SENSOR_ATTRS: dict[str, str] = {
 }
 
 
+def _num_or_none(value: Any) -> float | None:
+    """*value* as a number; None if it is missing, not a number, or not finite."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _hourly_records(p_times: Any, p_vals: Any, timezone: str) -> list[dict[str, Any]]:
     """Turn naive local prediction hours into ``{"start", "kwh"}`` records with UTC offsets.
 
     The spring-forward hour does not exist and is dropped; the single naive fall-back
-    02:00 maps to its first (DST) occurrence. Consumers must join by ``start``.
+    02:00 maps to its first (DST) occurrence. An hour without a value is left out.
+    Consumers must join by ``start``.
     """
     import numpy as np
     import pandas as pd
@@ -4035,10 +4827,9 @@ def _hourly_records(p_times: Any, p_vals: Any, timezone: str) -> list[dict[str, 
     starts = pd.DatetimeIndex(p_times).tz_localize(timezone, nonexistent="NaT", ambiguous=True)
     records: list[dict[str, Any]] = []
     for start, value in zip(starts, np.asarray(p_vals, dtype=float), strict=True):
-        if pd.isna(start):
+        if pd.isna(start) or not math.isfinite(value):
             continue
-        kwh = round(float(value), 3) if math.isfinite(value) else 0.0
-        records.append({"start": start.isoformat(), "kwh": kwh})
+        records.append({"start": start.isoformat(), "kwh": round(float(value), 3)})
     return records
 
 
@@ -4072,6 +4863,33 @@ def _forecast_history(
         if not pd.isna(start)
     ]
     return {"records": records, "basis": "target" if on_target_basis else "raw"}
+
+
+def _is_newer_release(tag: str, current: str) -> bool:
+    """True if release *tag* is newer than *current*. A pre-release is older than its release."""
+
+    def _key(version: str) -> tuple[list[int], bool] | None:
+        m = re.match(r"\d+(?:\.\d+)*", version)
+        if m is None:
+            return None
+        numbers = [int(n) for n in m.group().split(".")]
+        while numbers and numbers[-1] == 0:
+            numbers.pop()
+        return numbers, m.end() == len(version)
+
+    tag_key, current_key = _key(tag), _key(current)
+    if tag_key is None or current_key is None:
+        return tag != current
+    return tag_key > current_key
+
+
+def _end_of_hours(times: Any, now_np: Any, n: int) -> Any:
+    """End of the *n*-th predicted hour from *now_np* on: an hour later than usual if a clock change skips one."""
+    import numpy as np
+
+    hour = np.timedelta64(1, "h")
+    left = times[times >= now_np]
+    return left[n - 1] + hour if len(left) >= n else now_np + n * hour
 
 
 def _blend_today_totals(
@@ -4221,7 +5039,7 @@ def _calibrated_bands(
     t_lo, t_hi = rss_band(tomorrow_parts)
     elapsed = actual_sum(today_np, min(tomorrow_np, now_np)) if now_np > today_np else 0.0
     d_lo, d_hi = rss_band(today_parts)
-    n_lo, n_hi = calibrated_band(*_sums(now_np, now_np + 3 * hour), cal.q_up_pool, cal.q_dn_pool)
+    n_lo, n_hi = calibrated_band(*_sums(now_np, _end_of_hours(p_times, now_np, 3)), cal.q_up_pool, cal.q_dn_pool)
     out.update(
         {
             "next_3h_low": round(n_lo, 3),
@@ -4353,6 +5171,7 @@ def _compute_anomaly(
     actuals_history: dict,  # {pd.Timestamp: float}            keep-last, floored 1h keys
     sigma_threshold: float,
     min_pairs: int = 10,
+    now_ts: Any = None,
 ) -> tuple[bool, float | None, float | None, int]:
     """Return (is_anomaly, latest_abs_residual, residual_std, n_pairs).
 
@@ -4390,4 +5209,6 @@ def _compute_anomaly(
         return False, round(abs(latest_residual), 4), round(std, 4), n
 
     is_anomaly = abs(latest_residual) > sigma_threshold * std
+    if now_ts is not None and now_ts - latest_ts > pd.Timedelta(hours=ANOMALY_MAX_AGE_H):
+        is_anomaly = False  # nothing is known about the consumption now
     return is_anomaly, round(abs(latest_residual), 4), round(std, 4), n

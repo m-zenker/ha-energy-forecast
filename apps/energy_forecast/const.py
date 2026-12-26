@@ -17,6 +17,9 @@ COUNTER_RESET_FRACTION = 0.9
 # start at ~7.3 kWh/h — giving no clean gap.  7 kWh/h is a good midpoint.
 # Override per-instance in apps.yaml: ev_charging_threshold_kwh: 7
 EV_CHARGING_THRESHOLD_KWH = 7
+# A wallbox draws a little energy while idle. Only an hour above this counts as charging;
+# energy at or below it is still subtracted from the household.
+EV_MIN_CHARGE_KWH = 0.1
 
 # Model Training
 MIN_TRAINING_ROWS = 100  # Minimum clean rows to proceed with training
@@ -58,9 +61,6 @@ DEFICIT_STEADY_MIN_ROWS = 3  # fewer same-setpoint rows → steady deficit 0 (se
 HEATING_BUFFER_SMOOTH_H = 24
 DEFAULT_ROOM_AREA_M2 = 15.0  # m² — default per-room area when not configured
 
-# Supported energy sensor units and their kWh conversion factors.
-UNIT_TO_KWH: dict[str, float] = {"kWh": 1.0, "MWh": 1000.0, "Wh": 0.001}
-
 
 def strip_tz(df: Any, timezone: str = "Europe/Zurich") -> Any:
     """Convert the 'timestamp' column of a DataFrame to naive local time.
@@ -71,7 +71,11 @@ def strip_tz(df: Any, timezone: str = "Europe/Zurich") -> Any:
     import pandas as pd
 
     if "timestamp" in df.columns:
-        ts = pd.to_datetime(df["timestamp"])
+        ts = df["timestamp"]
+        if not pd.api.types.is_datetime64_any_dtype(ts):
+            # utc=True, because the offsets differ (+01:00 / +02:00) across a clock change.
+            aware = any(pd.Timestamp(value).tzinfo is not None for value in ts.dropna())
+            ts = pd.to_datetime(ts, utc=aware)
         if ts.dt.tz is not None:
             ts = ts.dt.tz_convert(timezone).dt.tz_localize(None)
         df = df.copy()
@@ -190,3 +194,6 @@ ORIGIN_KNOWN_FILLS = True
 # Weather-provider outage (SRG and Open-Meteo both fail): reuse the last good forecast frame for at most this
 # many hours, as long as it still covers tomorrow; otherwise weather is imputed from training medians.
 WEATHER_CACHE_MAX_H = 24
+
+# Forecast entities become unavailable when no update has succeeded for this long (two missed hourly updates).
+FORECAST_MAX_AGE_H = 3

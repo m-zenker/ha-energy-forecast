@@ -14,6 +14,7 @@ exec 9>"$OUT/.lock"
 flock -n 9 || { echo "another shadow run is active"; exit 0; }
 
 LOG=$OUT/log/$(date +%F).log
+started=$(date +%s)
 cd "$CODE" || exit 1
 export PYTHONPATH=apps:. PYTHONDONTWRITEBYTECODE=1
 guard() {
@@ -37,5 +38,6 @@ guard() {
 ls -1 "$OUT"/log/*.log | sort | head -n -30 | xargs -r rm -f
 code=$run
 [ $code -eq 0 ] && [ $pull -ne 0 ] && code=1
-guard report $code "$LOG" >>"$LOG" 2>&1
+# explaining a parity failure can crash or time out: then alert without it
+{ guard report $code "$LOG" --captures "$DATA/captures" --out "$OUT" --started $started || guard report $code "$LOG"; } >>"$LOG" 2>&1
 exit $code

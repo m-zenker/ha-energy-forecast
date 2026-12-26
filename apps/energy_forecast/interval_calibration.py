@@ -11,8 +11,11 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-import numpy as np
-import pandas as pd
+try:
+    import numpy as np
+    import pandas as pd
+except ImportError:  # the app reports it in the setup status
+    np = pd = None
 
 from .const import (
     INTERVAL_CAL_LEVEL,

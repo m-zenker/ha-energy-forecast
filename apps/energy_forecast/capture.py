@@ -19,7 +19,10 @@ import warnings
 from pathlib import Path
 from typing import Literal
 
-import pandas as pd
+try:
+    import pandas as pd
+except ImportError:  # the app reports it in the setup status
+    pd = None
 
 _LOGGER = logging.getLogger("energy_forecast")
 
@@ -74,6 +77,7 @@ def write_capture(
     now_utc: pd.Timestamp,
 ) -> str | None:
     """Write payload + sidecar atomically; return the capture_id, or None on failure."""
+    tmp: Path | None = None
     try:
         root = Path(root)
         capture_id = now_utc.strftime("%Y%m%dT%H%M%S%fZ")
@@ -99,6 +103,13 @@ def write_capture(
             raise
     except Exception as exc:
         _LOGGER.warning("capture: write failed (%s): %s", kind, exc)
+        # A full disk is the likely cause: drop the partial file and still apply the limits.
+        try:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+        except OSError:
+            pass  # prune() removes it later
+        prune(root, now_utc)
         return None
     prune(root, now_utc, protect=capture_id)
     return capture_id
@@ -126,13 +137,16 @@ def _capture_bytes(d: Path, capture_id: str) -> int:
 
 
 def _attach_model_dir(root: Path, capture_id: str, model_dir: Path, suffix: str, flag: str) -> None:
-    """Copy the model dir's regular files (not archive/) to ``<capture_id><suffix>`` and flag the sidecar."""
+    """Copy the model dir's regular files (not archive/) to ``<capture_id><suffix>`` and flag the sidecar.
+
+    Copies of damaged files and temporary files are not part of the model.
+    """
     d = Path(root) / "retrain"
     side = d / f"{capture_id}{suffix}"
     side.mkdir(parents=True, exist_ok=True)
     if Path(model_dir).is_dir():
         for p in Path(model_dir).iterdir():
-            if p.is_file():
+            if p.is_file() and not p.name.endswith(".tmp") and ".damaged-" not in p.name:
                 shutil.copy2(p, side / p.name)
     update_sidecar(root, "retrain", capture_id, bytes=_capture_bytes(d, capture_id), **{flag: True})
 

@@ -7,13 +7,12 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+from energy_forecast import storage
 from energy_forecast.model import _find_passive_windows
 from energy_forecast.physics import (
     COP_MIN,
     WATER_SPECIFIC_HEAT_WH_PER_L_K,
     ThermalPhysicsModel,
-    _atomic_write_json,
-    _read_json_or_default,
 )
 
 DEFAULT_CONFIG = {
@@ -52,7 +51,7 @@ class TestSkeletonAndIO:
         leak into _schedule, and the config value (not the file) stays the volume of record."""
         model_dir = tmp_path / "models"
         model_dir.mkdir()
-        _atomic_write_json(model_dir / "physics_schedule.json", {"T_dhw_upper": 57.0, "dhw_tank_volume_l": 200})
+        storage.write_json({"T_dhw_upper": 57.0, "dhw_tank_volume_l": 200}, model_dir / "physics_schedule.json")
         pm = ThermalPhysicsModel(model_dir, {**DEFAULT_CONFIG, "dhw_tank_volume_l": 400})
         assert "dhw_tank_volume_l" not in pm._schedule
         assert pm._schedule["T_dhw_upper"] == 57.0
@@ -60,15 +59,15 @@ class TestSkeletonAndIO:
 
     def test_atomic_write_then_read_roundtrip(self, tmp_path):
         path = tmp_path / "calib.json"
-        _atomic_write_json(path, {"UA_eff": 150.5, "calibrated_at": "2026-07-02T00:00:00"})
+        storage.write_json(path=path, data={"UA_eff": 150.5, "calibrated_at": "2026-07-02T00:00:00"})
         assert not path.with_suffix(".json.tmp").exists()
-        data = _read_json_or_default(path, {})
+        data = storage.read_json(path, {})
         assert data["UA_eff"] == 150.5
 
     def test_read_corrupt_json_falls_back_to_default(self, tmp_path, caplog):
         path = tmp_path / "calib.json"
         path.write_text("{not valid json")
-        data = _read_json_or_default(path, {"UA_eff": None})
+        data = storage.read_json(path, {"UA_eff": None})
         assert data == {"UA_eff": None}
 
     def test_calibration_json_missing_calibrated_at_is_always_stale(self, tmp_path):
@@ -78,12 +77,12 @@ class TestSkeletonAndIO:
     def test_calibration_json_fresh_is_not_stale(self, tmp_path):
         model_dir = tmp_path / "models"
         model_dir.mkdir(parents=True)
-        _atomic_write_json(
-            model_dir / "physics_calibration.json",
+        storage.write_json(
             {
                 **pytest.importorskip("energy_forecast.physics")._default_calibration(),
                 "calibrated_at": pd.Timestamp.now().isoformat(),
             },
+            model_dir / "physics_calibration.json",
         )
         pm = ThermalPhysicsModel(model_dir, DEFAULT_CONFIG)
         assert pm.calibration_stale is False
@@ -1048,8 +1047,8 @@ class TestCommittedDhwSchedule:
 
     def _write_stale_schedule(self, model_dir, **extra):
         model_dir.mkdir()
-        _atomic_write_json(
-            model_dir / "physics_schedule.json", {"T_dhw_upper": 57.0, "dhw_tank_volume_l": 200, **extra}
+        storage.write_json(
+            {"T_dhw_upper": 57.0, "dhw_tank_volume_l": 200, **extra}, model_dir / "physics_schedule.json"
         )
 
     def test_stale_schedule_volume_not_written_back(self, tmp_path):
@@ -1177,7 +1176,7 @@ class TestOverrideHistorySchema:
                 "cancelled_at": None,
             }
         )
-        _atomic_write_json(pm._schedule_path, pm._schedule)
+        storage.write_json(pm._schedule, pm._schedule_path)
         pm2 = ThermalPhysicsModel(model_dir, DEFAULT_CONFIG)
         assert pm2._schedule["override_history"] == [
             {

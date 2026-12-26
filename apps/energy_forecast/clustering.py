@@ -13,8 +13,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import numpy as np
-import pandas as pd
+try:
+    import numpy as np
+    import pandas as pd
+except ImportError:  # the app reports it in the setup status
+    np = pd = None
 
 _LOGGER = logging.getLogger("energy_forecast")
 
