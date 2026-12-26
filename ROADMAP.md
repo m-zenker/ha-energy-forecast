@@ -1,6 +1,6 @@
 # Forecast Accuracy Roadmap
 
-Current: **main v0.12.1** (2026-12-07) · **dev v0.12.2-alpha-7** (2026-12-21) · last full review 2026-12-24 · finished items and older status notes: [`docs/roadmap/completed.md`](docs/roadmap/completed.md) · versions: `CHANGELOG.md`
+Current: **main v0.12.2** (2026-12-26) · **dev v0.12.2-alpha-7** (2026-12-21) · last full review 2026-12-24 · finished items and older status notes: [`docs/roadmap/completed.md`](docs/roadmap/completed.md) · versions: `CHANGELOG.md`
 
 ---
 
@@ -29,7 +29,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 | Version | Content | Target |
 |---|---|---|
-| v0.12.2 | what is live now (v0.12.2-alpha-7); needs KEEP in step 9a | around New Year |
+| v0.12.2 | the live code of v0.12.2-alpha-7 | **released 2026-12-26** |
 | v0.13.0 | local review package 1, with an upgrade guide | about 2027-01-20..25 |
 | v0.14.0 | plans 10, 03, 04 | before 2027-03-28 |
 | v0.15.0 | the remaining packages | about April 2027 |
@@ -46,7 +46,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 ## Current Status (as of 2026-12-24)
 
 - **dev:** v0.12.2-alpha-7 (2026-12-21, deployed; lag-NaN warning once per distinct gap, log-only). Awaiting C-2026-12-21-HEF-2 (first legionella candidate walk, about 2026-12-26..28).
-- **main:** v0.12.1 (2026-12-07). Version history: `CHANGELOG.md`.
+- **main:** v0.12.2 (2026-12-26). Version history: `CHANGELOG.md`.
 - **Accuracy:** cold-day gate FAIL 2026-12-02 (+21.9 %); fills live since 2026-12-10. On 12-12 and 12-13 (actual 35 and 31 kWh) the day-ahead forecast was 7 to 10 kWh too low. The replay shows the fills raise the forecast on those days, so they are not the cause; the lead is the regime feature, which was served lower than it was trained (arms in step 9).
 - **Waiting for an event:** #132 (weather-outage frame) has not met a real provider outage yet (C-132-HEF-1); the alert test of the shadow container is deferred by the owner.
 
