@@ -4,7 +4,7 @@ Current: **main v0.12.2** (2026-12-26) · **dev v0.13.0-alpha-1** (2026-12-26) �
 
 ---
 
-## Next Steps (as of 2026-12-26)
+## Next Steps (as of 2026-12-28)
 
 Start here. Everything below this section is detail; finished work is in [`docs/roadmap/completed.md`](docs/roadmap/completed.md).
 
@@ -17,7 +17,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 | 9a | #123 item 3 holdout: KEEP, EXTEND or ROLLBACK (C-123-HEF-2) | done 2026-12-26 | **KEEP** (14 days: score 7.91 kWh, bias −4.4 %, better than fills off on all six measures); live since v0.12.2-alpha-3 (2026-12-10); no-harm check January to March 2026 PASS (bias −3.7 % vs −6.8 %) |
 | 9 | Shadow arms re-scored on top of the fills with the **EM decision rule** (`backtest/README.md`): `droptp_nb` (#120, C-123-HEF-4), then `noss` (#133) and `hint` (#106) (C-2026-12-25-HEF-RESCORE), regime-fix arms (C-2026-12-25-HEF-REGIME). At most one PASS arm is planned, in its own window | right after 9a | on the old code every arm failed (2026-12-10: `droptp_nb` 7.76, `noss` 9.05, `hint` 9.68 kWh); **2026-12-26, 14 new days on the fills:** `droptp_nb` PASS (6.19; live captures 8.43), `noss` FAIL (9.57), `hint` FAIL (8.47); regime arms 12 of 14 days, INCONCLUSIVE (`dnb_nogate` leads, 6.14 vs `droptp_nb` 6.66), final reading from 2026-12-29 |
 | 8 | Read the cold-day gate again after the fills: `python -m backtest.live_gate data --since "2026-12-10 20:06"` (C-123-HEF-3) | from 2026-12-26, at 14 cold days | last formal reading FAIL 2026-12-02 (14 cold days, +21.9 %); 2026-12-26: 7 of 14 cold days, −6.2 % |
-| 16 | **Local review, package 1** (plans 00, 01, 02, 05, 11, 15: settings and entities, units, outages and state files, safe storage) | live by 2026-12-30, after steps 9a and 9 are read | deployed v0.13.0-alpha-1 2026-12-26, awaiting the dawn check (C-2026-12-26-HEF-LR-1-LIVE). Starts a new epoch of the two-tier test (step 17) |
+| 16 | **Local review, package 1** (plans 00, 01, 02, 05, 11, 15: settings and entities, units, outages and state files, safe storage) | live by 2026-12-30, after steps 9a and 9 are read | deployed v0.13.0-alpha-1 2026-12-26, dawn check passed 2026-12-27. Starts a new epoch of the two-tier test (step 17) |
 | 20 | **Fixes for v0.13.0**, only for installs whose stored histories were converted to another unit: (a) convert `pred_history.json` too, or start it anew (today the accuracy sensors can be wrong for up to 30 days); (b) refuse a rollback to a model trained before the conversion (today it is refused only until the first new training, afterwards the old model can be restored). Then upgrade guide and a public pre-release for testers | start week of 2027-01-04, pre-release about 2027-01-10 | built 2026-12-27, not merged (merge question 2027-01-15). Own branch from `dev`; not deployed on the live install before look 1 (step 17) |
 | 21 | **Thermal pressure sensor: bridge short thermostat dropouts.** Since v0.13.0-alpha-1 the sensor is `unknown` when no thermostat has a reading at the hourly update. Keep the last reading of each room for up to about 20 minutes (start value; dropouts of the Netatmo integration last about 11 minutes), then `unknown` as now. A room that is switched off stays left out. Display only, the forecast does not change | after look 1 (step 17), with the next app deploy | to do. Seen 2026-12-26: about half of the hourly updates of the last 10 days fell into such a dropout |
 | 17 | Two-tier daily anchor, holdout B, look 1 (C-2026-12-15-HEF-2TB-1); look 2 only on CONTINUE | about 2027-01-14; look 2 about 2027-02-11 | pre-registered; no other app change between package 1 and look 1 |
@@ -45,9 +45,9 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 ---
 
-## Current Status (as of 2026-12-26)
+## Current Status (as of 2026-12-28)
 
-- **dev:** v0.13.0-alpha-1 (2026-12-26, deployed; local review package 1). Awaiting C-2026-12-26-HEF-LR-1-LIVE (dawn) and, for the lag-NaN warning of v0.12.2-alpha-7, C-2026-12-21-HEF-2 (first legionella candidate walk, about 2026-12-26..28).
+- **dev:** v0.13.0-alpha-1 (2026-12-26, deployed; local review package 1). Dawn check passed 2026-12-27. Awaiting, for the lag-NaN warning of v0.12.2-alpha-7, C-2026-12-21-HEF-2 (first legionella candidate walk, about 2026-12-29 06:00).
 - **main:** v0.12.2 (2026-12-26). Version history: `CHANGELOG.md`.
 - **Accuracy:** cold-day gate FAIL 2026-12-02 (+21.9 %); fills live since 2026-12-10. On 12-12 and 12-13 (actual 35 and 31 kWh) the day-ahead forecast was 7 to 10 kWh too low. The replay shows the fills raise the forecast on those days, so they are not the cause; the lead is the regime feature, which was served lower than it was trained (arms in step 9).
 - **Waiting for an event:** #132 (weather-outage frame) has not met a real provider outage yet (C-132-HEF-1); the alert test of the shadow container is deferred by the owner.
