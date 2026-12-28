@@ -36,6 +36,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `backtest/live_gate.py` — the cold-day check now downloads the weather for every day since the saved weather file ends, not only the last 7. Days in the gap had no temperature and were not counted as cold, so the check could stay inconclusive although it had enough cold days. Backtest tooling only.
+
 - `apps/energy_forecast/model.py`, `apps/energy_forecast/energy_forecast.py` — on the day the clocks go forward, the hour that does not exist is no longer part of the forecast. It added about an hour of consumption to that day. A scheduled appliance run across the change now covers the right hours.
 
 - `apps/energy_forecast/ha_data.py`, `apps/energy_forecast/weather.py`, `apps/energy_forecast/const.py` — excluded ranges and SRG-SSR forecasts around a clock change work with pandas 2 as well as pandas 3, and so do appliances with a `program_sensor`.
