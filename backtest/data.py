@@ -115,11 +115,11 @@ def tail_past_days(cache_end: pd.Timestamp, now: pd.Timestamp) -> int:
     return int(min(92, max(7, (now.normalize() - cache_end.normalize()).days + 2)))
 
 
-def load_weather(data_dir: Path = DATA_DIR, fetch_tail: bool = True, past_days: int | None = 7) -> pd.DataFrame:
+def load_weather(data_dir: Path = DATA_DIR, fetch_tail: bool = True, past_days: int | None = None) -> pd.DataFrame:
     """Archive weather (cached pickle) + optionally the recent Open-Meteo measured tail (archive lags ~5 days).
 
-    ``past_days=None`` sizes the tail to cover every day since the cache ends (weekly offline runs)."""
-    w = pd.read_pickle(data_dir / WEATHER_CACHE)
+    By default the tail covers every day since the cache ends (up to the API limit); ``past_days`` sets it by hand."""
+    w = pd.read_pickle(data_dir / WEATHER_CACHE).dropna(subset=["temp_c"])  # empty rows would hide a gap
     if fetch_tail:
         from energy_forecast import weather
 

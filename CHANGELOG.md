@@ -36,6 +36,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `backtest/data.py`, `backtest/runner.py` — every backtest now loads the weather since the saved weather file ends, not only the last 7 days, and empty rows in that file no longer hide a gap. `python -m backtest` stops with a message if a scored day or the days before a fold have no weather; before, such days were forecast without weather and counted as not cold. Backtest tooling only.
+
 - `backtest/live_gate.py` — the cold-day check now downloads the weather for every day since the saved weather file ends, not only the last 7. Days in the gap had no temperature and were not counted as cold, so the check could stay inconclusive although it had enough cold days. Backtest tooling only.
 
 - `apps/energy_forecast/model.py`, `apps/energy_forecast/energy_forecast.py` — on the day the clocks go forward, the hour that does not exist is no longer part of the forecast. It added about an hour of consumption to that day. A scheduled appliance run across the change now covers the right hours.

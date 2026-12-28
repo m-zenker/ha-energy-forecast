@@ -125,7 +125,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from .data import load_weather
 
     pred, actual, basis = load_pred_history(args.data_dir / PRED_HISTORY)
-    weather = load_weather(args.data_dir, fetch_tail=not args.no_fetch, past_days=None)
+    weather = load_weather(args.data_dir, fetch_tail=not args.no_fetch)
     daily_temp = weather.set_index("timestamp")["temp_c"].resample("D").mean()
     since = pd.Timestamp(args.since) if args.since else None
     rows = live_rows(pred, actual, daily_temp, since=since, cold_below=args.cold_below)

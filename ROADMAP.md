@@ -8,7 +8,7 @@ Current: **main v0.12.2** (2026-12-26) · **dev v0.13.0-alpha-1** (2026-12-26) �
 
 Start here. Everything below this section is detail; finished work is in [`docs/roadmap/completed.md`](docs/roadmap/completed.md).
 
-**The situation in one paragraph.** On hourly MAE the forecast sits at its day-ahead noise floor (audit 2026-11-13), so changes are judged on 3 h blocks and daily bias. The open accuracy problem is the cold-day over-forecast: the cold-day gate failed on 2026-12-02 (+21.9 %, limit −12 … +6 %). The first fix, origin-known fills (#123 item 3), is live since 2026-12-10 and passed its 14-day holdout on 2026-12-26 (KEEP). In parallel, a full code review (2026-12-22) produced a stack of correctness fixes that ships in packages.
+**The situation in one paragraph.** On hourly MAE the forecast sits at its day-ahead noise floor (audit 2026-11-13), so changes are judged on 3 h blocks and daily bias. The open accuracy problem is the cold-day over-forecast: the cold-day gate failed on 2026-12-02 (+21.9 %, limit −12 … +6 %). The first fix, origin-known fills (#123 item 3), is live since 2026-12-10, passed its 14-day holdout on 2026-12-26 (KEEP) and the cold-day gate on 2026-12-28 (−7.0 %). In parallel, a full code review (2026-12-22) produced a stack of correctness fixes that ships in packages.
 
 **v1.0 gate (owner 2026-12-23, replaces the gate review of 2027-01-20):** v1.0 = config schema, service signatures (`get_scenario`, `set_dhw_schedule`) and sensor names unchanged for 4 weeks after **v0.15.0** on `main`, so about May/June 2027. `recalibrate_physics` leaves the list because the local review removes it (plan 07).
 
@@ -49,7 +49,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 - **dev:** v0.13.0-alpha-1 (2026-12-26, deployed; local review package 1). Dawn check passed 2026-12-27. Awaiting, for the lag-NaN warning of v0.12.2-alpha-7, C-2026-12-21-HEF-2 (first legionella candidate walk, about 2026-12-29 06:00).
 - **main:** v0.12.2 (2026-12-26). Version history: `CHANGELOG.md`.
-- **Accuracy:** cold-day gate FAIL 2026-12-02 (+21.9 %); fills live since 2026-12-10. On 12-12 and 12-13 (actual 35 and 31 kWh) the day-ahead forecast was 7 to 10 kWh too low. The replay shows the fills raise the forecast on those days, so they are not the cause; the lead is the regime feature, which was served lower than it was trained (arms in step 9).
+- **Accuracy:** cold-day gate FAIL 2026-12-02 (+21.9 %), PASS 2026-12-28 (−7.0 %, 16 cold days); fills live since 2026-12-10. On 12-12 and 12-13 (actual 35 and 31 kWh) the day-ahead forecast was 7 to 10 kWh too low. The replay shows the fills raise the forecast on those days, so they are not the cause; the lead is the regime feature, which was served lower than it was trained (arms in step 9).
 - **Waiting for an event:** #132 (weather-outage frame) has not met a real provider outage yet (C-132-HEF-1); the alert test of the shadow container is deferred by the owner.
 
 ---
@@ -86,7 +86,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 ### #118 — Replace the Cold-Day Bias Gate
 
-**Priority:** High. **Status:** decided 2026-11-13; `wf_score.cold_gate()` exists for walk-forward rows; the gate on live `pred_history.json` is implemented in `backtest/live_gate.py` (shipped alpha-41 2026-11-15, plan `docs/superpowers/plans/2026-11-14-audit-batch-3-relative-cold-day-gate.md`); first reading 2026-12-01: INCONCLUSIVE at 13 of 14 cold days, pooled cold-day bias +19.9 %; **formal reading 2026-12-02: FAIL, 14 cold days, +21.9 %** (see Next Steps step 8). The weather cache must cover the scored days: the archive lags about 5 days and the tool fetches only a 7-day tail, so extend `data/regime_backtest_weather.pkl` from the archive before a reading. Cold day = daily mean ≤ 10 °C, as in the audit (owner, 2026-11-14); the old script's < 13.5 °C is dropped.
+**Priority:** High. **Status:** decided 2026-11-13; `wf_score.cold_gate()` exists for walk-forward rows; the gate on live `pred_history.json` is implemented in `backtest/live_gate.py` (shipped alpha-41 2026-11-15, plan `docs/superpowers/plans/2026-11-14-audit-batch-3-relative-cold-day-gate.md`); first reading 2026-12-01: INCONCLUSIVE at 13 of 14 cold days, pooled cold-day bias +19.9 %; **formal reading 2026-12-02: FAIL, 14 cold days, +21.9 %** (see Next Steps step 8). The tool fetches the weather since the end of the cache (at most 92 days; since 2026-12-28). Cold day = daily mean ≤ 10 °C, as in the audit (owner, 2026-11-14); the old script's < 13.5 °C is dropped.
 
 New gate: pooled cold-day bias within −12 % to +6 % of mean daily consumption, over at least 14 cold days, on appliance-free actuals (#117). Fewer days is INCONCLUSIVE. It replaces [−3, +1] kWh/day, which was shaped around an expected −2 kWh/day residual from fix C. Reasons: load runs from about 16 kWh/day in autumn to over 30 in winter; a median-like forecast is expected to sit 5–7 % low; daily error is about 2 kWh, so a 7-day mean has a standard error near 0.75 kWh/day, and the retrain jitter alone moves daily |bias| by up to 13 %. Current code replayed: +0.49 kWh/day on 16 cold days in 10-01..11-03 (about +3 %); +1.76 on 7 cold days in 11-04..11-12 (about +9 %, inconclusive).
 
