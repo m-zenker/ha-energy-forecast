@@ -170,7 +170,9 @@ def test_compare_sign_and_absolute_kwh():
   `_includes/vega-chart.html`, which loads the self-hosted scripts in `assets/vendor/` (owner 2026-12-23: no third
   party). The PNG with alt text shows until the chart has loaded, and stays if it cannot. Squash the branch to one commit and run
   the checker over `git ls-files`.
-- [ ] **Step 3: Push** `gh-pages` (plain push). If auto mode refuses, give the owner the exact `!` command.
+- [ ] **Step 3: Push** `gh-pages` once, from the private drafts repo (owner 2026-12-28: branch and drafts live there, hef keeps
+  no local copy): `git -C /home/jovyan/work/hef-blog-preview/site push http://forgejo:3000/martin/ha-energy-forecast.git gh-pages`.
+  Steps 1-2 work in that `site/` checkout. If auto mode refuses, give the owner the exact `!` command.
 - [ ] **Step 4: Owner enables Pages** on GitHub: Settings → Pages → Deploy from a branch → `gh-pages`, `/ (root)`.
 - [ ] **Step 5: Verify live.** `https://m-zenker.github.io/ha-energy-forecast/`, the post, `chart.json` and the image return 200,
   and `/scripts/check_public_hygiene.py` returns 404.
