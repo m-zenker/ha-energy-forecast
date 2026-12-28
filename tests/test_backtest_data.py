@@ -63,8 +63,7 @@ def test_load_weather_refetches_empty_rows_at_the_end_of_the_cache(tmp_path, mon
 
     from backtest import data as bd
 
-    now = pd.Timestamp.now(tz=bd.TZ).tz_localize(None).normalize()
-    ts = pd.date_range(now - pd.Timedelta(days=5), periods=5 * 24, freq="h")
+    ts = pd.date_range("2026-01-10", periods=5 * 24, freq="h")  # fixed past days, no clock change
     cache = pd.DataFrame({"timestamp": ts, "temp_c": 2.0})
     cache.loc[cache.index[-30:], "temp_c"] = float("nan")
     cache.to_pickle(tmp_path / bd.WEATHER_CACHE)
@@ -72,9 +71,24 @@ def test_load_weather_refetches_empty_rows_at_the_end_of_the_cache(tmp_path, mon
     monkeypatch.setattr(
         weather,
         "fetch_open_meteo",
-        lambda *_a, **_k: pd.DataFrame(
-            {"timestamp": ts.tz_localize(bd.TZ, ambiguous=True, nonexistent="shift_forward"), "temp_c": 3.0}
-        ),
+        lambda *_a, **_k: pd.DataFrame({"timestamp": ts.tz_localize(bd.TZ), "temp_c": 3.0}),
     )
     out = load_weather(tmp_path)
     assert out["temp_c"].notna().all() and len(out) == len(ts) and out["temp_c"].iloc[-1] == 3.0
+
+
+def test_load_weather_stops_when_the_cache_is_too_old_to_bridge(tmp_path, monkeypatch):
+    """The API reaches back 92 days; a hole between cache and tail would stay in the training frame unseen."""
+    from energy_forecast import weather
+
+    from backtest import data as bd
+
+    old = pd.date_range("2025-01-01", periods=48, freq="h")
+    pd.DataFrame({"timestamp": old, "temp_c": 2.0}).to_pickle(tmp_path / bd.WEATHER_CACHE)
+    monkeypatch.setattr(bd, "load_config", lambda _dir: {"latitude": 0.0, "longitude": 0.0})
+    recent = pd.date_range("2026-01-10", periods=48, freq="h", tz=bd.TZ)
+    monkeypatch.setattr(
+        weather, "fetch_open_meteo", lambda *_a, **_k: pd.DataFrame({"timestamp": recent, "temp_c": 3.0})
+    )
+    with pytest.raises(ValueError, match="weather cache ends 2025-01-02"):
+        load_weather(tmp_path)

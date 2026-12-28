@@ -55,8 +55,8 @@ def _check_weather(folds: Sequence[Fold], actual: pd.Series, weather: pd.DataFra
             missing |= {d for d in need if hours.get(d, 0) < 24 - MAX_NAN_HOURS}
     if missing:
         raise ValueError(
-            f"no weather for {len(missing)} day(s) from {min(missing):%Y-%m-%d} to {max(missing):%Y-%m-%d}: run "
-            "without --no-fetch, or refresh the weather cache in data/"
+            f"no weather for {len(missing)} day(s) from {min(missing):%Y-%m-%d} to {max(missing):%Y-%m-%d}: check "
+            "that the Open-Meteo fetch works and that --no-fetch is not set, or extend the weather cache in data/"
         )
 
 

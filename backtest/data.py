@@ -130,6 +130,13 @@ def load_weather(data_dir: Path = DATA_DIR, fetch_tail: bool = True, past_days: 
         recent["timestamp"] = pd.to_datetime(recent["timestamp"]).dt.tz_localize(None)
         now = pd.Timestamp.now(tz=TZ).tz_localize(None)
         tail = recent[(recent["timestamp"] > w["timestamp"].max()) & (recent["timestamp"] <= now)]
+        cache_end = w["timestamp"].max()
+        if len(tail) and tail["timestamp"].min() - cache_end > pd.Timedelta(days=1):
+            raise ValueError(
+                f"weather cache ends {cache_end:%Y-%m-%d}, the fetched weather starts "
+                f"{tail['timestamp'].min():%Y-%m-%d}: extend {WEATHER_CACHE} from the archive "
+                "(the fetch reaches back 92 days at most)"
+            )
         w = pd.concat([w, tail[w.columns.intersection(tail.columns)]], ignore_index=True)
     w["timestamp"] = pd.to_datetime(w["timestamp"])
     return w.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
