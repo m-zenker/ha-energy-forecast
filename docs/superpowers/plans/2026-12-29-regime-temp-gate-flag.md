@@ -3,7 +3,8 @@
 OWNER-APPROVED docs/superpowers/plans/2026-12-29-regime-temp-gate-flag.md 2026-12-29
 
 Status: approved with an independent review first (done 2026-12-29: 2 critical, 6 important, 4 minor findings, all addressed below). Size S. Base: `train/next`. Branch: `feat/regime-temp-gate-flag`.
-Do not merge before two-tier look 1 is read (C-2026-12-15-HEF-2TB-1, about 2027-01-14): it changes app and shadow code.
+Merge and default-on ship: 2026-12-29 (owner), before two-tier look 1. The first plan said after look 1; the look's code shows that a
+ship by 2026-12-30 leaves at least 14 days in the newest epoch. Later than that: after look 1. The flip waits for look 1 in any case.
 
 ## Goal
 
@@ -77,16 +78,15 @@ README settings table, `backtest/README.md` (after the flip `droptp_nb` equals `
 
 ## Rollout
 
-1. **Merge into the train only after look 1 is read**, and ship soon after the merge: until the first live retrain the shadow guard can
+1. **Ship by 2026-12-30, or after look 1 is read**, and soon after the merge: until the first live retrain the shadow guard can
    name `regime_temp_gate` as a difference. Default on, so no forecast change, but the ship starts a two-tier epoch.
 2. **Before the flip:** score `dnb_nogate` on live captures with `combo_arms`, at least 14 days since the last forecast-changing ship:
    PASS and bias within −12..+6 %.
 3. **Flip:** own window, own owner click. Live `apps.yaml` gets `drop_feature_groups: [thermal_pressure, heating_buffer]` and
    `regime_temp_gate: false`; restart, then send `RELOAD_ENERGY_MODEL` (a changed setting alone does not start a retrain). Done only
    when a new "Model trained" line names the gate as off. Pass the flip date as `--extra-epoch` to the two-tier looks.
-4. **Order.** Look 1 PASS or FUTILE: ship, then flip; `feat/lr-weather-alignment` in a separate window before 2027-03-28; the v0.13.0
-   fixes (C-2026-12-26-HEF-013-FIXES) are due in the same period. Look 1 CONTINUE: flip after look 2 (about 2027-02-10); ship the
-   default-on code by about 2027-01-26 or after look 2, so the newest epoch has 14 days. The owner decides the order.
+4. **Order.** Look 1 PASS or FUTILE: flip; `feat/lr-weather-alignment` in a separate window before 2027-03-28; the v0.13.0
+   fixes (C-2026-12-26-HEF-013-FIXES) are due in the same period. Look 1 CONTINUE: flip after look 2 (about 2027-02-10). The owner decides the order.
 5. **Rollback:** remove both keys, restart, send `RELOAD_ENERGY_MODEL`, confirm in "Model trained" that the gate is on. Do this **before**
    a code rollback: older code serves a gate-off model with the gate on. After a code rollback do not use the model rollback until a
    new model is trained; captures with the new argument cannot be replayed by older code.
