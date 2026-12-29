@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.13, pandas, pytest; AppDaemon app `apps/energy_forecast/`.
 
-**Spec:** owner request 2026-12-03 (after the 12-02 network outage), revised after the independent plan review the same day. Evidence: predict capture `20261202T210124052155Z` (21:01Z). Both providers failed, `forecast_df` had 0 rows, and the model computed tomorrow = 9.47 kWh against 33.81 an hour earlier. `weather.fetch_open_meteo()` returns a typed empty frame on failure by design; this plan changes what the app does with it, not the fetch.
+**Spec:** owner request 2026-12-03 (after the 12-02 network outage), revised after the independent plan review the same day. Evidence: predict capture `20261202T210124052155Z` (21:01Z). Both providers failed, `forecast_df` had 0 rows, and the model computed less than a third of the total forecast an hour earlier for tomorrow. `weather.fetch_open_meteo()` returns a typed empty frame on failure by design; this plan changes what the app does with it, not the fetch.
 
 **Base branch:** `dev`. Branch `fix/weather-outage-cached-frame`, own worktree `.worktrees/weather-outage`. **Another agent edits the gitignored `scripts/` in the main tree: don't touch the main tree or `scripts/`, and run test suites only when no other pytest is running.** No config key, service or sensor change, so v1.0 compatibility is unaffected. Rides the train.
 
@@ -89,7 +89,7 @@
 
 ### Task 3: Docs and train
 
-- [ ] `/changelog`, `[Unreleased]` → `### Fixed`, files `apps/energy_forecast/energy_forecast.py`, `weather.py`. During a weather-provider outage the forecast now reuses the last good weather forecast (up to 24 h, as long as it covers tomorrow). Before, it was built from median weather (12-02: tomorrow 9.5 kWh instead of ~34). Without such a frame the median path runs as before but is kept out of the accuracy history.
+- [ ] `/changelog`, `[Unreleased]` → `### Fixed`, files `apps/energy_forecast/energy_forecast.py`, `weather.py`. During a weather-provider outage the forecast now reuses the last good weather forecast (up to 24 h, as long as it covers tomorrow). Before, it was built from median weather (12-02: tomorrow less than a third of the earlier forecast). Without such a frame the median path runs as before but is kept out of the accuracy history.
 - [ ] ROADMAP line with this plan's path; memory note in `memory/project_deploy_history.md` + `MEMORY.md` (main tree's gitignored memory files only; no `scripts/`).
 - [ ] Final independent review of the branch; merge `--no-ff` into `train/next` from the train worktree, full suite there (alone), `git push origin train/next`.
 - [ ] PM check (`~/.claude/pm/checks/ha-energy-forecast.md`), trigger-gated on the next real provider outage:
