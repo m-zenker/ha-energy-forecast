@@ -40,7 +40,8 @@ rather than silently doing nothing.
 - `--seeds 1 2` adds `base@s1`, `base@s2`: base with other LightGBM seeds. Their spread is the noise floor.
 - `--repro` replays base at 25 h lead over the last 28 days, in weekly retrains, and compares it with live
   `pred_history.json`. It only reports numbers, with no pass/fail.
-- `--smoke` runs the last fold for 2 days. `--arms`, `--folds` and `--no-fetch` narrow the run.
+- `--smoke` runs the last fold for 2 days. `--arms` and `--folds` narrow the run; `--no-fetch` uses the weather cache only.
+- A run stops before training if a scored day, or the 15 days before a fold, has no weather.
 - Rows are written to `data/backtest/<name>_<stamp>.pkl` after every arm.
 
 ## Replaying live captures
@@ -357,6 +358,12 @@ days needs the later days to agree.
 folder. It registers them at runtime, so the hashed arm code and the live window stay unchanged. Score both folders
 together.
 
+The same file holds `dnb_nogate` (`droptp_nb` without the temperature gate on `regime_kwh`) and `prev` / `prev_s1` (the
+live settings before that change). Once `dnb_nogate` is live, `base` and `droptp_nb` both mean the new settings: use
+`--ref prev --noise prev_s1 --arms base`. Always name the arms you need with `--arms`: without it all of them run, and
+arms that do not set the gate or the dropped features take both from the captured training. `python -m backtest <name>
+--repro` replays with today's settings, so in the four weeks after such a change it does not match the older live forecasts.
+
 ## Gate on live data
 
 ```
@@ -374,9 +381,9 @@ line `GATE: <verdict> — <reason>`:
 25 h of a target hour, so only target hours from 24 h after the anchor (rounded up to the hour) count. A cold day has
 a daily mean outdoor temperature ≤ 10 °C (`--cold-below`) and needs ≥ 22 scored hours. Actuals count only when the
 file carries `"actuals_basis": "target"` (written by the app since #117); `--allow-mixed-actuals` scores anyway, for
-a look, not for a gate reading. Days without a temperature are never cold: the weather cache in `data/` must reach
-the scored days (without `--no-fetch` the last 7 days are fetched from Open-Meteo), and the command prints a WARNING
-naming the days it could not classify. Run it from the repo root or a worktree root; from another checkout's root
+a look, not for a gate reading. Days without a temperature are never cold: without `--no-fetch` the weather since the end
+of the cache in `data/` is fetched from Open-Meteo (at most 92 days), and the command prints a WARNING naming the days it
+could not classify; read it before you trust a verdict. Run it from the repo root or a worktree root; from another checkout's root
 `-m` picks up that checkout's `backtest/`.
 
 ## Reading the summary

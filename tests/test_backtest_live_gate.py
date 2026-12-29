@@ -106,3 +106,32 @@ def test_missing_temperature_days_are_listed():
     missing = live_gate.missing_temperature_days(rows, _temp(15))
     assert len(missing) == 5 and missing.min() == pd.Timestamp("2026-11-16")
     assert len(live_gate.missing_temperature_days(rows, _temp(20))) == 0
+
+
+def test_main_closes_a_weather_gap_longer_than_seven_days(tmp_path, monkeypatch, capsys):
+    """Days between the end of the weather cache and the last week must still count as cold (missed 2026-12-26)."""
+    from energy_forecast import weather
+
+    from backtest import data as bd
+
+    now = pd.Timestamp.now(tz=bd.TZ).tz_localize(None).normalize()
+    hours = pd.date_range(now - pd.Timedelta(days=30), now, freq="h", inclusive="left")
+    cache = pd.DataFrame({"timestamp": hours[hours < now - pd.Timedelta(days=25)], "temp_c": 2.0})
+    cache.to_pickle(tmp_path / bd.WEATHER_CACHE)
+    monkeypatch.setattr(bd, "load_config", lambda _dir: {"latitude": 0.0, "longitude": 0.0})
+
+    def fetch(_lat, _lon, timezone, past_days):
+        ts = pd.date_range(now - pd.Timedelta(days=past_days), now, freq="h", inclusive="left", tz=timezone)
+        return pd.DataFrame({"timestamp": ts, "temp_c": 2.0})
+
+    monkeypatch.setattr(weather, "fetch_open_meteo", fetch)
+    scored = hours[hours >= now - pd.Timedelta(days=20)]
+    values = {str(t): 1.0 for t in scored}
+    (tmp_path / live_gate.PRED_HISTORY).write_text(
+        json.dumps({"pred": values, "actuals": {str(t): 1.0 for t in hours}, "actuals_basis": "target"})
+    )
+
+    assert live_gate.main([str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "GATE: PASS" in out
+    assert "no temperature" not in out

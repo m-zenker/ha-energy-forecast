@@ -354,6 +354,7 @@ class EnergyForecastModel:
         self._tau_long_anchor_ts: pd.Timestamp | None = None
         # Features this model was trained without (#120); informational, serving slices by feature_cols
         self._drop_features: tuple[str, ...] = ()
+        self._regime_temp_gate: bool = True  # as in the training of the current model, not the current setting
 
         # Daily Regime Clustering (optional)
         self._enable_regimes: bool = False
@@ -424,6 +425,7 @@ class EnergyForecastModel:
         regime_mode: str = "soft_oof",  # "soft_oof": out-of-fold probabilities (#110); "hard": true daily labels
         regime_oof_cv: str = "blocked",  # soft_oof folds: "blocked" (contiguous, default) | "shuffled" (backtest only)
         drop_features: Sequence[str] = (),  # feature names to leave out of the model (#120); default: none
+        regime_temp_gate: bool = True,  # reduce regime_kwh when it is warmer than a week before
     ) -> bool:
         """Train/retrain the model on historical data."""
         import numpy as np
@@ -772,6 +774,7 @@ class EnergyForecastModel:
             regime_kwh_series=regime_kwh_series,
             heating_active_df=heating_feature_df if heating_feature_df is not None else heating_active_df,
             heating_buffer_temp_series=heating_buffer_temp_series,
+            regime_temp_gate=regime_temp_gate,
         )
 
         # ── Build feature list from active lags ─────────────────────────────
@@ -1020,6 +1023,7 @@ class EnergyForecastModel:
         self._clusterer = clusterer
         self._regime_model = regime_model
         self._drop_features = drop_features
+        self._regime_temp_gate = regime_temp_gate
         self._heating_buffer_smooth_h = smooth_h
         self.last_trained = datetime.now()
         self.last_mae = cv_mae if cv_mae is not None else holdout_mae
@@ -1033,10 +1037,11 @@ class EnergyForecastModel:
 
         mae_str = f"cv_MAE={cv_mae:.4f}" if cv_mae else (f"holdout_MAE={holdout_mae:.4f}" if holdout_mae else "MAE=n/a")
         _LOGGER.info(
-            "Model trained | rows=%d | engine=%s | features=%d | %s",
+            "Model trained | rows=%d | engine=%s | features=%d | regime_temp_gate=%s | %s",
             len(df),
             engine_name,
             len(feature_cols),
+            "on" if regime_temp_gate else "off",
             mae_str,
         )
         # ── Quantile models for prediction intervals (CQR) ───────────────────
@@ -1295,7 +1300,7 @@ class EnergyForecastModel:
         # Temperature-gate regime_kwh — same 8°C/168h discount as tgated lags.
         # Centroids are trained on mostly heating-season data; suppress them
         # during warm-season transitions so they don't anchor predictions high.
-        if "temp_c" in feat_df.columns and "temp_lag_168h" in feat_df.columns:
+        if self._regime_temp_gate and "temp_c" in feat_df.columns and "temp_lag_168h" in feat_df.columns:
             _delta = (feat_df["temp_c"] - feat_df["temp_lag_168h"]).clip(lower=0)
             feat_df["regime_kwh"] *= 1.0 - (_delta / 8.0).clip(upper=1.0)
 
@@ -1862,6 +1867,7 @@ class EnergyForecastModel:
             "files": self._files,
             "feature_cols": self.feature_cols,
             "drop_features": list(self._drop_features),
+            "regime_temp_gate": self._regime_temp_gate,
             "last_trained": self.last_trained,
             "last_mae": self.last_mae,
             "last_cv_mae": self.last_cv_mae,
@@ -2329,6 +2335,7 @@ class EnergyForecastModel:
             else:
                 self.feature_cols = meta.get("feature_cols", _FEATURES_BASE)
                 self._drop_features = tuple(meta.get("drop_features", []))
+                self._regime_temp_gate = meta.get("regime_temp_gate", True)
                 self.last_trained = meta.get("last_trained", datetime.min)
                 self.last_mae = meta.get("last_mae")
                 self.last_cv_mae = meta.get("last_cv_mae")
@@ -3387,6 +3394,7 @@ def _engineer_features(
     regime_kwh_series: pd.Series | None = None,  # hourly regime profile
     heating_active_df: pd.DataFrame | None = None,  # cols: timestamp, heating_active (0/1)
     heating_buffer_temp_series: pd.Series | None = None,  # direct sensor feature, absent when sensor not configured
+    regime_temp_gate: bool = True,  # reduce regime_kwh when it is warmer than a week before
 ) -> pd.DataFrame:
     import numpy as np
     import pandas as pd
@@ -3724,7 +3732,7 @@ def _engineer_features(
 
     # Suppress regime_kwh when warmer than last week — centroids trained on
     # heating-season data overestimate during warm-season transitions.
-    if "temp_c" in df.columns and "temp_lag_168h" in df.columns:
+    if regime_temp_gate and "temp_c" in df.columns and "temp_lag_168h" in df.columns:
         delta_168h = (df["temp_c"] - df["temp_lag_168h"]).clip(lower=0)
         df["regime_kwh"] *= 1.0 - (delta_168h / 8.0).clip(upper=1.0)
 

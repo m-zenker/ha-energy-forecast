@@ -67,6 +67,9 @@ def load_config(data_dir: Path = DATA_DIR) -> dict:
 
 def train_defaults(cfg: dict) -> dict:
     """``train()`` kwargs the way ``EnergyForecast._retrain()`` builds them from apps.yaml (same defaults)."""
+    from energy_forecast import settings
+    from energy_forecast.const import resolve_feature_groups
+
     return dict(
         outdoor_df=None,
         weight_halflife_days=float(cfg.get("weight_halflife_days", 90)),
@@ -74,6 +77,8 @@ def train_defaults(cfg: dict) -> dict:
         country=str(cfg.get("holiday_country", "CH")).upper(),
         enable_regimes=bool(cfg.get("enable_regimes", False)),
         regime_count=int(cfg.get("regime_count", 5)),
+        drop_features=resolve_feature_groups(settings.as_list(cfg.get("drop_feature_groups"))),
+        regime_temp_gate=settings.as_bool(cfg, "regime_temp_gate", default=True),
     )
 
 
@@ -115,11 +120,11 @@ def tail_past_days(cache_end: pd.Timestamp, now: pd.Timestamp) -> int:
     return int(min(92, max(7, (now.normalize() - cache_end.normalize()).days + 2)))
 
 
-def load_weather(data_dir: Path = DATA_DIR, fetch_tail: bool = True, past_days: int | None = 7) -> pd.DataFrame:
+def load_weather(data_dir: Path = DATA_DIR, fetch_tail: bool = True, past_days: int | None = None) -> pd.DataFrame:
     """Archive weather (cached pickle) + optionally the recent Open-Meteo measured tail (archive lags ~5 days).
 
-    ``past_days=None`` sizes the tail to cover every day since the cache ends (weekly offline runs)."""
-    w = pd.read_pickle(data_dir / WEATHER_CACHE)
+    By default the tail covers every day since the cache ends (up to the API limit); ``past_days`` sets it by hand."""
+    w = pd.read_pickle(data_dir / WEATHER_CACHE).dropna(subset=["temp_c"])  # empty rows would hide a gap
     if fetch_tail:
         from energy_forecast import weather
 
@@ -130,6 +135,13 @@ def load_weather(data_dir: Path = DATA_DIR, fetch_tail: bool = True, past_days: 
         recent["timestamp"] = pd.to_datetime(recent["timestamp"]).dt.tz_localize(None)
         now = pd.Timestamp.now(tz=TZ).tz_localize(None)
         tail = recent[(recent["timestamp"] > w["timestamp"].max()) & (recent["timestamp"] <= now)]
+        cache_end = w["timestamp"].max()
+        if len(tail) and tail["timestamp"].min() - cache_end > pd.Timedelta(days=1):
+            raise ValueError(
+                f"weather cache ends {cache_end:%Y-%m-%d}, the fetched weather starts "
+                f"{tail['timestamp'].min():%Y-%m-%d}: extend {WEATHER_CACHE} from the archive "
+                "(the fetch reaches back 92 days at most)"
+            )
         w = pd.concat([w, tail[w.columns.intersection(tail.columns)]], ignore_index=True)
     w["timestamp"] = pd.to_datetime(w["timestamp"])
     return w.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)

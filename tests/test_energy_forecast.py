@@ -1259,6 +1259,7 @@ class _FakeValidateSelf:
         self._ev_charger_kw = ev_charger_kw
         self._baseline_mode = False
         self._drop_feature_groups = []
+        self._regime_temp_gate = True
         self._adaptive_retrain_threshold = 2.0
         self._anomaly_sigma_threshold = 3.0
         self._shap_top_n = 5
@@ -1548,6 +1549,16 @@ class TestDropFeatureGroupsConfig:
         stub._drop_features = self.THERMAL_PRESSURE
         EnergyForecast._retrain(stub)
         assert stub._ml_model.train.call_args.kwargs["drop_features"] == self.THERMAL_PRESSURE
+
+    @pytest.mark.parametrize("gate", [True, False])
+    def test_retrain_passes_the_regime_gate_to_train(self, tmp_path, monkeypatch, gate):
+        from energy_forecast.energy_forecast import EnergyForecast
+
+        TestRetrainExcludedRanges()._patch_retrain_deps(monkeypatch, _make_energy_df(200))
+        stub = _FakeRetrain(tmp_path / "energy_history.csv")
+        stub._regime_temp_gate = gate
+        EnergyForecast._retrain(stub)
+        assert stub._ml_model.train.call_args.kwargs["regime_temp_gate"] is gate
 
 
 # ── Setup checker sensor (#17) ────────────────────────────────────────────────
@@ -4945,6 +4956,7 @@ class _FakeRetrain(_RetrainParts):
         self._program_sensors = {}
         self._baseline_mode = False
         self._drop_features = ()
+        self._regime_temp_gate = True
         self._baseline_included_sensors = []
         self._lat = 47.0
         self._lon = 8.5

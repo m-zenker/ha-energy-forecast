@@ -336,3 +336,42 @@ def test_seeded_replay_still_fails_when_an_input_changes(tmp_path):
     )
     train = next(r for r in capture_replay.check(root) if r["kind"] == "train")
     assert not capture_replay.skipped(train) and not capture_replay.passed(train)
+
+
+@pytest.mark.parametrize(
+    ("captured", "arm", "expected"),
+    [(None, None, True), (False, None, False), (False, "prev", True), (None, "dnb_nogate", False)],
+)
+def test_replay_train_uses_the_captured_regime_gate_unless_the_arm_sets_it(
+    tmp_path, monkeypatch, captured, arm, expected
+):
+    from energy_forecast.model import EnergyForecastModel
+
+    from backtest.experiments.combo_arms import combo_arms
+
+    root = _make_captures(tmp_path, with_physics=False, pre_state="empty")
+    (rc,) = capture.list_captures(root, "retrain")
+    orig = capture.load_capture
+
+    def load(*a, **k):
+        payload, meta = orig(*a, **k)
+        payload["train_kwargs"].pop("regime_temp_gate", None)
+        if captured is not None:
+            payload["train_kwargs"].update(regime_temp_gate=captured, drop_features=("heating_buffer_temp",))
+        return payload, meta
+
+    monkeypatch.setattr(capture, "load_capture", load)
+    kw = combo_arms()[arm].train_kwargs if arm else None
+    out = capture_replay.replay_train(root, rc["capture_id"], tmp_path / "scratch", train_kwargs=kw)
+    model = EnergyForecastModel(out)
+    assert model._regime_temp_gate is expected
+    if arm == "prev":
+        assert model._drop_features == ()
+
+
+def test_prev_noise_arm_differs_from_prev_only_by_the_seed():
+    from backtest.experiments.combo_arms import combo_arms
+
+    arms = combo_arms()
+    assert arms["prev_s1"].train_kwargs == arms["prev"].train_kwargs
+    assert arms["prev"].patch is None and arms["prev_s1"].patch is not None

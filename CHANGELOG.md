@@ -30,11 +30,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `regime_temp_gate` (default `true`, no change) — `false` trains and forecasts without the reduction of the typical-day feature on days warmer than a week before. The saved model keeps the value it was trained with, and the "Model trained" log line names it. `backtest/experiments/combo_arms.py` has the arms `dnb_nogate`, `prev` and `prev_s1`; `python -m backtest` now follows `drop_feature_groups` and `regime_temp_gate` from `apps.yaml`.
+
 - `backtest/livetemp.py` — offline test of a live outdoor temperature (#134): replays the stored forecasts with the first hours of the temperature moved towards a weather station, and judges them by a rule fixed beforehand. Not part of the app; forecasts do not change.
 
 - `apps/energy_forecast/energy_history_backfill.py` — new setting `cache_path` for the import tool. Use the same value as in the main app; before, the imported history went to the default place and was not used.
 
 ### Fixed
+
+- `backtest/data.py`, `backtest/runner.py` — `python -m backtest`, the cold-day check and the insights script load the weather since the saved weather file ends (at most 92 days back, else they stop), not only the last 7 days, and empty rows in that file no longer hide a gap. `python -m backtest` stops with a message if a scored day or the days before a fold have no weather; before, such days were forecast without weather and counted as not cold. Backtest tooling only.
+
+- `backtest/live_gate.py` — the cold-day check now downloads the weather for every day since the saved weather file ends, not only the last 7. Days in the gap had no temperature and were not counted as cold, so the check could stay inconclusive although it had enough cold days. Backtest tooling only.
 
 - `apps/energy_forecast/model.py`, `apps/energy_forecast/energy_forecast.py` — on the day the clocks go forward, the hour that does not exist is no longer part of the forecast. It added about an hour of consumption to that day. A scheduled appliance run across the change now covers the right hours.
 
@@ -161,7 +167,7 @@ Better forecasts on cold days and a new hourly forecast sensor. The model no lon
 ### Upgrading from 0.12.1
 
 - Replace the whole `apps/energy_forecast/` folder and restart AppDaemon. There are no new settings, services or Python packages, and your model, caches and `pred_history.json` keep working.
-- **Your forecast will change right after the update**, mostly to lower values on cold days. Days with very high consumption (30 kWh and more in the test house) can come out too low, and the P10/P90 bands are slightly narrower.
+- **Your forecast will change right after the update**, mostly to lower values on cold days. Days with very high consumption can come out too low, and the P10/P90 bands are slightly narrower.
 - The new hourly sensor has large attributes. If you do not need its history, exclude it from the recorder; the README section "Hourly forecast" shows how.
 - Known issue, as in 0.12.1: with pandas 2, reading time ranges or weather data around a clock change can fail, and so can reading appliance programmes when Home Assistant returns no history. pandas 3 is not affected. If you pinned pandas to version 2, remove the pin.
 
@@ -180,7 +186,7 @@ Better forecasts on cold days and a new hourly forecast sensor. The model no lon
 
 ### Changed
 
-- `apps/energy_forecast/model.py`, `apps/energy_forecast/const.py` — **Forecasts change with this update.** For hours ahead, the model needs recent consumption that has not happened yet. Until now it was given placeholders: averages for the same hour of the last week, and a 24 h variability that shrank to zero. On cold days this pushed the forecast about 19 % too high. Now the variability is held at its current value, and the recent-consumption inputs follow the forecast itself, hour by hour. In a 28-day backtest (November/December) the mean daily error fell from 4.6 to 2.5 kWh and the cold-day bias from +19 % to +4 %. Forecasts are usually lower on cold days and sometimes higher. The daytime window (09–18 h) gets slightly worse: its error rises by 0.1 to 0.2 kWh per day, and by about 0.3 kWh in the colder second half of the backtest. Very high-load days (30 kWh and more) can come out too low. The P10/P90 bands use the same inputs and are slightly narrower, so they contain the actual hour less often: 67 % of hours in the backtest, before 73 %. No retrain or configuration change is needed. To go back to the old behaviour, set `ORIGIN_KNOWN_FILLS = False` in `const.py`.
+- `apps/energy_forecast/model.py`, `apps/energy_forecast/const.py` — **Forecasts change with this update.** For hours ahead, the model needs recent consumption that has not happened yet. Until now it was given placeholders: averages for the same hour of the last week, and a 24 h variability that shrank to zero. On cold days this pushed the forecast clearly too high. Now the variability is held at its current value, and the recent-consumption inputs follow the forecast itself, hour by hour. In a 28-day backtest (November/December) the mean daily error fell from 4.6 to 2.5 kWh and the cold-day bias shrank by about four fifths. Forecasts are usually lower on cold days and sometimes higher. The daytime window (09–18 h) gets slightly worse: its error rises by 0.1 to 0.2 kWh per day, and by about 0.3 kWh in the colder second half of the backtest. Very high-load days can come out too low. The P10/P90 bands use the same inputs and are slightly narrower, so they contain the actual hour less often: 67 % of hours in the backtest, before 73 %. No retrain or configuration change is needed. To go back to the old behaviour, set `ORIGIN_KNOWN_FILLS = False` in `const.py`.
 
 - `apps/energy_forecast/energy_forecast.py` — The hourly `Interval calibration: status=… n_days=…` log line now logs at INFO only on the first update after a restart and when the calibration status or the number of calibration days changes. Every other update logs it at DEBUG. Before, the same line appeared at INFO 24 times a day. The warning for a calibration factor above the threshold is unchanged.
 
@@ -264,7 +270,7 @@ Patch release on top of 0.12.0. Three changes reach the live forecast: the DHW o
 ### Fixed
 
 - `scripts/check_public_hygiene.py` — the credential-default rule now also catches credential defaults in JSON-escaped form (inside notebooks), which it missed before; such a default had stayed in `notebooks/forecast_performance.ipynb` (removed by the 2026-12-03 history rewrite).
-- `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/weather.py` — weather-provider outages. When neither SRG nor Open-Meteo returns a forecast that reaches the end of tomorrow, the hourly update now reuses the last good weather forecast (for up to 24 h, as long as it still covers tomorrow) and logs one WARNING per outage. Before, it predicted with weather filled in from training medians: during the 2026-12-02 network outage that gave 9.5 kWh for the next day instead of about 34. Without a usable earlier frame (for example right after a restart) the median path runs as before, but those hours are no longer recorded in the accuracy history, so they cannot inflate the MAE sensors or trigger an adaptive retrain. No new config keys or sensors.
+- `apps/energy_forecast/energy_forecast.py`, `apps/energy_forecast/weather.py` — weather-provider outages. When neither SRG nor Open-Meteo returns a forecast that reaches the end of tomorrow, the hourly update now reuses the last good weather forecast (for up to 24 h, as long as it still covers tomorrow) and logs one WARNING per outage. Before, it predicted with weather filled in from training medians: during the 2026-12-02 network outage that gave less than a third of the earlier forecast for the next day. Without a usable earlier frame (for example right after a restart) the median path runs as before, but those hours are no longer recorded in the accuracy history, so they cannot inflate the MAE sensors or trigger an adaptive retrain. No new config keys or sensors.
 
 ---
 
@@ -1038,7 +1044,7 @@ Stable release consolidating six alpha iterations. All fixes harden the warm-sea
 - **`temp_in_neutral_zone`** (`model.py`) — binary flag: 1 when 15 ≤ temp_c ≤ 22 °C (HP dead-band); signals the "neither heating nor cooling" regime.
 
 ### Fixed
-- **Warm-season day-ahead over-prediction** (`model.py`) — day-ahead forecasts were anchoring at the prior heating-season level (~13 kWh/day) for several days after the HP switched off. Root causes and fixes:
+- **Warm-season day-ahead over-prediction** (`model.py`) — day-ahead forecasts were anchoring at the prior heating-season level for several days after the HP switched off. Root causes and fixes:
   1. **Temperature-delta gated lags** — `lag_24h_tgated`, `lag_168h_tgated`, `lag_336h_tgated` replace their raw counterparts in `_FEATURES_BASE`. Each is discounted proportionally to how much warmer today is vs the lag period (thresholds: 5 °C/24 h; 8 °C/168 h and 336 h). Raw `lag_24h/168h/336h` removed from `_FEATURES_BASE` and excluded from `active_lag_cols` so the model cannot fall back to unmodified values.
   2. **`regime_kwh` temperature gating** — regime centroids trained on mostly heating-season data overestimate warm-season consumption. `regime_kwh` is now multiplied by the same 8 °C/168 h discount in both the training path (`_engineer_features`) and the prediction path (`_prepare_prediction_X`).
   3. **Weather tail for prediction-time gating** — all gating relies on `temp_lag_168h`/`temp_lag_336h`, but the 48 h forecast window cannot supply a 168-row shift; those columns were NaN at prediction time, making every discount NaN and the gated values worse than before. Fix: the last 400 h of real weather is stored in `self._weather_tail` during training (persisted in `meta.pkl`) and prepended to `forecast_df` in `_prepare_prediction_X`, so all temperature-lag shifts resolve to real historical values.
