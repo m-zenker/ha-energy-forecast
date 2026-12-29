@@ -148,4 +148,5 @@ def test_combo_stack_creates_each_patch_after_the_previous_is_active():
     with combo_arms.stack(factory("recent"), factory("shape"))():
         assert active == ["recent", "shape"]
     assert log == [("recent", ()), ("shape", ("recent",))] and active == []
-    assert set(combo_arms.combo_arms()) == {"dnb_shapecl", "dnb_clrecent", "shapecl_clrecent", "dnb_shapecl_clrecent"}
+    stacked = {"dnb_shapecl", "dnb_clrecent", "shapecl_clrecent", "dnb_shapecl_clrecent"}
+    assert set(combo_arms.combo_arms()) == stacked | {"dnb_nogate", "prev", "prev_s1"}
