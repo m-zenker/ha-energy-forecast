@@ -7540,6 +7540,102 @@ class TestDropFeatures:
         assert EnergyForecastModel(tmp_path / "m", timezone="Europe/Zurich")._drop_features == ()
 
 
+class TestRegimeTempGate:
+    """`regime_temp_gate`: whether regime_kwh is reduced when it is warmer than a week before."""
+
+    @staticmethod
+    def _trained(tmp_path, monkeypatch, **kw):
+        return TestRegimeGolden._train_and_prepare(tmp_path, monkeypatch, **kw)
+
+    @staticmethod
+    def _features(**kw):
+        """Two weeks, the second 6 °C warmer; regime profile 1 kWh in every hour."""
+        from energy_forecast.model import _engineer_features
+
+        ts = pd.date_range("2026-03-01", periods=24 * 14, freq="1h")
+        warm = np.arange(len(ts)) >= 24 * 7
+        weather = pd.DataFrame(
+            {
+                "timestamp": ts,
+                "temp_c": np.where(warm, 8.0, 2.0),
+                "precipitation_mm": 0.0,
+                "sunshine_min": 30.0,
+                "wind_kmh": 10.0,
+                "cloud_cover_pct": 50.0,
+                "direct_radiation_wm2": 100.0,
+                "humidity": 70.0,
+            }
+        )
+        df = pd.DataFrame({"timestamp": ts, "gross_kwh": 1.0, "lag_168h": 1.0})
+        return _engineer_features(df, weather, None, regime_kwh_series=pd.Series(1.0, index=ts), **kw), warm
+
+    def test_training_site_reduces_regime_kwh_only_with_the_gate(self):
+        gated, warm = self._features()
+        free, _ = self._features(regime_temp_gate=False)
+        assert np.allclose(gated["regime_kwh"][warm], 0.25)  # 1 - 6/8
+        assert np.allclose(free["regime_kwh"], 1.0)
+        pd.testing.assert_series_equal(gated["lag_168h_tgated"], free["lag_168h_tgated"])
+
+    def test_serving_site_uses_the_value_of_the_trained_model(self, tmp_path, monkeypatch):
+        m, forecast, _ = self._trained(tmp_path, monkeypatch)
+        warm = forecast.assign(temp_c=forecast["temp_c"] + 12.0)
+        _, gated = m._prepare_prediction_X(warm, 20.0, None)
+        m._regime_temp_gate = False
+        _, free = m._prepare_prediction_X(warm, 20.0, None)
+        assert (free["regime_kwh"] >= gated["regime_kwh"]).all()
+        assert (free["regime_kwh"] > gated["regime_kwh"] + 1e-6).any()
+
+    def test_train_without_the_gate_changes_the_training_features(self, tmp_path, monkeypatch):
+        import energy_forecast.model as em
+
+        seen = []
+        orig = em._engineer_features
+        monkeypatch.setattr(
+            em, "_engineer_features", lambda *a, **k: seen.append(k.get("regime_temp_gate", True)) or orig(*a, **k)
+        )
+        m, _, _ = self._trained(tmp_path, monkeypatch, regime_temp_gate=False)
+        assert seen[0] is False and m._regime_temp_gate is False
+
+    def test_value_survives_save_and_load(self, tmp_path, monkeypatch):
+        self._trained(tmp_path, monkeypatch, regime_temp_gate=False)
+        assert EnergyForecastModel(tmp_path)._regime_temp_gate is False
+
+    def test_meta_without_the_key_loads_with_the_gate(self, tmp_path, monkeypatch):
+        import pickle
+
+        from energy_forecast.model import _write_hash
+
+        self._trained(tmp_path, monkeypatch, regime_temp_gate=False)
+        meta_path = tmp_path / "meta.pkl"
+        meta = pickle.loads(meta_path.read_bytes())
+        del meta["regime_temp_gate"]
+        meta_path.write_bytes(pickle.dumps(meta))
+        _write_hash(meta_path)
+        assert EnergyForecastModel(tmp_path)._regime_temp_gate is True
+
+    @pytest.mark.parametrize("first", [True, False])
+    def test_rollback_restores_the_value_of_the_archived_model(self, tmp_path, monkeypatch, first):
+        self._trained(tmp_path, monkeypatch, regime_temp_gate=first)
+        m, _, _ = self._trained(tmp_path, monkeypatch, regime_temp_gate=not first)
+        assert m._regime_temp_gate is not first
+        assert m.rollback_model() is True
+        assert m._regime_temp_gate is first
+
+    def test_skipped_training_keeps_the_value(self, tmp_path, monkeypatch):
+        m, _, _ = self._trained(tmp_path, monkeypatch, regime_temp_gate=False)
+        energy, weather = train_frames()
+        before = m.last_trained
+        m.train(energy.head(5), weather, outdoor_df=None)
+        assert m.last_trained == before and m._regime_temp_gate is False
+
+    @pytest.mark.parametrize(("gate", "word"), [(True, "on"), (False, "off")])
+    def test_log_names_the_gate_state(self, tmp_path, monkeypatch, caplog, gate, word):
+        with caplog.at_level("INFO"):
+            self._trained(tmp_path, monkeypatch, regime_temp_gate=gate)
+        (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Model trained |")]
+        assert f"regime_temp_gate={word}" in line
+
+
 # ── #123 item 1: KEEP_NAN_LAG_ROWS ────────────────────────────────────────────
 
 

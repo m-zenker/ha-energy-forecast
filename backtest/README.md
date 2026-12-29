@@ -358,6 +358,10 @@ days needs the later days to agree.
 folder. It registers them at runtime, so the hashed arm code and the live window stay unchanged. Score both folders
 together.
 
+The same file holds `dnb_nogate` (`droptp_nb` without the temperature gate on `regime_kwh`) and `prev` / `prev_s1` (the
+live settings before that change). Once `dnb_nogate` is live, `base` and `droptp_nb` both mean the new settings: use
+`--ref prev --noise prev_s1 --arms base`.
+
 ## Gate on live data
 
 ```

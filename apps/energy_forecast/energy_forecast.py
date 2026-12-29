@@ -643,6 +643,7 @@ class EnergyForecast(hass.Hass):
         # Feature groups left out of training (#120). An unknown group name raises, stopping startup.
         self._drop_feature_groups: list[str] = settings.as_list(self.args.get("drop_feature_groups"))
         self._drop_features: tuple[str, ...] = resolve_feature_groups(self._drop_feature_groups)
+        self._regime_temp_gate: bool = settings.as_bool(self.args, "regime_temp_gate", default=True)
         self._cache_path: Path = Path(self.args.get("cache_path", str(CACHE_PATH)))
         self._cache_path_15m: Path = self._cache_path.parent / "energy_history_15m.csv"
         # Only a given setting counts: it is used for the main meter, whatever Home Assistant says about its unit.
@@ -960,13 +961,15 @@ class EnergyForecast(hass.Hass):
         _LOGGER.info(
             "Config validated — timezone=%s, "
             "holiday_country=%s, weight_halflife=%sd, baseline_mode=%s, "
-            "drop_feature_groups=%s, ev_threshold=%s kWh/h, ev_charger=%s kW, sub_energy_sensors=%s, "
+            "drop_feature_groups=%s, regime_temp_gate=%s, "
+            "ev_threshold=%s kWh/h, ev_charger=%s kW, sub_energy_sensors=%s, "
             "anomaly_sigma_threshold=%s, shap_top_n=%s, mqtt_discovery=%s",
             self._timezone,
             self._holiday_country,
             self._weight_halflife,
             self._baseline_mode,
             self._drop_feature_groups,
+            self._regime_temp_gate,
             self._ev_threshold,
             self._ev_charger_kw,
             len(self._sub_energy_sensors),
@@ -2771,6 +2774,7 @@ class EnergyForecast(hass.Hass):
             heating_buffer_temp_df=self._physics_heating_buffer_df,
             heating_feature_df=heating_feature_df,
             drop_features=self._drop_features,
+            regime_temp_gate=self._regime_temp_gate,
         )
         capture_id = _capture_retrain_inputs(self, train_kwargs)
         trained = new_model.train(**train_kwargs)

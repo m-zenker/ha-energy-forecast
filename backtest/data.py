@@ -67,6 +67,9 @@ def load_config(data_dir: Path = DATA_DIR) -> dict:
 
 def train_defaults(cfg: dict) -> dict:
     """``train()`` kwargs the way ``EnergyForecast._retrain()`` builds them from apps.yaml (same defaults)."""
+    from energy_forecast import settings
+    from energy_forecast.const import resolve_feature_groups
+
     return dict(
         outdoor_df=None,
         weight_halflife_days=float(cfg.get("weight_halflife_days", 90)),
@@ -74,6 +77,8 @@ def train_defaults(cfg: dict) -> dict:
         country=str(cfg.get("holiday_country", "CH")).upper(),
         enable_regimes=bool(cfg.get("enable_regimes", False)),
         regime_count=int(cfg.get("regime_count", 5)),
+        drop_features=resolve_feature_groups(settings.as_list(cfg.get("drop_feature_groups"))),
+        regime_temp_gate=settings.as_bool(cfg, "regime_temp_gate", default=True),
     )
 
 

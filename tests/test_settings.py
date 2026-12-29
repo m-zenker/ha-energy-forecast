@@ -151,3 +151,23 @@ def test_every_module_writes_to_the_app_log():
     modules = [importlib.import_module(f"energy_forecast.{name}") for name in names]
     silent = [m.__name__ for m in modules if hasattr(m, "_LOGGER") and m._LOGGER is not app.logger]
     assert silent == []
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"), [({}, True), ({"x": None}, True), ({"x": True}, True), ({"x": False}, False)]
+)
+def test_as_bool(args, expected):
+    from energy_forecast.settings import as_bool
+
+    assert as_bool(args, "x", default=True) is expected
+
+
+@pytest.mark.parametrize("value", ["false", "off", 0, []])
+def test_regime_temp_gate_must_be_true_or_false(value):
+    with pytest.raises(ValueError, match="regime_temp_gate"):
+        _start({"regime_temp_gate": value})
+
+
+def test_regime_temp_gate_setting():
+    assert _start({})._regime_temp_gate is True
+    assert _start({"regime_temp_gate": False})._regime_temp_gate is False
