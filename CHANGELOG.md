@@ -30,6 +30,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `regime_temp_gate` (default `true`, no change) — `false` trains and forecasts without the reduction of the typical-day feature on days warmer than a week before. The saved model keeps the value it was trained with, and the "Model trained" log line names it. `backtest/experiments/combo_arms.py` has the arms `dnb_nogate`, `prev` and `prev_s1`; `python -m backtest` now follows `drop_feature_groups` and `regime_temp_gate` from `apps.yaml`.
+
 - `backtest/livetemp.py` — offline test of a live outdoor temperature (#134): replays the stored forecasts with the first hours of the temperature moved towards a weather station, and judges them by a rule fixed beforehand. Not part of the app; forecasts do not change.
 
 - `apps/energy_forecast/energy_history_backfill.py` — new setting `cache_path` for the import tool. Use the same value as in the main app; before, the imported history went to the default place and was not used.

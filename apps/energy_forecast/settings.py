@@ -19,6 +19,16 @@ def as_list(value: Any) -> list:
     return [item for item in value if item is not None and item != ""]
 
 
+def as_bool(args: dict, name: str, default: bool) -> bool:
+    """The setting *name*: true or false, *default* when missing or without a value. Anything else stops the start."""
+    value = args.get(name)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be true or false, got {value!r}")
+    return value
+
+
 def entity_ids(args: dict, name: str) -> list[str]:
     """The entity ids in the list setting *name*; also from ``entity_id: …`` entries and from ``the.id:`` keys."""
     ids: list[str] = []

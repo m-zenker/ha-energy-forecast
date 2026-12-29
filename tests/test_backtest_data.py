@@ -15,8 +15,17 @@ def test_missing_energy_history_raises(tmp_path):
 def test_train_defaults_mirror_retrain():
     d = train_defaults({"weight_halflife_days": 60, "holiday_canton": "SO", "enable_regimes": True, "regime_count": 0})
     assert d == dict(
-        outdoor_df=None, weight_halflife_days=60.0, canton="SO", country="CH", enable_regimes=True, regime_count=0
+        outdoor_df=None,
+        weight_halflife_days=60.0,
+        canton="SO",
+        country="CH",
+        enable_regimes=True,
+        regime_count=0,
+        drop_features=(),
+        regime_temp_gate=True,
     )
+    flipped = train_defaults({"drop_feature_groups": ["heating_buffer"], "regime_temp_gate": False})
+    assert flipped["drop_features"] == ("heating_buffer_temp",) and flipped["regime_temp_gate"] is False
     assert train_defaults({})["regime_count"] == 5 and train_defaults({})["enable_regimes"] is False
 
 

@@ -9,6 +9,11 @@ Why these combinations (2026-12-01):
 - ``shapecl_clrecent`` stacks two fixes of the same leak (pre-insulation level in the centroids); expect overlap.
 - ``dnb_shapecl_clrecent`` is all three.
 
+Later arms:
+- ``dnb_nogate`` (2026-12-29): droptp_nb without the temperature gate on ``regime_kwh``.
+- ``prev`` / ``prev_s1``: the live settings before the ``dnb_nogate`` flip, written out, and the same with another seed.
+  A captured training carries the live settings, so after the flip ``base`` is ``dnb_nogate``: compare it with ``prev``.
+
 The arms are registered in ``shadow.ARMS`` at runtime, so the hashed arm code (``shadow.py``, ``walkforward.py``,
 ``regime_arms.py``) stays unchanged and the rows carry the same ``code`` as the live shadow rows: score them together
 with ``python -m backtest.em_score --out <shadow> --out <shadow_combo>``.
@@ -25,10 +30,12 @@ import pandas as pd
 
 from backtest import regime_arms
 from backtest import shadow as sh
+from backtest.env import lgbm_seed
 from backtest.walkforward import ARMS as WF_ARMS
 from backtest.walkforward import WfArm
 
 CLRECENT_SINCE = pd.Timestamp("2026-03-01")  # same pre-registered date as the clrecent arm
+PREV = {"drop_features": (), "regime_temp_gate": True}
 
 
 Patch = Callable[[], contextlib.AbstractContextManager]
@@ -60,6 +67,9 @@ def combo_arms() -> dict[str, WfArm]:
             WfArm("dnb_clrecent", train_kwargs=dnb, patch=recent),
             WfArm("shapecl_clrecent", patch=stack(recent, shape)),
             WfArm("dnb_shapecl_clrecent", train_kwargs=dnb, patch=stack(recent, shape)),
+            WfArm("dnb_nogate", train_kwargs={**dnb, "regime_temp_gate": False}),
+            WfArm("prev", train_kwargs=PREV),
+            WfArm("prev_s1", train_kwargs=PREV, patch=lambda: lgbm_seed(1)),
         )
     }
 
