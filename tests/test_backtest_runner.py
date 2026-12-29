@@ -191,3 +191,20 @@ def test_arm_patch_wraps_train_and_gets_fold_and_weather(synth):
     rows = run_arm(Arm("p", patch=patch), synth.fold, synth.inputs, synth.weather, DEFAULTS, origins=(6,))
     assert seen[0] == ("f", len(synth.weather)) and seen[1:] == ["enter", "exit"]
     assert len(rows) > 0
+
+
+def test_run_experiment_refuses_scored_days_without_weather(synth, monkeypatch):
+    """A weather gap must stop the run before any training: it would score blind days and mark them as not cold."""
+    calls = spy(monkeypatch)
+    ts = synth.weather["timestamp"]
+    holed = synth.weather[(ts < "2026-02-08") | (ts >= "2026-02-09")]
+    with pytest.raises(ValueError, match=r"no weather for 1 day.*2026-02-08"):
+        run_experiment([Arm("base")], [synth.fold], synth.inputs, holed, DEFAULTS)
+    assert not calls.train
+
+
+def test_run_experiment_refuses_a_gap_in_the_history_before_a_fold(synth):
+    ts = synth.weather["timestamp"]
+    holed = synth.weather[(ts < "2026-02-01") | (ts >= "2026-02-03")]
+    with pytest.raises(ValueError, match=r"no weather for 2 day.*2026-02-01"):
+        run_experiment([Arm("base")], [synth.fold], synth.inputs, holed, DEFAULTS)

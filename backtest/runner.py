@@ -40,6 +40,26 @@ def _scorable_days(actual: pd.Series, fold: Fold, days_limit: int | None) -> lis
     return out[:days_limit] if days_limit else out
 
 
+def _check_weather(folds: Sequence[Fold], actual: pd.Series, weather: pd.DataFrame, days_limit: int | None) -> None:
+    """Raise if a scored day, or the history window before a fold, has no weather (such days would look not cold)."""
+    known = weather.dropna(subset=["temp_c"])["timestamp"]
+    if known.empty:
+        raise ValueError("the weather frame has no temperatures")
+    hours = known.dt.normalize().value_counts()
+    missing: set[pd.Timestamp] = set()
+    for fold in folds:
+        days = _scorable_days(actual, fold, days_limit)
+        if days:
+            first = max((fold.start - WINDOW_HISTORY).normalize(), known.min().normalize() + pd.Timedelta(days=1))
+            need = pd.date_range(min(first, days[0][0]), days[-1][0], freq="D")
+            missing |= {d for d in need if hours.get(d, 0) < 24 - MAX_NAN_HOURS}
+    if missing:
+        raise ValueError(
+            f"no weather for {len(missing)} day(s) from {min(missing):%Y-%m-%d} to {max(missing):%Y-%m-%d}: check "
+            "that the Open-Meteo fetch works and that --no-fetch is not set, or extend the weather cache in data/"
+        )
+
+
 def _train(arm: Arm, fold: Fold, inputs: Inputs, weather: pd.DataFrame, defaults: dict):
     from energy_forecast.model import EnergyForecastModel
 
@@ -161,6 +181,8 @@ def run_experiment(
     dupes = sorted({n for n in names if names.count(n) > 1})
     if dupes:
         raise ValueError(f"duplicate arm names {dupes}: their rows would be pooled into one result")
+    actual = inputs.energy.drop_duplicates("timestamp", keep="last").set_index("timestamp")["gross_kwh"]
+    _check_weather(folds, actual, weather, days_limit)
     rows: list[dict] = []
     for arm in arms:
         for fold in folds:
