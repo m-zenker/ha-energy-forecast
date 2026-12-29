@@ -49,7 +49,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 - **dev:** v0.13.0-alpha-1 (2026-12-26, deployed; local review package 1). Dawn check passed 2026-12-27. Awaiting, for the lag-NaN warning of v0.12.2-alpha-7, C-2026-12-21-HEF-2 (first legionella candidate walk, about 2026-12-29 06:00).
 - **main:** v0.12.2 (2026-12-26). Version history: `CHANGELOG.md`.
-- **Accuracy:** cold-day gate FAIL 2026-12-02 (+21.9 %), PASS 2026-12-28 (−7.0 %, 16 cold days); fills live since 2026-12-10. On 12-12 and 12-13 (actual 35 and 31 kWh) the day-ahead forecast was 7 to 10 kWh too low. The replay shows the fills raise the forecast on those days, so they are not the cause; the lead is the regime feature, which was served lower than it was trained (arms in step 9).
+- **Accuracy:** cold-day gate FAIL 2026-12-02 (+21.9 %), PASS 2026-12-28 (−7.0 %, 16 cold days); fills live since 2026-12-10. On two high-load days in mid-December the day-ahead forecast was 7 to 10 kWh too low. The replay shows the fills raise the forecast on those days, so they are not the cause; the lead is the regime feature, which was served lower than it was trained (arms in step 9).
 - **Waiting for an event:** #132 (weather-outage frame) has not met a real provider outage yet (C-132-HEF-1); the alert test of the shadow container is deferred by the owner.
 
 ---
@@ -88,7 +88,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 **Priority:** High. **Status:** decided 2026-11-13; `wf_score.cold_gate()` exists for walk-forward rows; the gate on live `pred_history.json` is implemented in `backtest/live_gate.py` (shipped alpha-41 2026-11-15, plan `docs/superpowers/plans/2026-11-14-audit-batch-3-relative-cold-day-gate.md`); first reading 2026-12-01: INCONCLUSIVE at 13 of 14 cold days, pooled cold-day bias +19.9 %; **formal reading 2026-12-02: FAIL, 14 cold days, +21.9 %** (see Next Steps step 8). The tool fetches the weather since the end of the cache (at most 92 days; since 2026-12-28). Cold day = daily mean ≤ 10 °C, as in the audit (owner, 2026-11-14); the old script's < 13.5 °C is dropped.
 
-New gate: pooled cold-day bias within −12 % to +6 % of mean daily consumption, over at least 14 cold days, on appliance-free actuals (#117). Fewer days is INCONCLUSIVE. It replaces [−3, +1] kWh/day, which was shaped around an expected −2 kWh/day residual from fix C. Reasons: load runs from about 16 kWh/day in autumn to over 30 in winter; a median-like forecast is expected to sit 5–7 % low; daily error is about 2 kWh, so a 7-day mean has a standard error near 0.75 kWh/day, and the retrain jitter alone moves daily |bias| by up to 13 %. Current code replayed: +0.49 kWh/day on 16 cold days in 10-01..11-03 (about +3 %); +1.76 on 7 cold days in 11-04..11-12 (about +9 %, inconclusive).
+New gate: pooled cold-day bias within −12 % to +6 % of mean daily consumption, over at least 14 cold days, on appliance-free actuals (#117). Fewer days is INCONCLUSIVE. It replaces [−3, +1] kWh/day, which was shaped around an expected −2 kWh/day residual from fix C. Reasons: load roughly doubles from autumn to winter; a median-like forecast is expected to sit 5–7 % low; daily error is about 2 kWh, so a 7-day mean has a standard error near 0.75 kWh/day, and the retrain jitter alone moves daily |bias| by up to 13 %. Current code replayed: about +3 % on 16 cold days in 10-01..11-03; about +9 % on 7 cold days in 11-04..11-12 (inconclusive).
 
 **Work:** update `scripts/check_cold_onset_gate.py` (local) and the sequencing below; the bias sensors from #114 should report the relative value.
 
@@ -96,7 +96,7 @@ New gate: pooled cold-day bias within −12 % to +6 % of mean daily consumption,
 
 **Priority:** Medium. **Status:** flag (`drop_feature_groups`, default off) and shadow tooling (`droptp` / `droptp_nb` arms, `wf_score.shadow_verdict`) shipped alpha-41 (2026-11-15), default off; shadow running since 2026-11-25: the `hef-shadow` container (`python -m backtest.shadow`) logs the frozen `droptp` / `droptp_nb` arms and the other arms every 6 h on live captures, parity PASS, training verified 2026-11-27 (`memory/project_shadow_runner.md`); reading 2026-12-26 on 14 new days: `droptp_nb` PASS (live score 8.43 kWh, walk-forward 6.19 kWh, C-123-HEF-4), no app change before look 1. Plan: `docs/superpowers/plans/2026-11-14-audit-batch-5-drop-feature-flag.md`. The shadow needs ≥ 14 capture days after 2026-11-25 (earliest 2026-12-10): `droptp` was already scored on 11-08..24 in the over-forecast diagnosis, so those days are no longer a blind holdout (owner, 2026-11-25).
 
-`thermal_pressure`, `_max`, `_std`, `_cop`, `_net` and `infiltration_pressure`: the served values have about zero correlation with the values later trained on (−0.06 at 24–47 h, −0.03 at 1–5 h), and a 0.4 K projected room deficit moved the 11-14 forecast between 25.0 and 31.4 kWh. Dropping them: hourly +0.2 % (CI −1.0..+1.3) and 3 h −0.4 % pooled over dev; holdout hourly −0.8 %, cold-day bias +0.95 against +1.76; spread of the next-day total across the previous day's four forecasts 1.25 → 0.57 kWh (Sep), 1.41 → 1.33 (Oct), 2.44 → 1.39 (holdout). Not testable on last winter (no climate data then).
+`thermal_pressure`, `_max`, `_std`, `_cop`, `_net` and `infiltration_pressure`: the served values have about zero correlation with the values later trained on (−0.06 at 24–47 h, −0.03 at 1–5 h), and a 0.4 K projected room deficit moved one day's forecast by 6.4 kWh. Dropping them: hourly +0.2 % (CI −1.0..+1.3) and 3 h −0.4 % pooled over dev; holdout hourly −0.8 %, cold-day bias +0.95 against +1.76; spread of the next-day total across the previous day's four forecasts 1.25 → 0.57 kWh (Sep), 1.41 → 1.33 (Oct), 2.44 → 1.39 (holdout). Not testable on last winter (no climate data then).
 
 **Plan:** `train()` flag, default off; shadow ≥ 14 days. Success: hourly and 3 h MAE non-inferior at 2 %, swing at least 25 % lower, cold-day bias not higher. **Superseded 2026-12-01 by the EM decision rule (Next Steps step 9):** hourly MAE is no longer a criterion, swing is a guardrail (≤ base), the flip needs a PASS on the day/night window metrics. Second arm: also drop `heating_buffer_temp` (served value correlates −0.68 with the trained one at day-ahead lead; the NB fallback from #109). If this ships, #108 is moot.
 
@@ -157,7 +157,7 @@ Day band (RSS of calibrated blocks): interval score 34.5 → 13.8, width 34 → 
 
 ### #132 — Weather-Provider Outage: Reuse the Last Good Forecast Frame
 
-**Source:** 2026-12-02 network outage. Predict capture `20261202T210124052155Z`: SRG and Open-Meteo both failed and the frame had 0 rows, so the model ran on training-median weather and computed tomorrow = 9.47 kWh against 33.81 an hour earlier. **Fix implemented 2026-12-03** on `fix/weather-outage-cached-frame` (plan `docs/superpowers/plans/2026-12-03-empty-weather-hold.md`, reviewed): the last good frame is reused for up to 24 h while it covers tomorrow. Otherwise the median path runs as before, kept out of the accuracy history. Rides the train; post-deploy check is trigger-gated on the next real outage.
+**Source:** 2026-12-02 network outage. Predict capture `20261202T210124052155Z`: SRG and Open-Meteo both failed and the frame had 0 rows, so the model ran on training-median weather and computed less than a third of the total forecast an hour earlier for tomorrow. **Fix implemented 2026-12-03** on `fix/weather-outage-cached-frame` (plan `docs/superpowers/plans/2026-12-03-empty-weather-hold.md`, reviewed): the last good frame is reused for up to 24 h while it covers tomorrow. Otherwise the median path runs as before, kept out of the accuracy history. Rides the train; post-deploy check is trigger-gated on the next real outage.
 
 **Status:** shipped v0.12.1-alpha-6 2026-12-03 (restart 21:46Z), awaiting the first live provider outage (check C-132-HEF-1).
 
@@ -170,7 +170,7 @@ Day band (RSS of calibrated blocks): interval score 34.5 → 13.8, width 34 → 
 **Source:** the PM digest of 2026-12-04 (alpha-6 dawn check) and the owner-requested investigation (`memory/project_forecast_jumps_snapshot_broadcast.md`, section "2026-12-04 recurrence"). Every morning the Netatmo schedule raises the setpoints at 03:00 local: wohnzimmer 19 → 21, esszimmer and badezimmer 19 → 20. The first update after that (03:01Z) adds +1.0..+8.7 kWh to `today` and +1.4..+7.7 to `tomorrow` (11-27..12-04). The jump reverses only when the setpoint drops back; on days the comfort setpoint stays, it stays all day.
 
 **Evidence:**
-- Captures `20261204T020106Z` → `T030105Z` replay exactly. Only `climate_recent` matters (48 h 75.3 → 60.2 kWh when swapped back), and the `thermal_pressure*` family carries it (zeroed 80.7 → 64.3).
+- Captures `20261204T020106Z` → `T030105Z` replay exactly. Only `climate_recent` matters (48 h total −20 % when swapped back), and the `thermal_pressure*` family carries it (−20 % when zeroed).
 - `_project_indoor_temps` holds the comfort setpoint for all 48 h and fades the hour-0 deficit only to the 24 h steady deficit at that setpoint (wohnzimmer 1.0 K, esszimmer 0.5 K). So the #107 fade (alpha-28) removed the transient, but the night setback is ignored.
 - `today` at 02:30Z vs 05:30Z against target actuals, 11-25..12-03: MAE 2.4 vs 3.7 kWh; the post-jump error is positive on all 9 days. This is likely a sizeable share of the step-8 cold-day over-forecast.
 
@@ -210,7 +210,7 @@ On the 84 origins with a > 2 °C temperature miss, the blend cuts the 0–5 h 3 
 
 **2026-11-13:** in the audit a degree-day daily-total model was worse than current code in winter (hourly +6 %) and blending it in gained nothing outside the noise floor. Retest on the capture frame (#119) before building.
 
-**Context**: Empirical analysis (2026-04-22) shows non-EV daily totals range 14→40 kWh across seasons, strongly temperature-driven. After #82, clean regime clusters will capture shape. A separate `predicted_day_total` feature from a lightweight regression (`heating_deg_sum_24h`, `temp_ewma_24h`, `is_away`, `people_home` → daily total kWh) would give the main model an explicit scale signal independent of the regime shape.
+**Context**: Empirical analysis (2026-04-22) shows non-EV daily totals vary almost threefold across seasons, strongly temperature-driven. After #82, clean regime clusters will capture shape. A separate `predicted_day_total` feature from a lightweight regression (`heating_deg_sum_24h`, `temp_ewma_24h`, `is_away`, `people_home` → daily total kWh) would give the main model an explicit scale signal independent of the regime shape.
 
 **Note**: May not add much if the cleaned `regime_kwh` already encodes enough scale information. Evaluate after #82 is live and SHAP importance is re-checked.
 
