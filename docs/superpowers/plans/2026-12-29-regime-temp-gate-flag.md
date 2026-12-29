@@ -1,6 +1,8 @@
 # Regime temperature gate flag, and the `dnb_nogate` flip
 
-Status: DRAFT, waiting for owner approval. Size S. Base: `train/next`. Branch: `feat/regime-temp-gate-flag`.
+OWNER-APPROVED docs/superpowers/plans/2026-12-29-regime-temp-gate-flag.md 2026-12-29
+
+Status: approved with an independent review first (done 2026-12-29: 2 critical, 6 important, 4 minor findings, all addressed below). Size S. Base: `train/next`. Branch: `feat/regime-temp-gate-flag`.
 Do not merge before two-tier look 1 is read (C-2026-12-15-HEF-2TB-1, about 2027-01-14): it changes app and shadow code.
 
 ## Goal
@@ -21,48 +23,73 @@ Not covered by this evidence:
 
 ## Tasks
 
-### 1. Spring check of the gate alone (offline, no app change)
-- Runner: `data/backtest/regime_fix_1214/run_arms.py`, arms `base s1 nogate`, newest retrain capture, 2026-02-15..2026-05-15,
-  `--archive-weather` (no live captures exist for that period), new output folder. Split the range over at most 3 processes.
-- Report separately: all days, and days at least 4 °C warmer than the same day a week before (there the gate acts).
-- **Go:** on both sets the day-ahead absolute day error of `nogate` is not worse than `base` by more than the `s1`-`base` gap.
-- **No go:** stop and ask the owner: `droptp_nb` instead, or the gate off only in the heating season.
+### 1. Spring check (offline, before any code change)
+
+Run at commit 954e9d1 from a detached worktree (the runner patches the gate line in the source). Runner `run_arms.py`, capture
+`20261228T200310804539Z`, `--start 2026-02-15 --end 2026-05-15 --archive-weather`, arms `base s1 nogate droptp_nb dnb_nogate`,
+one arm per process, at most 3 at a time, never split by date (each day's model starts from the previous one), output
+`data/backtest/regime_spring_1229`. Scorer: `score_spring.py` in that folder, frozen before the first run, sha256 `12b79e028e69dc5e…`.
+
+Day-ahead day totals, days every arm scored. E = mean absolute day error (kWh). Set A = all days. Set W = days at least 4.0 °C warmer
+(mean archive temperature) than the day 7 days earlier. An arm passes if all three hold:
+1. A: E(arm) − E(base) ≤ max(3 % of E(base), 0.2 kWh, |E(s1) − E(base)|).
+2. W: E(arm) − E(base) ≤ max(3 % of E(base), 0.5 kWh, |E(s1) − E(base)|).
+3. W: bias of the arm in % ≤ max(+6 %, the same figure for base).
+
+- **Go:** `dnb_nogate` passes. **No go, `droptp_nb` passes:** stop, recommend `droptp_nb`. **Neither:** stop, ask the owner.
+- Fewer than 10 days in W, or a missing arm: INCONCLUSIVE, ask the owner.
+- W is two warm spells (late February, early April), so Go means "no visible harm in spring", not proof. Room-climate data starts
+  2026-03-31: February mostly tests the gate, only April tests the thermal inputs.
 
 ### 2. `apps/energy_forecast/model.py`
-- `_apply_regime_temp_gate(df)`: one helper for the two identical blocks (in `_engineer_features` and `_prepare_prediction_X`).
 - `train(..., regime_temp_gate: bool = True)`, passed to `_engineer_features(..., regime_temp_gate=True)`.
-- Store `_regime_temp_gate` on the model where `_drop_features` is set after a successful training, save it in `meta`, load it with
-  default `True`. Serving uses the **trained model's** value, never the setting, so training and forecast cannot disagree.
-- `lag_*_tgated` stay untouched.
+- One condition at each of the two gate sites; no shared helper. `feat/lr-weather-alignment` rewrites both lines: on conflict keep its
+  `_warmer_168h` line under the condition. Whichever ships second re-runs the parity check of Task 4.
+- Store `_regime_temp_gate` where `_drop_features` is set after a successful training, save it in `meta`, load it next to
+  `drop_features` with default `True`. Serving uses the **trained model's** value, never the setting.
+- The "Model trained" log line names the gate state. `lag_*_tgated` stay untouched.
 
 ### 3. `apps/energy_forecast/energy_forecast.py`
-- Read `regime_temp_gate` (default `true`). Other booleans use plain `bool(...)`, which reads the text "false" as true; here that
-  would silently keep the gate on. Add a small `settings.as_bool` for this key; anything unclear raises at startup.
-- Pass it to `train()`; add it to the "Config validated" line.
+- Read `regime_temp_gate` with a small `settings.as_bool`: missing or blank = `True`, a real boolean = itself, anything else stops
+  startup with an error. Pass it in `_retrain()`; add it to the "Config validated" line.
 
 ### 4. Backtest
-- `walkforward.py`: arm `dnb_nogate` with train kwargs only (`drop_features` + `regime_temp_gate: False`), no source patch.
-- `shadow.py`: add it to `ARMS` and `ARM_NAMES`. Old captures have no such kwarg and must replay with the gate on.
-- Parity: the new arm must give the same rows as the patched runner for 3 days of `regime_fix_1229` (difference 0).
+- `backtest/experiments/combo_arms.py` (not hashed, registers arms at runtime): add `dnb_nogate` (`droptp_nb` + gate off), `prev`
+  (`drop_features: ()`, gate on = today's config, written out) and `prev_s1` (the same with LightGBM seed 1). Separate `--out` folder.
+- `walkforward.py`, `shadow.py`, `regime_arms.py`, `capture_replay.py` and `env.py` stay byte-identical: an edit there makes the
+  shadow rows of all arms unusable across the change. `shadow.code_hash()` must be unchanged.
+- `backtest/data.py` `train_defaults`: add `drop_features` and `regime_temp_gate`, so backtests keep following the live settings.
+- Parity, same capture, dates and seed, one thread, largest difference 0 in p50, lo, hi: (a) `base` at the base commit and on the
+  branch, which proves that the ship changes no forecast; (b) `dnb_nogate` with the source patch at the base commit and with the new
+  argument on the branch.
 
 ### 5. Tests
-- Default: features with the gate on are identical to today's. Off: `regime_kwh` is not reduced on a warmer day, tgated lags are.
-- Save and load keeps the value; old `meta` without the key loads as `True`.
-- Setting changed without a retrain: the forecast keeps the trained value.
-- Setting parsed from `false`, `"false"` and missing. Full suite green.
+- Gate off on a warmer week changes `regime_kwh` in training **and** in serving, one test per site; gate on: as today
+  (`TestRegimeGolden` stays green without regenerating); tgated lags are the same either way.
+- Save and load keeps the value; old `meta` without the key loads as `True`; `rollback_model()` across the setting restores the
+  archived model's value; a skipped or failed training keeps the served model's value.
+- `_retrain()` passes the setting; `as_bool` for missing, blank, true, false and the text "false" (error).
+- `replay_train` on a capture without the argument keeps the gate on; with `False` captured, `prev` sets it back to `True`.
+- Full suite green.
 
 ### 6. Docs
-README settings table, `backtest/README.md` arm list, CHANGELOG, ROADMAP #120 and step 9.
+README settings table, `backtest/README.md` (after the flip `droptp_nb` equals `base`; use `prev` as the reference), CHANGELOG, ROADMAP.
 
 ## Rollout
 
-1. Ship with the default (gate on): no forecast change.
-2. Own window, own owner click: live `apps.yaml` gets `drop_feature_groups: [thermal_pressure, heating_buffer]` and
-   `regime_temp_gate: false`, then restart and retrain. No other forecast change in the same window.
-   Order against `feat/lr-weather-alignment` (must ship before 2027-03-28) and a possible two-tier PASS: owner decides after look 1.
-   If look 1 says CONTINUE, the flip starts a new epoch and look 2 needs at least 14 days in it.
-3. Rollback: remove both keys, restart, retrain. The old model stays in use until that retrain. Before a **code** rollback, remove
-   `regime_temp_gate` too and retrain: older code would serve a gate-off model with the gate on.
+1. **Merge into the train only after look 1 is read**, and ship soon after the merge: until the first live retrain the shadow guard can
+   name `regime_temp_gate` as a difference. Default on, so no forecast change, but the ship starts a two-tier epoch.
+2. **Before the flip:** score `dnb_nogate` on live captures with `combo_arms`, at least 14 days since the last forecast-changing ship:
+   PASS and bias within −12..+6 %.
+3. **Flip:** own window, own owner click. Live `apps.yaml` gets `drop_feature_groups: [thermal_pressure, heating_buffer]` and
+   `regime_temp_gate: false`; restart, then send `RELOAD_ENERGY_MODEL` (a changed setting alone does not start a retrain). Done only
+   when a new "Model trained" line names the gate as off. Pass the flip date as `--extra-epoch` to the two-tier looks.
+4. **Order.** Look 1 PASS or FUTILE: ship, then flip; `feat/lr-weather-alignment` in a separate window before 2027-03-28; the v0.13.0
+   fixes (C-2026-12-26-HEF-013-FIXES) are due in the same period. Look 1 CONTINUE: flip after look 2 (about 2027-02-10); ship the
+   default-on code by about 2027-01-26 or after look 2, so the newest epoch has 14 days. The owner decides the order.
+5. **Rollback:** remove both keys, restart, send `RELOAD_ENERGY_MODEL`, confirm in "Model trained" that the gate is on. Do this **before**
+   a code rollback: older code serves a gate-off model with the gate on. After a code rollback do not use the model rollback until a
+   new model is trained; captures with the new argument cannot be replayed by older code.
 
 ## Risks
 
@@ -71,7 +98,9 @@ README settings table, `backtest/README.md` arm list, CHANGELOG, ROADMAP #120 an
 
 ## Post-deploy check
 
-- After the ship, next `/pm` after 08:00 local: setup `ok`, 0 ERROR, "Config validated" shows `regime_temp_gate=True`, forecast
-  inside its band and no jump beyond the usual startup retrain. Pass: all. Fail: raise to owner.
-- After the flip + 14 days: `backtest.em_score` on live captures since the flip. Pass: 3 h error and night error not worse than
-  the shadow `base` arm. Fail: worse than `base`, or the day error grows on warm-up days: raise the rollback.
+- **After the ship**, next `/pm` after 08:00 local: setup `ok`, 0 ERROR, "Config validated" and "Model trained" show the gate on, no jump
+  beyond the usual startup retrain. Fail: raise to owner.
+- **After the flip + 14 origin days per context:** `combo_arms --arms prev prev_s1 --since <flip date> --out <data>/backtest/shadow_gate`,
+  plus the `base` rows of the same days (`base` is then the live config). Then `em_score --ref prev --noise prev_s1 --arms base
+  --since <flip date + 1 day> --origin-since "<first retrain after the flip>"`. Pass: verdict PASS, or every non-inferiority check and
+  guardrail holds. Fail: one does not, raise the rollback. Fewer than 14 days: due +3 days.
