@@ -10,7 +10,7 @@ from energy_forecast.model import EnergyForecastModel
 
 from backtest.arms import Arm
 from backtest.data import Fold, Inputs, train_defaults
-from backtest.runner import run_arm, run_experiment
+from backtest.runner import _train, run_arm, run_experiment
 from tests._backtest_synth import synthetic_energy, synthetic_weather
 
 DEFAULTS = train_defaults({})  # regimes off — keeps each train ~1 s
@@ -208,3 +208,11 @@ def test_run_experiment_refuses_a_gap_in_the_history_before_a_fold(synth):
     holed = synth.weather[(ts < "2026-02-01") | (ts >= "2026-02-03")]
     with pytest.raises(ValueError, match=r"no weather for 2 day.*2026-02-01"):
         run_experiment([Arm("base")], [synth.fold], synth.inputs, holed, DEFAULTS)
+
+
+def test_arm_may_drop_a_feature_the_settings_drop_too(synth):
+    """After `drop_feature_groups` is set live, the defaults carry it into every arm, also `-sun`."""
+    defaults = {**train_defaults({}), "drop_features": ("thermal_pressure_net", "thermal_pressure_std")}
+    arm = Arm("overlap", drop=("thermal_pressure_net",))
+    model = _train(arm, synth.fold, synth.inputs, synth.weather, defaults)
+    assert not {"thermal_pressure_net", "thermal_pressure_std"} & set(model.feature_cols)

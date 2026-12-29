@@ -360,7 +360,9 @@ together.
 
 The same file holds `dnb_nogate` (`droptp_nb` without the temperature gate on `regime_kwh`) and `prev` / `prev_s1` (the
 live settings before that change). Once `dnb_nogate` is live, `base` and `droptp_nb` both mean the new settings: use
-`--ref prev --noise prev_s1 --arms base`.
+`--ref prev --noise prev_s1 --arms base`. Always name the arms you need with `--arms`: without it all of them run, and
+arms that do not set the gate or the dropped features take both from the captured training. `python -m backtest <name>
+--repro` replays with today's settings, so in the four weeks after such a change it does not match the older live forecasts.
 
 ## Gate on live data
 

@@ -7628,6 +7628,20 @@ class TestRegimeTempGate:
         m.train(energy.head(5), weather, outdoor_df=None)
         assert m.last_trained == before and m._regime_temp_gate is False
 
+    def test_failed_training_keeps_the_value(self, tmp_path, monkeypatch):
+        import lightgbm
+
+        m, _, _ = self._trained(tmp_path, monkeypatch, regime_temp_gate=False)
+
+        def boom(*a, **k):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(lightgbm.LGBMRegressor, "fit", boom)
+        energy, weather = train_frames()
+        with pytest.raises(RuntimeError, match="boom"):
+            m.train(energy, weather, outdoor_df=None)
+        assert m._regime_temp_gate is False
+
     @pytest.mark.parametrize(("gate", "word"), [(True, "on"), (False, "off")])
     def test_log_names_the_gate_state(self, tmp_path, monkeypatch, caplog, gate, word):
         with caplog.at_level("INFO"):

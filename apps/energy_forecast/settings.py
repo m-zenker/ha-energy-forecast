@@ -20,7 +20,7 @@ def as_list(value: Any) -> list:
 
 
 def as_bool(args: dict, name: str, default: bool) -> bool:
-    """The setting *name*: true or false, *default* when missing or blank. Anything else stops the start."""
+    """The setting *name*: true or false, *default* when missing or without a value. Anything else stops the start."""
     value = args.get(name)
     if value is None:
         return default

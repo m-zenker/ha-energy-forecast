@@ -65,6 +65,9 @@ def _train(arm: Arm, fold: Fold, inputs: Inputs, weather: pd.DataFrame, defaults
 
     energy = inputs.energy
     ev = inputs.ev_df
+    kwargs = {**defaults, **arm.train_kwargs}
+    # train() refuses a name that feature_drop has already taken out
+    kwargs["drop_features"] = tuple(f for f in kwargs.get("drop_features", ()) if f not in arm.drop)
     with (
         feature_drop(arm.drop),
         frozen_now(fold.start),
@@ -76,7 +79,7 @@ def _train(arm: Arm, fold: Fold, inputs: Inputs, weather: pd.DataFrame, defaults
             energy[energy["timestamp"] < fold.start],
             weather[weather["timestamp"] < fold.start],
             ev_df=None if ev is None else ev[ev["timestamp"] < fold.start],
-            **{**defaults, **arm.train_kwargs},
+            **kwargs,
         )
     if model.model is None:
         raise RuntimeError(f"train() skipped for arm {arm.name!r}, fold {fold.name!r} (too little history?)")
