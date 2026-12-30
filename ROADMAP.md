@@ -4,7 +4,7 @@ Current: **main v0.12.2** (2026-12-26) · **dev v0.13.0-alpha-2** (2026-12-29) �
 
 ---
 
-## Next Steps (as of 2026-12-28)
+## Next Steps (as of 2026-12-30)
 
 Start here. Everything below this section is detail; finished work is in [`docs/roadmap/completed.md`](docs/roadmap/completed.md).
 
@@ -47,7 +47,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 ## Current Status (as of 2026-12-29)
 
-- **dev:** v0.13.0-alpha-2 (2026-12-29, deployed; setting `regime_temp_gate`, default on), awaiting the dawn check (C-2026-12-29-HEF-GATE). v0.13.0-alpha-1 (2026-12-26, local review package 1): dawn check passed 2026-12-27. Awaiting, for the lag-NaN warning of v0.12.2-alpha-7, C-2026-12-21-HEF-2 (first legionella candidate walk, about 2026-12-29 06:00).
+- **dev:** v0.13.0-alpha-2 (2026-12-29, deployed; setting `regime_temp_gate`, default on), dawn check passed 2026-12-30, flip question after look 1 (C-2026-12-29-HEF-GATE). v0.13.0-alpha-1 (2026-12-26, local review package 1): dawn check passed 2026-12-27. Lag-NaN warning of v0.12.2-alpha-7: passed 2026-12-30 (C-2026-12-21-HEF-2).
 - **main:** v0.12.2 (2026-12-26). Version history: `CHANGELOG.md`.
 - **Accuracy:** cold-day gate FAIL 2026-12-02 (+21.9 %), PASS 2026-12-28 (−7.0 %, 16 cold days); fills live since 2026-12-10. On two high-load days in mid-December the day-ahead forecast was 7 to 10 kWh too low. The replay shows the fills raise the forecast on those days, so they are not the cause; the lead is the regime feature, which was served lower than it was trained (arms in step 9).
 - **Waiting for an event:** #132 (weather-outage frame) has not met a real provider outage yet (C-132-HEF-1); the alert test of the shadow container is deferred by the owner.
