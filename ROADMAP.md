@@ -45,7 +45,7 @@ Start here. Everything below this section is detail; finished work is in [`docs/
 
 ---
 
-## Current Status (as of 2026-12-29)
+## Current Status (as of 2026-12-30)
 
 - **dev:** v0.13.0-alpha-2 (2026-12-29, deployed; setting `regime_temp_gate`, default on), dawn check passed 2026-12-30, flip question after look 1 (C-2026-12-29-HEF-GATE). v0.13.0-alpha-1 (2026-12-26, local review package 1): dawn check passed 2026-12-27. Lag-NaN warning of v0.12.2-alpha-7: passed 2026-12-30 (C-2026-12-21-HEF-2).
 - **main:** v0.12.2 (2026-12-26). Version history: `CHANGELOG.md`.
