@@ -442,3 +442,8 @@ PYTHONPATH=apps:. $LIVE $X score data/backtest/chronos data/captures
 
 `score` prints the `wf_score` summary, `paired` mae3 / daily_abs against `base` and the em_score report, plus an
 `ens` arm (hourly mean of `base` and `chronos2`). The pre-registered reading is in the module docstring.
+
+## Claims table for published findings
+
+`backtest/claims.py` recomputes every number used in a blog post from saved walk-forward rows, with the wording rule
+for intervals: `PYTHONPATH=apps:. $LIVE -m backtest.claims data/backtest data/blog/pretrained-ai`.
