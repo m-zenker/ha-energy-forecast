@@ -199,7 +199,7 @@ git commit -m "fix: heating-aware indoor projection — thermostat floor + per-r
 
 - [ ] `@changelog-writer`: "Fixed: forecast over-predicted heating-season consumption by ~6 kWh/day. The 48 h indoor-temperature projection let rooms cool toward outdoor temperature while heating was on and compared all rooms to one shared setpoint, inflating projected thermal pressure 6× beyond anything seen in training. Rooms now hold their own setpoint while heating is on." README: if it describes the RC projection ("rooms cool toward outdoor"), update that sentence.
 - [ ] deploy-agent Workflow A → next `v0.12.0-alpha-N`. No apps.yaml change, no forced retrain needed (training is unaffected).
-- [ ] Immediately after deploy: `sensor…energy_forecast_tomorrow` should fall from ~19–20 to roughly 10–13 kWh on a cold day and sit inside its p10–p90 band. `sensor.ha_energy_forecast_thermal_pressure_net` should be unchanged (it reads hour 0).
+- [ ] Immediately after deploy: `sensor…energy_forecast_tomorrow` should fall clearly on a cold day and sit inside its p10–p90 band. `sensor.ha_energy_forecast_thermal_pressure_net` should be unchanged (it reads hour 0).
 
 ### Task 3: Live verification (≥ 3 cold days after deploy)
 

@@ -9,7 +9,7 @@ dev 4219262 (v0.12.2-alpha-2). Scripts and result pickles: `data/backtest/featur
 
 1. **Most of the current over-forecast is a serve-time fill problem, not a model problem.** Over 755 hourly
    forecasts × full target days (11-10..12-09), daily |error| is 4.44 kWh/day as served and 2.76 with every
-   feature at its realized value; bias +3.28 vs −0.18 kWh/day (mean consumption 23.9 kWh/day).
+   feature at its realized value; bias +3.28 vs −0.18 kWh/day.
 2. **Three fills explain most of the gap, and all three can be fixed with values known at the origin:**
    - `rolling_std_24h` decays linearly to **exactly 0** from lead 24 h (flat fill of unknown hours); realized
      ≈ 0.73 at every lead. Alone worth −1.9 kWh/day of bias.

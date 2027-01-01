@@ -14,7 +14,7 @@
 
 - **Leak.** Training fills `regime_kwh` from the clusterer's *true* daily labels (`model.py:604–639`). Live prediction uses the RandomForest's *predicted* label (`model.py:1176–1216`, inside `_prepare_prediction_X`). In harness models `regime_kwh` holds 31–33 % of gain; with out-of-bag (OOB) soft training labels it drops to #10–12 (2–2.5 %).
 - **Hard-label flip.** The label is an argmax, so a small change in daily sunshine near a regime boundary swaps the whole 24 h centroid. On 2026-10-21 an SRG-SSR 503 → Open-Meteo fallback flipped tomorrow's label 0 → 2 (7.9 → 20.9 kWh/day) and moved `tomorrow` 11.06 → 16.64 → 11.06 kWh. ha-energy-manager schedules off the tomorrow 3 h block sensors, which flip the same way.
-- **2026-10-23 evidence.** The 10-22 actual was 15.82 kWh. Regime 2 (16.6) was right and the live regime-0 forecast (10.7) was wrong, so on cold days the hard label can land on the wrong side, not only flicker (n = 1, a hypothesis for Step 3, not a finding).
+- **2026-10-23 evidence.** On 10-22 regime 2 was right (0.8 kWh too high) and the live regime-0 forecast was wrong (5.1 kWh too low), so on cold days the hard label can land on the wrong side, not only flicker (n = 1, a hypothesis for Step 3, not a finding).
 
 ## 2. Goals, non-goals, anti-goals
 
