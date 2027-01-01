@@ -72,6 +72,8 @@ Our own forecast is free and runs with Home Assistant:
 [HA Energy Forecast](https://github.com/m-zenker/ha-energy-forecast). The fix is included from version 0.12.2.
 In our house it has not yet beaten the simple average, so compare before you rely on it.
 
+Have you compared yours? Tell us in the [discussion](https://github.com/m-zenker/ha-energy-forecast/discussions/28).
+
 ---
 
 ## For forecasters
