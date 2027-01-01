@@ -1,0 +1,19 @@
+{% comment %} Usage: include vega-chart.html id="..." dir="/assets/<slug>" alt="..."; the PNG stays if the chart cannot load. {% endcomment %}
+<div id="{{ include.id }}" style="overflow-x:auto"></div>
+<img id="{{ include.id }}-fallback" src="{{ include.dir | append: '/chart.png' | relative_url }}" alt="{{ include.alt | escape }}" style="max-width:420px;width:100%">
+<script defer src="{{ '/assets/vendor/vega.min.js' | relative_url }}"></script>
+<script defer src="{{ '/assets/vendor/vega-lite.min.js' | relative_url }}"></script>
+<script defer src="{{ '/assets/vendor/vega-embed.min.js' | relative_url }}"></script>
+<script>
+  window.addEventListener("DOMContentLoaded", function () {
+    if (!window.vegaEmbed) return;
+    var box = document.getElementById("{{ include.id }}");
+    vegaEmbed(box, "{{ include.dir | append: '/chart.json' | relative_url }}", { actions: false, renderer: "svg" })
+      .then(function () {
+        box.setAttribute("role", "group");
+        box.setAttribute("aria-label", "{{ include.alt | escape }}");
+        document.getElementById("{{ include.id }}-fallback").style.display = "none";
+      })
+      .catch(function () { box.innerHTML = ""; });
+  });
+</script>

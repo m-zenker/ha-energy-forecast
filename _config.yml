@@ -1,0 +1,7 @@
+title: "HA Energy Forecast: findings"
+description: >-
+  What we learn while forecasting the electricity use of one house. Experiments, results, and what did not work.
+theme: minima
+url: https://m-zenker.github.io
+baseurl: /ha-energy-forecast
+exclude: [scripts, assets/vendor/README.md]

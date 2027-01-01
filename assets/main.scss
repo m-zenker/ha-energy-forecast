@@ -1,0 +1,6 @@
+---
+---
+@import "minima";
+
+/* Wide result tables scroll inside themselves instead of stretching the page on phones. */
+.post-content table { display: block; overflow-x: auto; }
