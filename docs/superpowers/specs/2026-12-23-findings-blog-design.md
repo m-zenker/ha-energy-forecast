@@ -81,7 +81,7 @@ Working title. Source: `data/backtest/chronos/`, `data/backtest/origin_known_fil
 `backtest/experiments/chronos_baseline.py`. Chronos-2 against hef, day-ahead, positive = Chronos worse, 95 %
 week-block bootstrap. "Fix" = the serve-time fills shipped 2026-12-10.
 
-| | Jan-Mar 2026, 66 days, 12 blocks | Nov-Dec 2026, 25 days, 4 blocks |
+| | Jan-Apr 2026, 66 days, 12 blocks | Nov-Dec 2026, 25 days, 4 blocks |
 |---|---|---|
 | 3 h blocks, before fix | +0.5 % [-9.8, +11.3] | -14.6 % [-25.7, -7.2] |
 | 3 h blocks, after fix | +4.8 % [-4.1, +13.9] | -0.1 % [-22.8, +17.4] |
@@ -89,14 +89,14 @@ week-block bootstrap. "Fix" = the serve-time fills shipped 2026-12-10.
 | Daily total, after fix | +20.9 % [-4.2, +59.6] | +65.1 % [-14.9, +171.3] |
 
 - **Not a fair race after the fix:** the fix was developed on target days 11-10..12-08, so the Nov-Dec "after" rows
-  flatter hef. Jan-Mar was its no-harm check, so it is reused as well. Everything here is exploratory.
+  flatter hef. Jan-Apr was its no-harm check, so it is reused as well. Everything here is exploratory.
 - **Pre-registered rule (2026-12-17):** Chronos within 2 % of hef on 3 h blocks in both windows, or hef clearly
   better. Neither was met: inconclusive. Chronos failed the energy-manager score in both windows.
 - **Hourly error** (Chronos -1.5 % and -8.4 % after the fix) is secondary: it rewards forecasting too low, and
   Chronos runs low by 2.0 and 3.5 kWh/day.
 - **Must be in the post:** both models got actual rather than forecast weather; Chronos got 28 days of history and
   no tuning; hef retrains on all history; daily totals add hourly medians, which penalises Chronos; 12 of 78
-  Jan-Mar days were dropped for missing meter hours.
+  Jan-Apr days were dropped for missing meter hours.
 - **Framing:** zero-shot against tuned, in one house. Not a ranking of the models.
 - The test ran after the fix, so do not claim that Chronos found the bug.
 

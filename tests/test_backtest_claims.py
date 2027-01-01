@@ -91,3 +91,26 @@ def test_registered_arms_include_bolt_and_the_average_of_both_models():
     ens = out["ens"][out["ens"]["arm"] == "ens"]
     assert ens["p50"].unique() == pytest.approx([2.75])
     assert all(set(rows["arm"]) == {"base", arm} for arm, rows in out.items())
+
+
+def test_compare_ignores_days_before_since_and_counts_iso_weeks():
+    rows = pd.concat([_rows("base", 1.0, days=9), _rows("chronos2", 0.5, days=9)], ignore_index=True)
+    rows.loc[rows["ts"] < DAY0 + pd.Timedelta(days=1), "p50"] = 99.0
+    out = compare(rows, _actual(days=9), _temp(), DAY0 + pd.Timedelta(days=1)).set_index("metric")
+    assert out.loc["mae3", "days"] == 8
+    assert out.loc["mae3", "blocks"] == 2
+    assert out.loc["mae3", "base"] == pytest.approx(3)
+
+
+def test_compare_shows_a_missing_baseline_day_instead_of_skipping_it():
+    actual = _actual()
+    actual[actual.index < DAY0 - pd.Timedelta(days=1)] = np.nan
+    out = _compare(actual)
+    assert out.loc["mae3", "days"] == 3
+    assert np.isnan(out.loc["mae3", "naive"])
+    assert out.loc["mae3", "base"] == pytest.approx(3)
+
+
+def test_registered_arms_keep_only_shared_rows():
+    out = registered_arms(_rows("base", 1.0), _rows("chronos2", 0.5), _rows("bolt", -1.0, days=2))
+    assert out["bolt"].groupby("arm").size().to_dict() == {"base": 48, "bolt": 48}

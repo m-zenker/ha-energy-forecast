@@ -90,18 +90,18 @@ def test_compare_sign_and_absolute_kwh():
 
 | window | version | base rows (under `data/backtest/`) | Chronos rows | days |
 |---|---|---|---|---|
-| Jan-Mar 2026 | before fix | `origin_known_fills_noharm/off/wf_base_0108_0331.pkl` | `chronos/wf_chronos2_0107_0402.csv` | from 2026-01-15 |
-| Jan-Mar 2026 | after fix | `origin_known_fills_noharm/on/wf_base_0108_0331.pkl` | same | from 2026-01-15 |
+| Jan-Apr 2026 | before fix | `origin_known_fills_noharm/off/wf_base_0108_0331.pkl` | `chronos/wf_chronos2_0107_0402.csv` | from 2026-01-15 |
+| Jan-Apr 2026 | after fix | `origin_known_fills_noharm/on/wf_base_0108_0331.pkl` | same | from 2026-01-15 |
 | Nov-Dec 2026 | before fix | `origin_known_fills_gate/off/wf_base_1110_1208.pkl` | `chronos/wf_chronos2_1108_1215.csv` | from 2026-11-16 |
 | Nov-Dec 2026 | after fix | `origin_known_fills_gate/on/wf_base_1110_1208.pkl` | same | from 2026-11-16 |
 
-  `em_verdicts.json`: `em_score.em_score_rows` verdict for `chronos2` on the original pilot rows, Jan-Mar
+  `em_verdicts.json`: `em_score.em_score_rows` verdict for `chronos2` on the original pilot rows, Jan-Apr
   `rescore_on_fills_0108_0331/base/wf_base_0108_0331.pkl` with noise `.../s1/wf_s1_0108_0331.pkl`, Nov-Dec
   `wf_two_tier_holdoutA/wf_base_1109_1213.pkl` with noise `.../wf_jit_1109_1213.pkl`.
 - [ ] **Step 4: Run the tests.** Same command. Expected: PASS.
 - [ ] **Step 5: Produce the real table.** From the worktree: `PYTHONPATH=apps:. <live python> -m backtest.claims
   $HEF/data/backtest $HEF/data/blog/pretrained-ai`. It must match the spec's pilot table: `pct` within 0.1 points,
-  `lo`/`hi` within 1.5 points, 66 days / 12 blocks and 25 days / 4 blocks, 12 dropped Jan-Mar days, both verdicts
+  `lo`/`hi` within 1.5 points, 66 days / 12 blocks and 25 days / 4 blocks, 12 dropped Jan-Apr days, both verdicts
   `FAIL`. **Any mismatch: stop and find the cause; do not edit the expected values.**
 - [ ] **Step 6: Full suite, ruff, commit.** `<test python> -m pytest tests/ -q`, then `ruff check` and
   `ruff format` on the two new files. Commit `feat(backtest): claims table for published findings`.

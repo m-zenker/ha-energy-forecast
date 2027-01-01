@@ -81,7 +81,8 @@ def compare(
         if name not in table.index.get_level_values("arm"):
             return np.nan
         t = table.xs(name, level="arm").reindex(days)
-        return float((t["bias"].abs() if metric == "abs_bias" else t[metric]).mean())
+        # skipna=False: a day without a baseline must show as NaN, not shorten the mean
+        return float((t["bias"].abs() if metric == "abs_bias" else t[metric]).mean(skipna=False))
 
     out = []
     for metric in METRICS:
